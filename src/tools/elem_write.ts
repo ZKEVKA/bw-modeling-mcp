@@ -1040,6 +1040,21 @@ function splitMemberGroups(memberXml: string): { keyFigureGroup?: string; others
 }
 
 /**
+ * Strip all groups of a member and re-emit `newGroups` where the first one stood, so the
+ * surrounding member properties keep their order. Without groups they go before the
+ * closing tag.
+ */
+export function replaceMemberGroups(
+  memberXml: string,
+  newGroups: string,
+  firstGroupIdx = splitMemberGroups(memberXml).firstGroupIdx
+): string {
+  const stripped = memberXml.replace(/<Qry:groups\b[^>]*?(\/>|>[\s\S]*?<\/Qry:groups>)/g, '');
+  const at = firstGroupIdx === -1 ? stripped.lastIndexOf('</Qry:member>') : firstGroupIdx;
+  return stripped.slice(0, at) + newGroups + stripped.slice(at);
+}
+
+/**
  * Update a reusable RKF in place: description, base key figure and/or restrictions.
  * Without this the only correction path was delete-and-recreate, which is impossible
  * once the RKF is referenced by a CKF, a structure or a query — and impossible at all
@@ -1133,16 +1148,9 @@ export async function bwUpdateRkf(client: BwClient, args: UpdateRkfArgs): Promis
           applied.push(`${args.restrictions!.length} restriction(s) replaced the previous set`);
         }
 
-        // Strip all existing groups and re-emit them where the first one stood, so the
-        // surrounding member properties keep their order.
-        let stripped = memberXml.replace(/<Qry:groups\b[^>]*?(\/>|>[\s\S]*?<\/Qry:groups>)/g, '');
         const newGroups = `${kyfGroup ?? ''}${keptOthers}${groupsXml ?? ''}`;
-        if (firstGroupIdx === -1) {
-          stripped = stripped.replace(/<\/Qry:member>$/, `${newGroups}</Qry:member>`);
-        } else {
-          stripped = stripped.replace(/<\/Qry:member>$/, `${newGroups}</Qry:member>`);
-        }
-        main = main.replace(memberXml, stripped);
+        const replaced = replaceMemberGroups(memberXml, newGroups, firstGroupIdx);
+        main = main.replace(memberXml, () => replaced);
       }
 
       return head + main;

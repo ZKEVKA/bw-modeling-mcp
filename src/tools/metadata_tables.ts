@@ -24,6 +24,7 @@ import {
 import { readChainLog } from './metadata_chainlog.js';
 import { readAnalysisProcess } from './metadata_apd.js';
 import { readInfoPackage } from './metadata_infopackage.js';
+import { byCodeUnit } from '../compare.js';
 
 /**
  * Read BW object definitions straight from their metadata tables, through the ADT
@@ -951,7 +952,7 @@ async function readCube(client: BwClient, cubeName: string): Promise<string> {
   const fromColumn = (n: string) => {
     if (!isMulti) return '';
     const from = sourcesOf.get(n);
-    return from?.length ? `   ← ${from.sort().join(', ')}` : '   ← (identified in no part)';
+    return from?.length ? `   ← ${[...from].sort(byCodeUnit).join(', ')}` : '   ← (identified in no part)';
   };
 
   const header = `  ${'INFOOBJECT'.padEnd(12)} ${'KIND'.padEnd(20)} ${'TYPE'.padEnd(9)} TEXT` +

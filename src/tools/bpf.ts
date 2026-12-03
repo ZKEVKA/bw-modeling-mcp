@@ -15,6 +15,8 @@
  * that change a template are in bpf_write.ts.
  */
 
+import { byCodeUnit } from '../compare.js';
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type Json = Record<string, any>;
 
@@ -116,7 +118,7 @@ export function sortKeys<T>(value: T): T {
   if (Array.isArray(value)) return value.map((v) => sortKeys(v)) as unknown as T;
   if (value && typeof value === 'object') {
     const out: Json = {};
-    for (const key of Object.keys(value as Json).sort()) out[key] = sortKeys((value as Json)[key]);
+    for (const key of Object.keys(value as Json).sort(byCodeUnit)) out[key] = sortKeys((value as Json)[key]);
     return out as T;
   }
   return value;

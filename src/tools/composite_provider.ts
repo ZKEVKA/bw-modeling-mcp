@@ -32,6 +32,7 @@ import {
   stripTemporalJoin,
   writeTemporalJoin,
 } from './composite_provider_temporal.js';
+import { byCodeUnit } from '../compare.js';
 
 /**
  * The schema version the modeling tools write on create is the major.minor of the content type
@@ -162,7 +163,7 @@ export function resolveGroup(
   if (declared.has(name) || name === DEFAULT_CHARACTERISTIC_GROUP || name === DEFAULT_KEY_FIGURE_GROUP) {
     return name;
   }
-  const known = [...declared.keys()].sort();
+  const known = [...declared.keys()].sort(byCodeUnit);
   throw new Error(
     `CompositeProvider ${cpUpper} has no field group "${name}". ` +
     (known.length ? `Declared groups: ${known.join(', ')}. ` : 'It declares no field groups yet. ') +
@@ -2378,9 +2379,11 @@ export function localNavigationAttributeName(navigationAttribute: string, used: 
   if (base.length < 2) base = `F_${base}`;
   base = base.slice(0, 12).replace(/_+$/, '');
   let name = base;
-  for (let i = 0; used.has(name); i++) {
+  let i = 0;
+  while (used.has(name)) {
     const keep = i >= 100 ? 8 : i >= 10 ? 9 : 10;
     name = `${base.slice(0, keep).replace(/_+$/, '')}${i}`;
+    i++;
   }
   return name;
 }

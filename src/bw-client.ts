@@ -1573,7 +1573,7 @@ export class BwClient {
         .map((a) => a[1].trim())
         .filter((mt) => extractVersion(mt) > 0);
       if (versioned.length === 0) continue;
-      const best = versioned.reduce((a, b) => (extractVersion(b) >= extractVersion(a) ? b : a));
+      const best = versioned.reduce((a, b) => (extractVersion(b) >= extractVersion(a) ? b : a), versioned[0]);
       const existing = discovered.has(key) ? MEDIA_TYPES[key] : undefined;
       if (!existing || extractVersion(best) >= extractVersion(existing)) {
         MEDIA_TYPES[key] = best;

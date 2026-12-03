@@ -294,7 +294,7 @@ export function groupRoutines(rows: Row[]): RoutineSource[] {
     .sort(([a], [b]) => (a === '' ? -1 : b === '' ? 1 : a.localeCompare(b)))
     .map(([field, lines]) => ({
       field,
-      lines: lines.sort((x, y) => x.lnr - y.lnr).map((l) => l.line.replace(/\s+$/, '')),
+      lines: [...lines].sort((x, y) => x.lnr - y.lnr).map((l) => l.line.replace(/\s+$/, '')),
     }));
 }
 
@@ -361,7 +361,7 @@ function columnList(cols: string[]): string {
 async function readSettingRows(client: BwClient, scope: string): Promise<{ rows: Row[]; reduced: boolean }> {
   const statement = (cols: string[]) =>
     `SELECT ${columnList(['LNR', ...cols])}\nFROM rsldpsel WHERE ${scope}`;
-  const byLine = (rows: Row[]) => rows.sort((a, b) => Number(a.LNR) - Number(b.LNR));
+  const byLine = (rows: Row[]) => [...rows].sort((a, b) => Number(a.LNR) - Number(b.LNR));
   try {
     return { rows: byLine(await queryTable(client, statement(SETTING_COLUMNS.map((c) => c.col)), 500)), reduced: false };
   } catch (err) {

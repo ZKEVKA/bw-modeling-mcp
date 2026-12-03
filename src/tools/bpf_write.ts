@@ -482,7 +482,7 @@ export async function bwAddBpfActivity(client: BpfClient, args: AddActivityArgs)
   }
 
   const resourceId = await createWorkspace(client, args.environment, built.resource);
-  const activity: Json = Object.assign(draftActivity, {
+  Object.assign(draftActivity, {
     ActivityInstruction: args.instruction ?? '',
     ActivityMaps: [],
     ActivityName: name,

@@ -120,7 +120,7 @@ export function assertRepositoryPath(path: string): void {
     }
     if (decoded === '.' || decoded === '..') throw invalid();
   }
-  if (path && !new URL(`${BASE}/${path}`, 'http://bw').pathname.startsWith(CHILDREN_PREFIX)) throw invalid();
+  if (path && !new URL(`${BASE}/${path}`, 'https://bw').pathname.startsWith(CHILDREN_PREFIX)) throw invalid();
 }
 
 export async function bwListContents(client: BwClient, path: string): Promise<string> {

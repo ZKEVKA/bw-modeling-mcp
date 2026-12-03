@@ -469,7 +469,8 @@ export async function applyInfosourceUpdate(
       let plainName = change.newName !== undefined ? up(change.newName) : name.replace(/^\d/, '');
       if (change.newName === undefined) {
         const base = plainName;
-        for (let n = 1; plainName !== name && indexOf(plainName) >= 0; n++) plainName = `${base}${n}`;
+        let n = 1;
+        while (plainName !== name && indexOf(plainName) >= 0) plainName = `${base}${n++}`;
       } else if (plainName !== name && indexOf(plainName) >= 0) {
         throw new Error(`The InfoSource already has a field ${plainName}.`);
       }

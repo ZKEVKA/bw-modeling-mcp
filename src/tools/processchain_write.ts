@@ -1,4 +1,5 @@
 import { BwClient, bw4ChainSeg, bw4Seg, maskSetCookie } from '../bw-client.js';
+import { byCodeUnit } from '../compare.js';
 
 const BASE = '/sap/bc/http/sap/bw4/v1/modeling/processchains';
 const DECISION_VARIANTS_BASE = '/sap/bc/http/sap/bw4/v1/modeling/processtypes/decision/variants';
@@ -1895,7 +1896,7 @@ function resolveStrandEnd(model: any, exclude: Set<number> = new Set()): number 
         String(nodes[i].sProcessType ?? '').toUpperCase() !== 'TRIGGER'
     );
   if (!terminals.length) throw new Error('No terminal strand end found to append to.');
-  return terminals.sort((a, b) => distFromTrigger(a) - distFromTrigger(b))[0];
+  return [...terminals].sort((a, b) => distFromTrigger(a) - distFromTrigger(b))[0];
 }
 
 // Place an already-appended block of nodes into the chain according to the caller's
@@ -1936,6 +1937,14 @@ function placeBlock(
 }
 
 // Terminal strand ends: nodes with no outgoing edge, excluding the TRIGGER.
+/** Connect two steps on success and, unless only the success path is wanted, on failure too. */
+function linkSteps(edges: any[], from: number, to: number, edgeMode: 'both' | 'success_only'): void {
+  edges.push({ iNodeIndexFrom: from, iNodeIndexTo: to, sStatus: 'positive', sSubStatus: '00' });
+  if (edgeMode !== 'success_only') {
+    edges.push({ iNodeIndexFrom: from, iNodeIndexTo: to, sStatus: 'negative', sSubStatus: '00' });
+  }
+}
+
 function countTerminalStrands(ns: any[], es: any[]): number {
   const out = new Set(es.map((e: any) => e.iNodeIndexFrom));
   return ns.filter((n, i) => !out.has(i) && String(n.sProcessType ?? '').toUpperCase() !== 'TRIGGER').length;
@@ -1973,12 +1982,7 @@ export async function bwAppendProcessChainDtp(
         iAutoRepeatWaitDuration: 0, iDebugWaitDuration: 0, sNotificationFailure: '', sNotificationSuccess: '',
         sProcessVariant: dtp, sVariantDescription: '',
       });
-      const link = (from: number, to: number) => {
-        edges.push({ iNodeIndexFrom: from, iNodeIndexTo: to, sStatus: 'positive', sSubStatus: '00' });
-        if (edgeMode !== 'success_only') {
-          edges.push({ iNodeIndexFrom: from, iNodeIndexTo: to, sStatus: 'negative', sSubStatus: '00' });
-        }
-      };
+      const link = (from: number, to: number) => linkSteps(edges, from, to, edgeMode);
 
       const blockIndices = [dtpIdx];
       const added: string[] = [dtp];
@@ -2176,12 +2180,7 @@ export async function bwAddProcessChainProgram(
       nodes.push(node);
       model.aInlineVariant.push(inlineVariant);
 
-      const link = (from: number, to: number) => {
-        edges.push({ iNodeIndexFrom: from, iNodeIndexTo: to, sStatus: 'positive', sSubStatus: '00' });
-        if (edgeMode !== 'success_only') {
-          edges.push({ iNodeIndexFrom: from, iNodeIndexTo: to, sStatus: 'negative', sSubStatus: '00' });
-        }
-      };
+      const link = (from: number, to: number) => linkSteps(edges, from, to, edgeMode);
 
       const placement = placeBlock(model, [newIdx], { before, after, predecessor }, link);
 
@@ -2463,7 +2462,7 @@ export async function bwAddProcessChainPlanningSwitch(
   }
 
   const rows = await lookupPlanningDatastores(client, datastores);
-  const wanted = [...datastores].sort().join(',');
+  const wanted = [...datastores].sort(byCodeUnit).join(',');
   const listText = datastores.join(', ');
   const descriptionFor = (type: string) =>
     (params.description ?? `${type === 'PLSWITCHL' ? 'Load mode' : 'Planning mode'}: ${listText}`).slice(0, 60);
@@ -2479,15 +2478,10 @@ export async function bwAddProcessChainPlanningSwitch(
         nodes.findIndex((n) => {
           if (String(n.sProcessType ?? '').toUpperCase() !== type) return false;
           const iv = model.aInlineVariant.find((v: any) => v.sProcessVariant === n.sProcessVariant);
-          return [...planningSwitchDatastores(iv?.oDetail)].sort().join(',') === wanted;
+          return [...planningSwitchDatastores(iv?.oDetail)].sort(byCodeUnit).join(',') === wanted;
         });
 
-      const link = (from: number, to: number) => {
-        edges.push({ iNodeIndexFrom: from, iNodeIndexTo: to, sStatus: 'positive', sSubStatus: '00' });
-        if (edgeMode !== 'success_only') {
-          edges.push({ iNodeIndexFrom: from, iNodeIndexTo: to, sStatus: 'negative', sSubStatus: '00' });
-        }
-      };
+      const link = (from: number, to: number) => linkSteps(edges, from, to, edgeMode);
 
       const addNode = (type: 'PLSWITCHL' | 'PLSWITCHP'): number => {
         const idx = nodes.length;

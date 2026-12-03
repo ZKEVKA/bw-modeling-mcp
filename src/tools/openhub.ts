@@ -501,7 +501,7 @@ export async function bwUpdateOpenHub(client: BwClient, openHubName: string, o: 
     if (isTable) {
       const dbTag = () => xml.match(/<databaseProperties\b[^>]*>/)?.[0] ?? '';
       const technicalKey = o.useTechnicalKey ?? attr(dbTag(), 'useTechnicalKey') === 'true';
-      let writeMode = o.writeMode ?? attr(dbTag(), 'writeMode');
+      const writeMode = o.writeMode ?? attr(dbTag(), 'writeMode');
       if (o.useTechnicalKey !== undefined) {
         xml = setElementAttr(xml, 'databaseProperties', 'useTechnicalKey', String(o.useTechnicalKey), name);
         applied.push(`technical key ${o.useTechnicalKey}`);
@@ -512,7 +512,6 @@ export async function bwUpdateOpenHub(client: BwClient, openHubName: string, o: 
             applied.push('semantic key removed (technical key)');
           }
           if (writeMode === 'OVERWRITE' && o.writeMode === undefined) {
-            writeMode = 'DEL_INSERT';
             xml = setElementAttr(xml, 'databaseProperties', 'writeMode', 'DEL_INSERT', name);
             applied.push('write mode DEL_INSERT (overwrite needs a semantic key)');
           }

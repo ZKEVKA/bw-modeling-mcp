@@ -463,7 +463,7 @@ export async function bwUpdateQueryCharacteristic(
   return JSON.stringify({
     success: true,
     query_name: args.query_name.toUpperCase(),
-    characteristics: report.sort((a, b) => a.characteristic.localeCompare(b.characteristic)),
+    characteristics: [...report].sort((a, b) => a.characteristic.localeCompare(b.characteristic)),
     ...(textLanguage && args.characteristics.some((c) => c.description !== undefined && c.description !== 'default')
       ? { description_language: textLanguage }
       : {}),

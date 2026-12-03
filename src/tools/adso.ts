@@ -12,6 +12,7 @@ import {
   setIndexes, setHashKey, changeFieldGroups, changeField, initializeFields, readIndexes, readFieldGroups, setCriteria, readCriteria,
   type IndexSpec, type FieldGroupChanges, type FieldChange, type FieldInitialization, type Criterion,
 } from './adso_structure.js';
+import { byCodeUnit } from '../compare.js';
 
 // ── aDSO type presets ────────────────────────────────────────────────────────
 
@@ -882,7 +883,7 @@ export function resolveFieldGroup(adsoXml: string, requested: string, adsoUpper:
   const groups = adsoFieldGroups(adsoXml);
   const value = groups.get(name);
   if (value) return value;
-  const known = [...groups.keys()].sort();
+  const known = [...groups.keys()].sort(byCodeUnit);
   throw new Error(
     `aDSO ${adsoUpper} has no field group "${name}". ` +
     (known.length

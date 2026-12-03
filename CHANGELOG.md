@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **`bw_update_rkf` keeps the order of the member properties** — the restrictions and the base key figure were re-emitted at the end of the member instead of where the previous groups stood, so properties that followed the groups ended up in front of them. They now take the place of the first previous group. A `$` in a restriction value is also written as given; before, sequences such as `$&` were interpreted as replacement patterns.
+
 ## [2.2.0] — 2026-12-01
 
 ### Added
