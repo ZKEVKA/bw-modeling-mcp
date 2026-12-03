@@ -6,6 +6,7 @@ scripts/
 docs/
 payloads/
 tsconfig.json
+eslint.config.mjs
 *.md
 poc/
 playbooks/
