@@ -279,6 +279,54 @@ export async function bwGetCkf(client: BwClient, componentName: string): Promise
 
 // ── bw_get_rkf ───────────────────────────────────────────────────────────────
 
+/**
+ * The key figure a 1KYFNM selection token stands for, or undefined when the token is of
+ * another type and leaves the current value as it is.
+ */
+function keyFigureSelection(
+  token: Record<string, unknown>,
+  ckfMap: Map<string, ComponentEntry>,
+  rkfMap: Map<string, ComponentEntry>
+): { name: string } | undefined {
+  const tType = token['@_xsi:type'] as string;
+  if (tType === 'Qry:SelectionTokenForComponent') {
+    const compId = token['@_component'] as string;
+    return {
+      name:
+        ckfMap.get(compId)?.technicalName ??
+        rkfMap.get(compId)?.technicalName ??
+        compId,
+    };
+  }
+  if (tType === 'Qry:SelectionRange') {
+    // Direct base IOBJ key figure
+    const fromValue = token['Qry:fromValue'] as Record<string, unknown> | undefined;
+    return { name: (fromValue?.['Qry:value'] as string) ?? '' };
+  }
+  return undefined;
+}
+
+type RkfFilter = {
+  infoObject: string;
+  operator: string;
+  exclude: boolean;
+  values: string[];
+};
+
+function rkfFilter(infoObject: string, token: Record<string, unknown>): RkfFilter {
+  const fromValue = token['Qry:fromValue'] as Record<string, unknown> | undefined;
+  const internalValue =
+    (fromValue?.['@_internalValue'] as string) ??
+    (fromValue?.['Qry:value'] as string) ??
+    '';
+  return {
+    infoObject,
+    operator: (token['@_operator'] as string) ?? '',
+    exclude: token['@_exclude'] === 'true' || token['@_exclude'] === true,
+    values: internalValue ? [internalValue] : [],
+  };
+}
+
 export async function bwGetRkf(client: BwClient, componentName: string): Promise<string> {
   const path = `/sap/bw/modeling/rkf/${bwSeg(componentName)}/a`;
   const { body } = await client.get(path, rkfAccept());
@@ -299,12 +347,7 @@ export async function bwGetRkf(client: BwClient, componentName: string): Promise
   const groups = ensureArray(member?.['Qry:groups']) as Record<string, unknown>[];
 
   let baseMeasure = '';
-  const filters: Array<{
-    infoObject: string;
-    operator: string;
-    exclude: boolean;
-    values: string[];
-  }> = [];
+  const filters: RkfFilter[] = [];
 
   for (const g of groups) {
     const infoObject = (g['@_infoObject'] as string) ?? '';
@@ -313,33 +356,11 @@ export async function bwGetRkf(client: BwClient, componentName: string): Promise
     if (infoObject === '1KYFNM') {
       const token = tokens[0];
       if (!token) continue;
-      const tType = token['@_xsi:type'] as string;
-      if (tType === 'Qry:SelectionTokenForComponent') {
-        const compId = token['@_component'] as string;
-        baseMeasure =
-          ckfMap.get(compId)?.technicalName ??
-          rkfMap.get(compId)?.technicalName ??
-          compId;
-      } else if (tType === 'Qry:SelectionRange') {
-        // Direct base IOBJ key figure
-        const fromValue = token['Qry:fromValue'] as Record<string, unknown> | undefined;
-        baseMeasure = (fromValue?.['Qry:value'] as string) ?? '';
-      }
+      const selection = keyFigureSelection(token, ckfMap, rkfMap);
+      if (selection) baseMeasure = selection.name;
     } else {
       // Characteristic filter — one entry per SelectionRange token
-      for (const token of tokens) {
-        const fromValue = token['Qry:fromValue'] as Record<string, unknown> | undefined;
-        const internalValue =
-          (fromValue?.['@_internalValue'] as string) ??
-          (fromValue?.['Qry:value'] as string) ??
-          '';
-        filters.push({
-          infoObject,
-          operator: (token['@_operator'] as string) ?? '',
-          exclude: token['@_exclude'] === 'true' || token['@_exclude'] === true,
-          values: internalValue ? [internalValue] : [],
-        });
-      }
+      for (const token of tokens) filters.push(rkfFilter(infoObject, token));
     }
   }
 
@@ -383,6 +404,45 @@ function buildLocalMemberMap(members: Record<string, unknown>[]): Map<string, st
   return map;
 }
 
+function memberCharacteristicValues(tokens: Record<string, unknown>[]): string[] {
+  return tokens
+    .map((t) => {
+      const fv = t['Qry:fromValue'] as Record<string, unknown> | undefined;
+      return (fv?.['@_internalValue'] as string) ?? (fv?.['Qry:value'] as string) ?? '';
+    })
+    .filter(Boolean);
+}
+
+/** The referenced key figure and the characteristic filters of a selection member. */
+function addSelectionMemberDetails(
+  result: Record<string, unknown>,
+  member: Record<string, unknown>,
+  ckfMap: Map<string, ComponentEntry>,
+  rkfMap: Map<string, ComponentEntry>
+): void {
+  const groups = ensureArray(member['Qry:groups']) as Record<string, unknown>[];
+  let referencedComponent: string | undefined;
+  const characteristicFilters: Array<{ infoObject: string; values: string[] }> = [];
+
+  for (const g of groups) {
+    const infoObject = (g['@_infoObject'] as string) ?? '';
+    const tokens = ensureArray(g['Qry:tokens']) as Record<string, unknown>[];
+
+    if (infoObject === '1KYFNM') {
+      const token = tokens[0];
+      if (!token) continue;
+      const selection = keyFigureSelection(token, ckfMap, rkfMap);
+      if (selection) referencedComponent = selection.name;
+    } else {
+      const values = memberCharacteristicValues(tokens);
+      if (values.length > 0) characteristicFilters.push({ infoObject, values });
+    }
+  }
+
+  if (referencedComponent !== undefined) result['referenced_component'] = referencedComponent;
+  if (characteristicFilters.length > 0) result['characteristic_filters'] = characteristicFilters;
+}
+
 function parseMember(
   member: Record<string, unknown>,
   position: number,
@@ -405,41 +465,7 @@ function parseMember(
       ? renderFormula(formulaToken, ckfMap, rkfMap, localMemberMap)
       : '';
   } else {
-    const groups = ensureArray(member['Qry:groups']) as Record<string, unknown>[];
-    let referencedComponent: string | undefined;
-    const characteristicFilters: Array<{ infoObject: string; values: string[] }> = [];
-
-    for (const g of groups) {
-      const infoObject = (g['@_infoObject'] as string) ?? '';
-      const tokens = ensureArray(g['Qry:tokens']) as Record<string, unknown>[];
-
-      if (infoObject === '1KYFNM') {
-        const token = tokens[0];
-        if (!token) continue;
-        const tType = token['@_xsi:type'] as string;
-        if (tType === 'Qry:SelectionTokenForComponent') {
-          const compId = token['@_component'] as string;
-          referencedComponent =
-            ckfMap.get(compId)?.technicalName ??
-            rkfMap.get(compId)?.technicalName ??
-            compId;
-        } else if (tType === 'Qry:SelectionRange') {
-          const fromValue = token['Qry:fromValue'] as Record<string, unknown> | undefined;
-          referencedComponent = (fromValue?.['Qry:value'] as string) ?? '';
-        }
-      } else {
-        const values = tokens
-          .map((t) => {
-            const fv = t['Qry:fromValue'] as Record<string, unknown> | undefined;
-            return (fv?.['@_internalValue'] as string) ?? (fv?.['Qry:value'] as string) ?? '';
-          })
-          .filter(Boolean);
-        if (values.length > 0) characteristicFilters.push({ infoObject, values });
-      }
-    }
-
-    if (referencedComponent !== undefined) result['referenced_component'] = referencedComponent;
-    if (characteristicFilters.length > 0) result['characteristic_filters'] = characteristicFilters;
+    addSelectionMemberDetails(result, member, ckfMap, rkfMap);
   }
 
   const childMembersRaw = ensureArray(member['Qry:childMembers']) as Record<string, unknown>[];

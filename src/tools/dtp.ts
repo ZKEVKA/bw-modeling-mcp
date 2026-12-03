@@ -323,6 +323,146 @@ function parseDtpXml(xml: string, status: string): DtpInfo {
   };
 }
 
+const yesNo = (v: string | undefined) => (v === 'true' ? 'yes' : 'no');
+
+/** The option name of a model literal, or the literal itself when no option maps to it. */
+const pickLiteral = <T extends string>(map: Record<T, string>, literal: string | undefined): string =>
+  (Object.entries(map).find(([, l]) => l === literal)?.[0] as string | undefined) ?? (literal ?? '');
+
+const withDescription = (text: string, description: string) => text + (description ? ` — ${description}` : '');
+
+function extractionModeLabel(mode: string): string {
+  if (mode === 'F') return 'Full';
+  if (mode === 'D') return 'Delta';
+  return mode;
+}
+
+function dtpHeaderLines(info: DtpInfo): string[] {
+  return [
+    `DTP: ${info.name}`,
+    `Status: ${info.status}`,
+    `Description: ${info.description}`,
+    '',
+    withDescription(`Source: ${info.source.type} ${info.source.name}`, info.source.description),
+    withDescription(`Target: ${info.target.type} ${info.target.name}`, info.target.description),
+    withDescription(`Transformation: ${info.transformation.name}`, info.transformation.description),
+    '',
+    `── Extraction Settings ──`,
+    `  Mode:        ${extractionModeLabel(info.extractionMode)} (${info.extractionMode})`,
+    `  Package Size: ${info.packageSize}`,
+    `  Parallel Extraction: ${info.parallelExtraction || 'false'}`,
+  ];
+}
+
+function dtpSettingsLines(info: DtpInfo): string[] {
+  const rs = info.requestSelection;
+  const ex = info.execution;
+  const eh = info.errorHandling;
+  const serverName = info.batchManager['serverName'];
+  return [
+    '',
+    `── Request Selection ──`,
+    `  Extract all green requests:           ${yesNo(rs['extractAllGreenRequests'])}`,
+    `  Retrieve until no more new data:      ${yesNo(rs['retrieveUntilNoMoreNewData'])}`,
+    `  Get all new data request by request:  ${yesNo(rs['getAllNewDataRequestByRequest'])}`,
+    `  Delta init without data:              ${yesNo(rs['deltaInitWithoutData'])}`,
+    `  Only retrieve last request:           ${yesNo(rs['onlyRetrieveLastRequest'])}`,
+    `  Only get delta once:                  ${yesNo(rs['onlyGetDeltaOnce'])}`,
+    '',
+    `── Execution ──`,
+    `  Processing mode:         ${ex['processingMode'] ?? ''}`,
+    `  SAP HANA execution:      ${yesNo(info.hanaExecution['selected'])}${info.hanaExecution['allowed'] === 'true' ? ' (allowed)' : ''}`,
+    `  Technical request status: ${ex['technicalRequestStatus'] === 'X' ? 'red' : 'green'}`,
+    `  Overall request status:  ${ex['overallStatusOfRequest'] === 'M' ? 'manual' : 'automatic'}`,
+    `  Repeat red requests in process chain: ${yesNo(ex['automaticallyRepeatRedRequestsInProcessChain'])}`,
+    '',
+    `── Error Handling ──`,
+    `  Request handling:        ${pickLiteral(REQUEST_HANDLING_LITERAL, eh['requestHandling'])}`,
+    `  Errors per package:      ${eh['numberOfErrorsPerPackage'] ?? '0'}`,
+    `  Track records:           ${yesNo(eh['trackRecords'])}`,
+    '',
+    `── Runtime / Batch Manager ──`,
+    `  Level of detail:         ${pickLiteral(LEVEL_OF_DETAIL_LITERAL, info.levelOfDetail)}`,
+    `  Parallel processes:      ${info.batchManager['parallelProcesses'] ?? ''}`,
+    `  Batch class:             ${pickLiteral(BATCH_CLASS_LITERAL, info.batchManager['batchClass'])}`,
+    `  Server type:             ${pickLiteral(SERVER_TYPE_LITERAL, info.batchManager['serverType'])}${serverName ? ` (${serverName})` : ''}`,
+    '',
+    `── Filter Fields (${info.filterFields.length}) ──`,
+  ];
+}
+
+function dtpSelectionLine(s: DtpFilterSelection): string {
+  const sign = s.excluding ? 'E' : 'I';
+  const val = s.low === '' ? "'' (BW initial value)" : `"${s.low}"`;
+  const range = s.high === '' ? '' : ` .. "${s.high}"`;
+  return `    → [${sign}] ${s.operator} ${val}${range}`;
+}
+
+function dtpFilterFieldLines(filterFields: DtpFilterField[]): string[] {
+  if (filterFields.length === 0) return ['  (no filter fields)'];
+  const lines: string[] = [];
+  for (const f of filterFields) {
+    lines.push(`  [${f.selected ? 'selected' : 'inactive'}] ${f.name} (${f.dtaName})`);
+    for (const s of f.selections) lines.push(dtpSelectionLine(s));
+    if (f.hasRoutine) {
+      lines.push(`    → Routine (${f.routineCode.length} lines):`);
+      for (const codeLine of f.routineCode) {
+        lines.push(`       ${codeLine}`);
+      }
+    }
+    if (!f.hasRoutine && f.selections.length === 0) {
+      lines.push('    → (no selection / no routine)');
+    }
+  }
+  return lines;
+}
+
+function dtpSemanticGroupLines(fields: DtpInfo['semanticGroupFields']): string[] {
+  const sgSelected = fields.filter((f) => f.isKey);
+  const sgAvailable = fields.filter((f) => !f.isKey);
+  const lines = ['', `── Semantic Group (${sgSelected.length} of ${fields.length} selected) ──`];
+  if (fields.length === 0) {
+    lines.push('  (no semantic group available for this DTP)');
+    return lines;
+  }
+  if (sgSelected.length === 0) {
+    lines.push('  (no field selected)');
+  }
+  for (const f of sgSelected) {
+    lines.push(`  [key] ${withDescription(f.name, f.description)}`);
+  }
+  if (sgAvailable.length > 0) {
+    lines.push(`  Available: ${sgAvailable.map((f) => f.name).join(', ')}`);
+  }
+  return lines;
+}
+
+function dtpGlobalRoutineLines(globalRoutineCode: string[]): string[] {
+  if (globalRoutineCode.length === 0) return [];
+  return ['', '── Global Routine Code ──', ...globalRoutineCode.map((line) => `  ${line}`)];
+}
+
+/** An admissible value as shown: flags as on/off, the empty value of other settings as "". */
+function admissibleValueLabel(flag: boolean | undefined, v: string): string {
+  if (flag) {
+    if (v === 'X') return 'on';
+    return v === '' ? 'off' : v;
+  }
+  return v === '' ? '""' : v;
+}
+
+function dtpAdmissibleLines(admissible: Map<string, string[]>): string[] {
+  if (admissible.size === 0) return [];
+  const lines = ['', `── Admissible Settings (what the server allows for this DTP) ──`];
+  for (const [attribute, values] of admissible) {
+    const def = DTP_ADMISSIBLE_SETTINGS[attribute];
+    const shown = values.map((v) => admissibleValueLabel(def?.flag, v));
+    const fixed = values.length <= 1 ? ' (fixed)' : '';
+    lines.push(`  ${attribute}${def ? ` — ${def.label}` : ''}: ${shown.join(' | ')}${fixed}`);
+  }
+  return lines;
+}
+
 /**
  * bw_get_dtp — read a DTP definition and return a structured summary + raw XML.
  *
@@ -340,122 +480,14 @@ export async function bwGetDtp(client: BwClient, dtpName: string, format: 'text'
 
   const info = parseDtpXml(result.body, status);
 
-  const modeLabel = info.extractionMode === 'F' ? 'Full' : info.extractionMode === 'D' ? 'Delta' : info.extractionMode;
-
-  const lines: string[] = [
-    `DTP: ${info.name}`,
-    `Status: ${info.status}`,
-    `Description: ${info.description}`,
-    '',
-    `Source: ${info.source.type} ${info.source.name}` + (info.source.description ? ` — ${info.source.description}` : ''),
-    `Target: ${info.target.type} ${info.target.name}` + (info.target.description ? ` — ${info.target.description}` : ''),
-    `Transformation: ${info.transformation.name}` + (info.transformation.description ? ` — ${info.transformation.description}` : ''),
-    '',
-    `── Extraction Settings ──`,
-    `  Mode:        ${modeLabel} (${info.extractionMode})`,
-    `  Package Size: ${info.packageSize}`,
-    `  Parallel Extraction: ${info.parallelExtraction || 'false'}`,
-  ];
-
-  const yesNo = (v: string | undefined) => (v === 'true' ? 'yes' : 'no');
-  const pick = <T extends string>(map: Record<T, string>, literal: string | undefined): string =>
-    (Object.entries(map).find(([, l]) => l === literal)?.[0] as string | undefined) ?? (literal ?? '');
-  const rs = info.requestSelection;
-  lines.push(
-    '',
-    `── Request Selection ──`,
-    `  Extract all green requests:           ${yesNo(rs['extractAllGreenRequests'])}`,
-    `  Retrieve until no more new data:      ${yesNo(rs['retrieveUntilNoMoreNewData'])}`,
-    `  Get all new data request by request:  ${yesNo(rs['getAllNewDataRequestByRequest'])}`,
-    `  Delta init without data:              ${yesNo(rs['deltaInitWithoutData'])}`,
-    `  Only retrieve last request:           ${yesNo(rs['onlyRetrieveLastRequest'])}`,
-    `  Only get delta once:                  ${yesNo(rs['onlyGetDeltaOnce'])}`,
-  );
-  const ex = info.execution;
-  const eh = info.errorHandling;
-  lines.push(
-    '',
-    `── Execution ──`,
-    `  Processing mode:         ${ex['processingMode'] ?? ''}`,
-    `  SAP HANA execution:      ${yesNo(info.hanaExecution['selected'])}${info.hanaExecution['allowed'] === 'true' ? ' (allowed)' : ''}`,
-    `  Technical request status: ${ex['technicalRequestStatus'] === 'X' ? 'red' : 'green'}`,
-    `  Overall request status:  ${ex['overallStatusOfRequest'] === 'M' ? 'manual' : 'automatic'}`,
-    `  Repeat red requests in process chain: ${yesNo(ex['automaticallyRepeatRedRequestsInProcessChain'])}`,
-    '',
-    `── Error Handling ──`,
-    `  Request handling:        ${pick(REQUEST_HANDLING_LITERAL, eh['requestHandling'])}`,
-    `  Errors per package:      ${eh['numberOfErrorsPerPackage'] ?? '0'}`,
-    `  Track records:           ${yesNo(eh['trackRecords'])}`,
-    '',
-    `── Runtime / Batch Manager ──`,
-    `  Level of detail:         ${pick(LEVEL_OF_DETAIL_LITERAL, info.levelOfDetail)}`,
-    `  Parallel processes:      ${info.batchManager['parallelProcesses'] ?? ''}`,
-    `  Batch class:             ${pick(BATCH_CLASS_LITERAL, info.batchManager['batchClass'])}`,
-    `  Server type:             ${pick(SERVER_TYPE_LITERAL, info.batchManager['serverType'])}${info.batchManager['serverName'] ? ` (${info.batchManager['serverName']})` : ''}`,
-    '',
-    `── Filter Fields (${info.filterFields.length}) ──`,
-  );
-
-  if (info.filterFields.length === 0) {
-    lines.push('  (no filter fields)');
-  } else {
-    for (const f of info.filterFields) {
-      lines.push(`  [${f.selected ? 'selected' : 'inactive'}] ${f.name} (${f.dtaName})`);
-      if (f.selections.length > 0) {
-        for (const s of f.selections) {
-          const sign = s.excluding ? 'E' : 'I';
-          const val = s.low === '' ? "'' (BW initial value)" : `"${s.low}"`;
-          const range = s.high === '' ? '' : ` .. "${s.high}"`;
-          lines.push(`    → [${sign}] ${s.operator} ${val}${range}`);
-        }
-      }
-      if (f.hasRoutine) {
-        lines.push(`    → Routine (${f.routineCode.length} lines):`);
-        for (const codeLine of f.routineCode) {
-          lines.push(`       ${codeLine}`);
-        }
-      }
-      if (!f.hasRoutine && f.selections.length === 0) {
-        lines.push('    → (no selection / no routine)');
-      }
-    }
-  }
-
-  const sgSelected = info.semanticGroupFields.filter((f) => f.isKey);
-  const sgAvailable = info.semanticGroupFields.filter((f) => !f.isKey);
-  lines.push('', `── Semantic Group (${sgSelected.length} of ${info.semanticGroupFields.length} selected) ──`);
-  if (info.semanticGroupFields.length === 0) {
-    lines.push('  (no semantic group available for this DTP)');
-  } else {
-    if (sgSelected.length === 0) {
-      lines.push('  (no field selected)');
-    }
-    for (const f of sgSelected) {
-      lines.push(`  [key] ${f.name}${f.description ? ` — ${f.description}` : ''}`);
-    }
-    if (sgAvailable.length > 0) {
-      lines.push(`  Available: ${sgAvailable.map((f) => f.name).join(', ')}`);
-    }
-  }
-
-  if (info.globalRoutineCode.length > 0) {
-    lines.push('', '── Global Routine Code ──');
-    for (const line of info.globalRoutineCode) {
-      lines.push(`  ${line}`);
-    }
-  }
-
-  if (info.admissible.size > 0) {
-    lines.push('', `── Admissible Settings (what the server allows for this DTP) ──`);
-    for (const [attribute, values] of info.admissible) {
-      const def = DTP_ADMISSIBLE_SETTINGS[attribute];
-      const shown = values.map((v) => (def?.flag ? (v === 'X' ? 'on' : v === '' ? 'off' : v) : v === '' ? '""' : v));
-      const fixed = values.length <= 1 ? ' (fixed)' : '';
-      lines.push(`  ${attribute}${def ? ` — ${def.label}` : ''}: ${shown.join(' | ')}${fixed}`);
-    }
-  }
-
-  return lines.join('\n');
+  return [
+    ...dtpHeaderLines(info),
+    ...dtpSettingsLines(info),
+    ...dtpFilterFieldLines(info.filterFields),
+    ...dtpSemanticGroupLines(info.semanticGroupFields),
+    ...dtpGlobalRoutineLines(info.globalRoutineCode),
+    ...dtpAdmissibleLines(info.admissible),
+  ].join('\n');
 }
 
 // ── DTP lock release ──────────────────────────────────────────────────────────
@@ -564,6 +596,47 @@ function parseFieldOperators(fieldBlock: string): FieldOperator[] {
   }));
 }
 
+function assertOperatorPublished(operator: string, excluding: boolean, operators: FieldOperator[], fieldName: string): void {
+  const match = operators.find((o) => o.operator === operator);
+  if (!match) {
+    throw new Error(
+      `Operator '${operator}' is not supported for filter field '${fieldName}'. ` +
+      `Supported: ${operators.map((o) => o.operator).join(', ')}.`
+    );
+  }
+  if (excluding && !match.excluding) {
+    throw new Error(
+      `Operator '${operator}' cannot be used excluding (sign 'E') on filter field '${fieldName}'. ` +
+      `Excluding is available for: ${operators.filter((o) => o.excluding).map((o) => o.operator).join(', ') || 'none'}.`
+    );
+  }
+  if (!excluding && !match.including) {
+    throw new Error(
+      `Operator '${operator}' cannot be used including (sign 'I') on filter field '${fieldName}'.`
+    );
+  }
+}
+
+/** Structural rules on low/high, which do not depend on the field. */
+function assertSelectionBounds(operator: string, low: string, high: string, fieldName: string): void {
+  if (operator === 'Between') {
+    if (low === '' || high === '') {
+      throw new Error(`Operator 'Between' on filter field '${fieldName}' requires both low and high.`);
+    }
+  } else if (high !== '') {
+    throw new Error(
+      `Only operator 'Between' takes a high value — field '${fieldName}' uses '${operator}'.`
+    );
+  } else if (low === '' && operator !== 'Equal' && operator !== 'NotEqual') {
+    // The empty string is the selection on the BW initial value; only the equality
+    // operators express it.
+    throw new Error(
+      `An empty low value (BW initial value) is only valid with 'Equal' or 'NotEqual' — ` +
+      `field '${fieldName}' uses '${operator}'.`
+    );
+  }
+}
+
 /**
  * Validate one selection against the operators the field publishes. Validating against the
  * document instead of a compiled-in enum keeps the tool honest when a field offers fewer
@@ -583,44 +656,10 @@ function validateSelection(
 
   // Fields without a published operator list are not validated — only the structural rules
   // below apply, which do not depend on the field.
-  if (operators.length > 0) {
-    const match = operators.find((o) => o.operator === operator);
-    if (!match) {
-      throw new Error(
-        `Operator '${operator}' is not supported for filter field '${fieldName}'. ` +
-        `Supported: ${operators.map((o) => o.operator).join(', ')}.`
-      );
-    }
-    if (excluding && !match.excluding) {
-      throw new Error(
-        `Operator '${operator}' cannot be used excluding (sign 'E') on filter field '${fieldName}'. ` +
-        `Excluding is available for: ${operators.filter((o) => o.excluding).map((o) => o.operator).join(', ') || 'none'}.`
-      );
-    }
-    if (!excluding && !match.including) {
-      throw new Error(
-        `Operator '${operator}' cannot be used including (sign 'I') on filter field '${fieldName}'.`
-      );
-    }
-  }
+  if (operators.length > 0) assertOperatorPublished(operator, excluding, operators, fieldName);
 
   const high = sel.high ?? '';
-  if (operator === 'Between') {
-    if (sel.low === '' || high === '') {
-      throw new Error(`Operator 'Between' on filter field '${fieldName}' requires both low and high.`);
-    }
-  } else if (high !== '') {
-    throw new Error(
-      `Only operator 'Between' takes a high value — field '${fieldName}' uses '${operator}'.`
-    );
-  } else if (sel.low === '' && operator !== 'Equal' && operator !== 'NotEqual') {
-    // The empty string is the selection on the BW initial value; only the equality
-    // operators express it.
-    throw new Error(
-      `An empty low value (BW initial value) is only valid with 'Equal' or 'NotEqual' — ` +
-      `field '${fieldName}' uses '${operator}'.`
-    );
-  }
+  assertSelectionBounds(operator, sel.low, high, fieldName);
 
   return { operator, excluding, low: sel.low, high: operator === 'Between' ? high : undefined };
 }
@@ -899,6 +938,129 @@ export interface CreateDtpArgs {
 }
 
 /**
+ * Source element attributes. For ADSO/TRCS sources tlogo and type coincide and the name is
+ * passed through. For a DataSource source (source_type "RSDS") tlogo and type differ
+ * (tlogo "RSDS", type "DTASRC") and the name is the RSDS compound key.
+ */
+function dtpSourceAttrs(srcType: string, srcName: string, sourceSystem: string | undefined): { tlogo: string; type: string; name: string } {
+  if (srcType !== 'RSDS') return { tlogo: srcType, type: srcType, name: srcName };
+  if (!sourceSystem) {
+    throw new Error(
+      'source_type "RSDS" (DataSource source) requires source_system to build the ' +
+      'RSDS compound source name.'
+    );
+  }
+  // RSDS compound key: DataSource name left-justified in a 30-char field, then the
+  // source system name appended with no trailing padding (total length 40).
+  return { tlogo: 'RSDS', type: 'DTASRC', name: srcName.padEnd(30, ' ') + sourceSystem.toUpperCase() };
+}
+
+/**
+ * Target element attributes. For ADSO/TRCS targets tlogo and type coincide. For an
+ * InfoObject target (target_type "IOBJ") they differ: tlogo "IOBJ" (object kind) but the
+ * type carries the loaded sub-object role — the same tlogo != type pattern as the RSDS
+ * source. The role is selected by target_object_subtype: ATTR → IOBJA (attributes, default),
+ * TEXT → IOBJT (texts), HIER → IOBJH (hierarchies). The type code must match the sub-object
+ * fed by the transformation chain, otherwise the server rejects the create with
+ * SADT_RESOURCE 006 (verified against the GUI reference trace: <target ... type="IOBJT"/>).
+ */
+function dtpTargetAttrs(tgtType: string, targetObjectSubtype: string | undefined): { tlogo: string; type: string } {
+  if (tgtType !== 'IOBJ') return { tlogo: tgtType, type: tgtType };
+  const subtype = (targetObjectSubtype ?? 'ATTR').toUpperCase();
+  const IOBJ_SUBTYPE_TO_TYPE: Record<string, string> = {
+    ATTR: 'IOBJA',
+    TEXT: 'IOBJT',
+    HIER: 'IOBJH',
+  };
+  const typeCode = IOBJ_SUBTYPE_TO_TYPE[subtype];
+  if (!typeCode) {
+    throw new Error(
+      `Invalid target_object_subtype "${targetObjectSubtype}" for an InfoObject target. ` +
+      `Valid values: ATTR (attributes, default), TEXT (texts), HIER (hierarchies).`
+    );
+  }
+  return { tlogo: 'IOBJ', type: typeCode };
+}
+
+/**
+ * The transformations of the new DTP in path order. Resolved before generateDtpId so a gap in
+ * the path fails before any object exists. Not checked for a query source: the transformation
+ * names it by its element id.
+ */
+async function resolveTransformationPath(args: CreateDtpArgs, srcType: string, srcName: string, tgtName: string): Promise<string[]> {
+  const trfnNames = resolveDtpTransformations(args);
+  if (srcType === 'ELEM') return trfnNames;
+  let ends: TransformationEnds[] | undefined;
+  try {
+    ends = await Promise.all(trfnNames.map((t) => readTransformationEnds(t)));
+  } catch {
+    // A transformation that cannot be read is left to the server to judge.
+  }
+  if (!ends) return trfnNames;
+  return orderTransformationChain(ends, srcName, tgtName, srcType === 'RSDS' ? args.source_system : undefined);
+}
+
+/** Set description and filter of a just created DTP: Lock → GET → PUT → unlock. */
+async function updateCreatedDtp(
+  client: BwClient,
+  dtpName: string,
+  dtpLower: string,
+  desc: string,
+  filterField: string | undefined,
+  filterSelections: DtpFilterSelectionInput[] | undefined
+): Promise<void> {
+  const descLockCsrf = await client.getCsrfToken();
+  const descLockResponse = await client.rawPost(
+    `/sap/bw/modeling/dtpa/${bwSeg(dtpLower)}?action=lock`,
+    '',
+    {
+      'Accept': MEDIA_TYPES['dtpa'],
+      'x-csrf-token': descLockCsrf,
+    }
+  );
+  const descLockHandle = descLockResponse.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1] ?? '';
+  if (!descLockHandle) {
+    throw new Error(`No <LOCK_HANDLE> in description/filter lock response:\n${descLockResponse.body}`);
+  }
+
+  // GET DTP XML (fresh client) — read timestamp
+  const descGetClient = createClientFromEnv();
+  const descGetResponse = await descGetClient.get(`/sap/bw/modeling/dtpa/${bwSeg(dtpLower)}/m`, MEDIA_TYPES['dtpa']);
+  const descTimestamp = descGetResponse.headers['timestamp'] ?? '';
+
+  let descXml = descGetResponse.body;
+
+  // Update description attribute if provided
+  if (desc) {
+    descXml = descXml.replace(
+      /(<dtpa:dataTransferProcess\b[^>]*\bdescription=)"[^"]*"/,
+      `$1"${desc}"`
+    );
+  }
+
+  // Inject filter if provided
+  if (filterSelections) {
+    descXml = applyDtpFilterSelections(descXml, filterField!, filterSelections, dtpName);
+  }
+
+  // PUT with fresh client
+  const descPutClient = createClientFromEnv();
+  await descPutClient.put('dtpa', dtpName, descLockHandle, descXml, descTimestamp);
+
+  // Unlock
+  const descUnlockCsrf = await client.getCsrfToken();
+  await client.rawPost(
+    `/sap/bw/modeling/dtpa/${bwSeg(dtpLower)}?action=unlock`,
+    '',
+    {
+      'Content-Type': MEDIA_TYPES['dtpa'],
+      'Accept': MEDIA_TYPES['dtpa'],
+      'x-csrf-token': descUnlockCsrf,
+    }
+  );
+}
+
+/**
  * bw_create_dtp — create a new DTP for an existing Transformation, then activate it.
  *
  * Flow:
@@ -922,74 +1084,10 @@ export async function bwCreateDtp(
   // Resolved before the create so an invalid filter fails before any object exists.
   const filterSelections = resolveFilterSelections(args);
 
-  // Source element attributes. For ADSO/TRCS sources tlogo and type coincide and the name is
-  // passed through. For a DataSource source (source_type "RSDS") tlogo and type differ
-  // (tlogo "RSDS", type "DTASRC") and the name is the RSDS compound key.
-  let sourceTlogo: string;
-  let sourceTypeAttr: string;
-  let sourceNameAttr: string;
-  if (srcType === 'RSDS') {
-    if (!args.source_system) {
-      throw new Error(
-        'source_type "RSDS" (DataSource source) requires source_system to build the ' +
-        'RSDS compound source name.'
-      );
-    }
-    sourceTlogo = 'RSDS';
-    sourceTypeAttr = 'DTASRC';
-    // RSDS compound key: DataSource name left-justified in a 30-char field, then the
-    // source system name appended with no trailing padding (total length 40).
-    sourceNameAttr = srcName.padEnd(30, ' ') + args.source_system.toUpperCase();
-  } else {
-    sourceTlogo = srcType;
-    sourceTypeAttr = srcType;
-    sourceNameAttr = srcName;
-  }
+  const { tlogo: sourceTlogo, type: sourceTypeAttr, name: sourceNameAttr } = dtpSourceAttrs(srcType, srcName, args.source_system);
+  const { tlogo: targetTlogo, type: targetTypeAttr } = dtpTargetAttrs(tgtType, args.target_object_subtype);
 
-  // Target element attributes. For ADSO/TRCS targets tlogo and type coincide. For an
-  // InfoObject target (target_type "IOBJ") they differ: tlogo "IOBJ" (object kind) but the
-  // type carries the loaded sub-object role — the same tlogo != type pattern as the RSDS
-  // source. The role is selected by target_object_subtype: ATTR → IOBJA (attributes, default),
-  // TEXT → IOBJT (texts), HIER → IOBJH (hierarchies). The type code must match the sub-object
-  // fed by the transformation chain, otherwise the server rejects the create with
-  // SADT_RESOURCE 006 (verified against the GUI reference trace: <target ... type="IOBJT"/>).
-  let targetTlogo: string;
-  let targetTypeAttr: string;
-  if (tgtType === 'IOBJ') {
-    const subtype = (args.target_object_subtype ?? 'ATTR').toUpperCase();
-    const IOBJ_SUBTYPE_TO_TYPE: Record<string, string> = {
-      ATTR: 'IOBJA',
-      TEXT: 'IOBJT',
-      HIER: 'IOBJH',
-    };
-    const typeCode = IOBJ_SUBTYPE_TO_TYPE[subtype];
-    if (!typeCode) {
-      throw new Error(
-        `Invalid target_object_subtype "${args.target_object_subtype}" for an InfoObject target. ` +
-        `Valid values: ATTR (attributes, default), TEXT (texts), HIER (hierarchies).`
-      );
-    }
-    targetTlogo = 'IOBJ';
-    targetTypeAttr = typeCode;
-  } else {
-    targetTlogo = tgtType;
-    targetTypeAttr = tgtType;
-  }
-
-  // Resolved before generateDtpId so a gap in the path fails before any object exists.
-  // Not checked for a query source: the transformation names it by its element id.
-  let trfnNames = resolveDtpTransformations(args);
-  if (srcType !== 'ELEM') {
-    let ends: TransformationEnds[] | undefined;
-    try {
-      ends = await Promise.all(trfnNames.map((t) => readTransformationEnds(t)));
-    } catch {
-      // A transformation that cannot be read is left to the server to judge.
-    }
-    if (ends) {
-      trfnNames = orderTransformationChain(ends, srcName, tgtName, srcType === 'RSDS' ? args.source_system : undefined);
-    }
-  }
+  const trfnNames = await resolveTransformationPath(args, srcType, srcName, tgtName);
   const overviewObjects = trfnNames
     .map((t) => `    <object xsi:type="Dtpa:DTPObject" name="${t}" tlogo="TRFN"/>`)
     .join('\n');
@@ -1087,55 +1185,7 @@ ${overviewObjects}
 
     // Step 4b: If description or filter provided, update via Lock → GET → PUT → unlock
     if (desc || filterSelections) {
-      const descLockCsrf = await client.getCsrfToken();
-      const descLockResponse = await client.rawPost(
-        `/sap/bw/modeling/dtpa/${bwSeg(dtpLower)}?action=lock`,
-        '',
-        {
-          'Accept': MEDIA_TYPES['dtpa'],
-          'x-csrf-token': descLockCsrf,
-        }
-      );
-      const descLockHandle = descLockResponse.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1] ?? '';
-      if (!descLockHandle) {
-        throw new Error(`No <LOCK_HANDLE> in description/filter lock response:\n${descLockResponse.body}`);
-      }
-
-      // GET DTP XML (fresh client) — read timestamp
-      const descGetClient = createClientFromEnv();
-      const descGetResponse = await descGetClient.get(`/sap/bw/modeling/dtpa/${bwSeg(dtpLower)}/m`, MEDIA_TYPES['dtpa']);
-      const descTimestamp = descGetResponse.headers['timestamp'] ?? '';
-
-      let descXml = descGetResponse.body;
-
-      // Update description attribute if provided
-      if (desc) {
-        descXml = descXml.replace(
-          /(<dtpa:dataTransferProcess\b[^>]*\bdescription=)"[^"]*"/,
-          `$1"${desc}"`
-        );
-      }
-
-      // Inject filter if provided
-      if (filterSelections) {
-        descXml = applyDtpFilterSelections(descXml, args.filter_field!, filterSelections, dtpName);
-      }
-
-      // PUT with fresh client
-      const descPutClient = createClientFromEnv();
-      await descPutClient.put('dtpa', dtpName, descLockHandle, descXml, descTimestamp);
-
-      // Unlock
-      const descUnlockCsrf = await client.getCsrfToken();
-      await client.rawPost(
-        `/sap/bw/modeling/dtpa/${bwSeg(dtpLower)}?action=unlock`,
-        '',
-        {
-          'Content-Type': MEDIA_TYPES['dtpa'],
-          'Accept': MEDIA_TYPES['dtpa'],
-          'x-csrf-token': descUnlockCsrf,
-        }
-      );
+      await updateCreatedDtp(client, dtpName, dtpLower, desc, args.filter_field, filterSelections);
     }
 
     // Step 5: Activate
@@ -1296,45 +1346,54 @@ function assertRange(name: string, value: number, min: number, max: number): voi
   }
 }
 
-/**
- * Apply the execution settings of a DTP as the modeling tools' editor pages do: every value
- * is checked against the admissible values the server lists for this DTP, and the rules that
- * grey out or reset controls in the editor are applied before the PUT.
- */
-function applyDtpExecutionSettings(xml: string, args: UpdateDtpArgs, dtpName: string): { xml: string; applied: string[] } {
-  const applied: string[] = [];
-  const admissible = parseAdmissibleAttributes(xml);
-  const flagValue = (b: boolean) => (b ? 'X' : '');
+/** State threaded through the steps of applyDtpExecutionSettings. */
+interface DtpSettingsContext {
+  xml: string;
+  applied: string[];
+  args: UpdateDtpArgs;
+  admissible: Map<string, string[]>;
+  dtpName: string;
+}
 
+const flagValue = (b: boolean) => (b ? 'X' : '');
+
+function setDtpAttr(ctx: DtpSettingsContext, element: string, attr: string, value: string): void {
+  ctx.xml = setElementAttr(ctx.xml, element, attr, value, ctx.dtpName);
+}
+
+function applyExtractionAndExecution(ctx: DtpSettingsContext): void {
+  const { args, admissible, applied } = ctx;
   if (args.package_size !== undefined) {
     assertRange('package_size', args.package_size, 1, 2147483647);
-    xml = setElementAttr(xml, 'extractionSettings', 'packageSize', String(args.package_size), dtpName);
+    setDtpAttr(ctx, 'extractionSettings', 'packageSize', String(args.package_size));
     applied.push(`package size ${args.package_size}`);
   }
   if (args.parallel_extraction !== undefined) {
     assertAdmissible(admissible, 'PAR_X', flagValue(args.parallel_extraction), `parallel_extraction ${args.parallel_extraction}`);
-    xml = setElementAttr(xml, 'extractionSettings', 'parallelExtraction', String(args.parallel_extraction), dtpName);
+    setDtpAttr(ctx, 'extractionSettings', 'parallelExtraction', String(args.parallel_extraction));
     applied.push(`parallel extraction ${args.parallel_extraction}`);
   }
   if (args.technical_request_status !== undefined) {
-    xml = setElementAttr(xml, 'execution', 'technicalRequestStatus', args.technical_request_status === 'red' ? 'X' : '_', dtpName);
+    setDtpAttr(ctx, 'execution', 'technicalRequestStatus', args.technical_request_status === 'red' ? 'X' : '_');
     applied.push(`technical request status ${args.technical_request_status}`);
   }
   if (args.overall_request_status !== undefined) {
     const automatic = args.overall_request_status === 'automatic';
     assertAdmissible(admissible, 'AUTOQUALOK', flagValue(automatic), `overall_request_status "${args.overall_request_status}"`);
-    if (automatic && /<openHubDestination\b[^>]*\brequestStateSetExternally="true"/.test(xml)) {
+    if (automatic && /<openHubDestination\b[^>]*\brequestStateSetExternally="true"/.test(ctx.xml)) {
       throw new Error('overall_request_status "automatic" is not possible: the Open Hub Destination sets the request status externally, so it stays "manual".');
     }
-    xml = setElementAttr(xml, 'execution', 'overallStatusOfRequest', automatic ? 'A' : 'M', dtpName);
+    setDtpAttr(ctx, 'execution', 'overallStatusOfRequest', automatic ? 'A' : 'M');
     applied.push(`overall request status ${args.overall_request_status}`);
   }
   if (args.repeat_red_requests_in_process_chain !== undefined) {
-    xml = setElementAttr(xml, 'execution', 'automaticallyRepeatRedRequestsInProcessChain', String(args.repeat_red_requests_in_process_chain), dtpName);
+    setDtpAttr(ctx, 'execution', 'automaticallyRepeatRedRequestsInProcessChain', String(args.repeat_red_requests_in_process_chain));
     applied.push(`repeat red requests in process chain ${args.repeat_red_requests_in_process_chain}`);
   }
+}
 
-  // Request selection: the delta-only flags are greyed out and reset on a full DTP.
+/** Request selection: the delta-only flags are greyed out and reset on a full DTP. */
+function applyRequestSelection(ctx: DtpSettingsContext): void {
   const requestFlags: Array<[keyof UpdateDtpArgs, string, string, boolean]> = [
     ['extract_all_green_requests', 'IGNORE_QUALOK', 'extractAllGreenRequests', false],
     ['retrieve_until_no_more_new_data', 'FETCHUNTILEOF', 'retrieveUntilNoMoreNewData', false],
@@ -1343,102 +1402,147 @@ function applyDtpExecutionSettings(xml: string, args: UpdateDtpArgs, dtpName: st
     ['only_retrieve_last_request', 'ONLYLASTREQUEST', 'onlyRetrieveLastRequest', false],
     ['only_get_delta_once', 'DELTAONLYONCE', 'onlyGetDeltaOnce', true],
   ];
-  const extractionMode = elementAttr(xml, 'extractionSettings', 'extractionMode');
+  const extractionMode = elementAttr(ctx.xml, 'extractionSettings', 'extractionMode');
   for (const [arg, attribute, feature, deltaOnly] of requestFlags) {
-    const value = args[arg] as boolean | undefined;
+    const value = ctx.args[arg] as boolean | undefined;
     if (value === undefined) continue;
     if (deltaOnly && value && extractionMode === 'F') {
       throw new Error(`${arg} is only available on a delta DTP; this DTP extracts in full mode.`);
     }
-    assertAdmissible(admissible, attribute, flagValue(value), `${arg} ${value}`);
+    assertAdmissible(ctx.admissible, attribute, flagValue(value), `${arg} ${value}`);
     // The server leaves the element out while no flag is set; the model places it before the
     // extraction settings.
-    if (!/<requestSelection\b/.test(xml)) {
-      xml = xml.replace(/<extractionSettings\b/, '<requestSelection/><extractionSettings');
+    if (!/<requestSelection\b/.test(ctx.xml)) {
+      ctx.xml = ctx.xml.replace(/<extractionSettings\b/, '<requestSelection/><extractionSettings');
     }
-    xml = setElementAttr(xml, 'requestSelection', feature, String(value), dtpName);
-    applied.push(`${arg.replace(/_/g, ' ')} ${value}`);
+    setDtpAttr(ctx, 'requestSelection', feature, String(value));
+    ctx.applied.push(`${arg.replace(/_/g, ' ')} ${value}`);
   }
+}
 
-  // Error handling: the error count is 100 by default when an error stack is written and 0
-  // otherwise; record tracking is possible only when the request is cancelled without one.
-  if (args.request_handling !== undefined) {
-    const literal = REQUEST_HANDLING_LITERAL[args.request_handling];
-    const allowed = admissible.get('ERRORHANDLING');
-    if (allowed) {
-      const normalized = allowed.map((v) => (v === '' ? '0' : v));
-      if (!normalized.includes(literal)) {
-        assertAdmissible(new Map([['ERRORHANDLING', normalized]]), 'ERRORHANDLING', literal, `request_handling "${args.request_handling}"`);
-      }
+function applyRequestHandling(ctx: DtpSettingsContext, requestHandling: NonNullable<UpdateDtpArgs['request_handling']>): void {
+  const literal = REQUEST_HANDLING_LITERAL[requestHandling];
+  const allowed = ctx.admissible.get('ERRORHANDLING');
+  if (allowed) {
+    const normalized = allowed.map((v) => (v === '' ? '0' : v));
+    if (!normalized.includes(literal)) {
+      assertAdmissible(new Map([['ERRORHANDLING', normalized]]), 'ERRORHANDLING', literal, `request_handling "${requestHandling}"`);
     }
-    xml = setElementAttr(xml, 'errorHandling', 'requestHandling', literal, dtpName);
-    applied.push(`request handling ${args.request_handling}`);
   }
-  const handlingNow = elementAttr(xml, 'errorHandling', 'requestHandling');
-  const writesErrorStack = handlingNow === '1' || handlingNow === '2';
+  setDtpAttr(ctx, 'errorHandling', 'requestHandling', literal);
+  ctx.applied.push(`request handling ${requestHandling}`);
+}
+
+/** The error count a new request handling defaults to: 100 with an error stack (unless already set), 0 without. */
+function defaultErrorsPerPackage(writesErrorStack: boolean, current: number): number {
+  if (!writesErrorStack) return 0;
+  return current === 0 ? 100 : current;
+}
+
+function applyErrorsPerPackage(ctx: DtpSettingsContext, writesErrorStack: boolean): void {
+  const { args } = ctx;
   if (args.number_of_errors_per_package !== undefined) {
     if (!writesErrorStack) {
       throw new Error('number_of_errors_per_package applies only when an error stack is written (request_handling "red_write_error_stack" or "green_write_error_stack").');
     }
     assertRange('number_of_errors_per_package', args.number_of_errors_per_package, 0, 2147483647);
-    xml = setElementAttr(xml, 'errorHandling', 'numberOfErrorsPerPackage', String(args.number_of_errors_per_package), dtpName);
-    applied.push(`errors per package ${args.number_of_errors_per_package}`);
+    setDtpAttr(ctx, 'errorHandling', 'numberOfErrorsPerPackage', String(args.number_of_errors_per_package));
+    ctx.applied.push(`errors per package ${args.number_of_errors_per_package}`);
   } else if (args.request_handling !== undefined) {
-    const current = Number(elementAttr(xml, 'errorHandling', 'numberOfErrorsPerPackage') ?? '0');
-    const next = writesErrorStack ? (current === 0 ? 100 : current) : 0;
+    const current = Number(elementAttr(ctx.xml, 'errorHandling', 'numberOfErrorsPerPackage') ?? '0');
+    const next = defaultErrorsPerPackage(writesErrorStack, current);
     if (next !== current) {
-      xml = setElementAttr(xml, 'errorHandling', 'numberOfErrorsPerPackage', String(next), dtpName);
-      applied.push(`errors per package ${next} (default for this request handling)`);
+      setDtpAttr(ctx, 'errorHandling', 'numberOfErrorsPerPackage', String(next));
+      ctx.applied.push(`errors per package ${next} (default for this request handling)`);
     }
   }
+}
+
+function applyTrackRecords(ctx: DtpSettingsContext, handlingNow: string | undefined): void {
+  const { args } = ctx;
   if (args.track_records !== undefined) {
     if (args.track_records && handlingNow !== '0') {
       throw new Error('track_records is only possible with request_handling "cancel_no_track".');
     }
-    assertAdmissible(admissible, 'TRACK_RECORDS', flagValue(args.track_records), `track_records ${args.track_records}`);
-    xml = setElementAttr(xml, 'errorHandling', 'trackRecords', String(args.track_records), dtpName);
-    applied.push(`track records ${args.track_records}`);
-  } else if (args.request_handling !== undefined && handlingNow !== '0' && elementAttr(xml, 'errorHandling', 'trackRecords') === 'true') {
-    xml = setElementAttr(xml, 'errorHandling', 'trackRecords', 'false', dtpName);
-    applied.push('track records false (not possible with this request handling)');
+    assertAdmissible(ctx.admissible, 'TRACK_RECORDS', flagValue(args.track_records), `track_records ${args.track_records}`);
+    setDtpAttr(ctx, 'errorHandling', 'trackRecords', String(args.track_records));
+    ctx.applied.push(`track records ${args.track_records}`);
+  } else if (args.request_handling !== undefined && handlingNow !== '0' && elementAttr(ctx.xml, 'errorHandling', 'trackRecords') === 'true') {
+    setDtpAttr(ctx, 'errorHandling', 'trackRecords', 'false');
+    ctx.applied.push('track records false (not possible with this request handling)');
   }
+}
 
-  // Runtime: HANA execution is offered only when the server allows it; the level of detail
-  // belongs to the temporary storage, which exists only without HANA execution.
+/**
+ * Error handling: the error count is 100 by default when an error stack is written and 0
+ * otherwise; record tracking is possible only when the request is cancelled without one.
+ */
+function applyErrorHandling(ctx: DtpSettingsContext): void {
+  if (ctx.args.request_handling !== undefined) applyRequestHandling(ctx, ctx.args.request_handling);
+  const handlingNow = elementAttr(ctx.xml, 'errorHandling', 'requestHandling');
+  const writesErrorStack = handlingNow === '1' || handlingNow === '2';
+  applyErrorsPerPackage(ctx, writesErrorStack);
+  applyTrackRecords(ctx, handlingNow);
+}
+
+/**
+ * Runtime: HANA execution is offered only when the server allows it; the level of detail
+ * belongs to the temporary storage, which exists only without HANA execution.
+ */
+function applyRuntime(ctx: DtpSettingsContext): void {
+  const { args } = ctx;
   if (args.hana_execution !== undefined) {
-    const allowedHana = elementAttr(xml, 'sapHANAExecution', 'allowed') === 'true' || elementAttr(xml, 'sapHANAExecution', 'selected') === 'true';
+    const allowedHana = elementAttr(ctx.xml, 'sapHANAExecution', 'allowed') === 'true' || elementAttr(ctx.xml, 'sapHANAExecution', 'selected') === 'true';
     if (args.hana_execution && !allowedHana) {
       throw new Error('hana_execution is not offered for this DTP (the server does not allow SAP HANA execution here).');
     }
-    xml = setElementAttr(xml, 'sapHANAExecution', 'selected', String(args.hana_execution), dtpName);
-    applied.push(`SAP HANA execution ${args.hana_execution}`);
+    setDtpAttr(ctx, 'sapHANAExecution', 'selected', String(args.hana_execution));
+    ctx.applied.push(`SAP HANA execution ${args.hana_execution}`);
   }
-  const hanaSelected = elementAttr(xml, 'sapHANAExecution', 'selected') === 'true';
+  const hanaSelected = elementAttr(ctx.xml, 'sapHANAExecution', 'selected') === 'true';
   if (args.level_of_detail !== undefined) {
     if (hanaSelected) {
       throw new Error('level_of_detail belongs to the temporary storage, which a DTP with SAP HANA execution does not have.');
     }
-    xml = setElementAttr(xml, 'runtimeProperties', 'levelOfDetail', LEVEL_OF_DETAIL_LITERAL[args.level_of_detail], dtpName);
-    applied.push(`level of detail ${args.level_of_detail}`);
+    setDtpAttr(ctx, 'runtimeProperties', 'levelOfDetail', LEVEL_OF_DETAIL_LITERAL[args.level_of_detail]);
+    ctx.applied.push(`level of detail ${args.level_of_detail}`);
   }
+}
+
+function applyBatchManager(ctx: DtpSettingsContext): void {
+  const { args, applied } = ctx;
   if (args.parallel_processes !== undefined) {
     assertRange('parallel_processes', args.parallel_processes, 1, 99);
-    xml = setElementAttr(xml, 'batchManager', 'parallelProcesses', String(args.parallel_processes), dtpName);
+    setDtpAttr(ctx, 'batchManager', 'parallelProcesses', String(args.parallel_processes));
     applied.push(`parallel processes ${args.parallel_processes}`);
   }
   if (args.batch_class !== undefined) {
-    xml = setElementAttr(xml, 'batchManager', 'batchClass', BATCH_CLASS_LITERAL[args.batch_class], dtpName);
+    setDtpAttr(ctx, 'batchManager', 'batchClass', BATCH_CLASS_LITERAL[args.batch_class]);
     applied.push(`batch class ${args.batch_class}`);
   }
   if (args.server_type !== undefined) {
-    xml = setElementAttr(xml, 'batchManager', 'serverType', SERVER_TYPE_LITERAL[args.server_type], dtpName);
+    setDtpAttr(ctx, 'batchManager', 'serverType', SERVER_TYPE_LITERAL[args.server_type]);
     applied.push(`server type ${args.server_type}`);
   }
   if (args.server_name !== undefined) {
-    xml = setElementAttr(xml, 'batchManager', 'serverName', args.server_name, dtpName);
+    setDtpAttr(ctx, 'batchManager', 'serverName', args.server_name);
     applied.push(`server name ${args.server_name || '(none)'}`);
   }
-  return { xml, applied };
+}
+
+/**
+ * Apply the execution settings of a DTP as the modeling tools' editor pages do: every value
+ * is checked against the admissible values the server lists for this DTP, and the rules that
+ * grey out or reset controls in the editor are applied before the PUT.
+ */
+function applyDtpExecutionSettings(xml: string, args: UpdateDtpArgs, dtpName: string): { xml: string; applied: string[] } {
+  const ctx: DtpSettingsContext = { xml, applied: [], args, admissible: parseAdmissibleAttributes(xml), dtpName };
+  applyExtractionAndExecution(ctx);
+  applyRequestSelection(ctx);
+  applyErrorHandling(ctx);
+  applyRuntime(ctx);
+  applyBatchManager(ctx);
+  return { xml: ctx.xml, applied: ctx.applied };
 }
 
 /**
@@ -1729,6 +1833,77 @@ export interface SetDtpFilterRoutineArgs {
 }
 
 /**
+ * The <routine> and <globalRoutineCode> elements for the DTP document: from the routine report
+ * read back from the server when it holds code lines, otherwise from the supplied code.
+ */
+function routineElementsFromReport(
+  routineXml: string,
+  args: SetDtpFilterRoutineArgs
+): { usedReadBack: boolean; routineInjection: string; globalElements: string } {
+  // Extract code lines from <code>...</code>
+  const codeSection = routineXml.match(/<code>([\s\S]*?)<\/code>/)?.[1] ?? '';
+  const extractedCodeLines = [...codeSection.matchAll(/<line>([\s\S]*?)<\/line>/g)].map(m => m[1]);
+
+  // Extract global lines from <globalCode>...</globalCode>
+  const globalSection = routineXml.match(/<globalCode>([\s\S]*?)<\/globalCode>/)?.[1] ?? '';
+  const extractedGlobalLines = [...globalSection.matchAll(/<line>([\s\S]*?)<\/line>/g)].map(m => m[1]);
+
+  const usedReadBack = extractedCodeLines.length > 0;
+  if (!usedReadBack) {
+    return {
+      usedReadBack,
+      routineInjection: buildRoutineElementFromCode(args.routine_code),
+      globalElements: args.global_code ? buildGlobalRoutineElementsFromCode(args.global_code) : '',
+    };
+  }
+
+  // <line> → <code>, empty lines → <code xsi:nil="true"/>
+  const codeElements = extractedCodeLines
+    .map(line => (line ? `<code>${line}</code>` : `<code xsi:nil="true"/>`))
+    .join('\n        ');
+
+  return {
+    usedReadBack,
+    routineInjection: `<routine>\n        ${codeElements}\n      </routine>`,
+    // <globalCode><line> → <globalRoutineCode>
+    globalElements: extractedGlobalLines
+      .map(line => `    <globalRoutineCode>${line}</globalRoutineCode>`)
+      .join('\n'),
+  };
+}
+
+function injectFilterRoutine(
+  xml: string,
+  fieldName: string,
+  dtpUpper: string,
+  routineInjection: string,
+  globalElements: string
+): string {
+  let putXml = xml;
+
+  // The /m deserializer is sequence-sensitive: <routine> must be the FIRST child
+  // of the target <fields> element. Operate on the whole field block so the
+  // routine lands before <selection>/<infoObject>/<operators>. Existing value
+  // selections are kept — routine and values coexist on a field.
+  const { regex: fieldsBlockRegex, block: fieldsBlock } = extractFieldBlock(putXml, fieldName, dtpUpper);
+  const { openAttrs, body } = splitFieldBlock(fieldsBlock);
+  const { rest } = extractRoutineElement(body);
+  const newBlock =
+    `<fields${setSelectedAttr(openAttrs, true)}>\n      ${routineInjection}` +
+    `${rest.replace(/^\s*/, '\n      ')}</fields>`;
+  putXml = putXml.replace(fieldsBlockRegex, () => newBlock);
+
+  // Fix 2: Remove all existing <globalRoutineCode> elements before inserting new ones
+  putXml = putXml.replace(/<globalRoutineCode>[^<]*<\/globalRoutineCode>\s*/g, '');
+
+  // Append globalRoutineCode elements before </filter>
+  if (globalElements) {
+    putXml = putXml.replace('</filter>', `${globalElements}\n  </filter>`);
+  }
+  return putXml;
+}
+
+/**
  * bw_set_dtp_filter_routine — set an ABAP filter routine on a DTP filter field.
  *
  * Flow (mirrors the working Eclipse trace, see payloads/set_dtp_filter_routine.md):
@@ -1948,54 +2123,10 @@ export async function bwSetDtpFilterRoutine(
       const timestamp = dtpGetResponse.headers['timestamp'] ?? '';
 
       // Step 7: Convert routineReports XML → DTP PUT format
-      // Extract code lines from <code>...</code>
-      const codeSection = routineXml.match(/<code>([\s\S]*?)<\/code>/)?.[1] ?? '';
-      const extractedCodeLines = [...codeSection.matchAll(/<line>([\s\S]*?)<\/line>/g)].map(m => m[1]);
-
-      // Extract global lines from <globalCode>...</globalCode>
-      const globalSection = routineXml.match(/<globalCode>([\s\S]*?)<\/globalCode>/)?.[1] ?? '';
-      const extractedGlobalLines = [...globalSection.matchAll(/<line>([\s\S]*?)<\/line>/g)].map(m => m[1]);
-
-      const usedReadBack = extractedCodeLines.length > 0;
-
-      // <line> → <code>, empty lines → <code xsi:nil="true"/>
-      const codeElements = extractedCodeLines
-        .map(line => (line ? `<code>${line}</code>` : `<code xsi:nil="true"/>`))
-        .join('\n        ');
-
-      const routineInjection = usedReadBack
-        ? `<routine>\n        ${codeElements}\n      </routine>`
-        : buildRoutineElementFromCode(args.routine_code);
-
-      // <globalCode><line> → <globalRoutineCode>
-      const globalElements = usedReadBack
-        ? extractedGlobalLines
-            .map(line => `    <globalRoutineCode>${line}</globalRoutineCode>`)
-            .join('\n')
-        : (args.global_code ? buildGlobalRoutineElementsFromCode(args.global_code) : '');
+      const { usedReadBack, routineInjection, globalElements } = routineElementsFromReport(routineXml, args);
 
       // Step 8: Inject into DTP XML
-      let putXml = dtpGetResponse.body;
-
-      // The /m deserializer is sequence-sensitive: <routine> must be the FIRST child
-      // of the target <fields> element. Operate on the whole field block so the
-      // routine lands before <selection>/<infoObject>/<operators>. Existing value
-      // selections are kept — routine and values coexist on a field.
-      const { regex: fieldsBlockRegex, block: fieldsBlock } = extractFieldBlock(putXml, fieldName, dtpUpper);
-      const { openAttrs, body } = splitFieldBlock(fieldsBlock);
-      const { rest } = extractRoutineElement(body);
-      const newBlock =
-        `<fields${setSelectedAttr(openAttrs, true)}>\n      ${routineInjection}` +
-        `${rest.replace(/^\s*/, '\n      ')}</fields>`;
-      putXml = putXml.replace(fieldsBlockRegex, () => newBlock);
-
-      // Fix 2: Remove all existing <globalRoutineCode> elements before inserting new ones
-      putXml = putXml.replace(/<globalRoutineCode>[^<]*<\/globalRoutineCode>\s*/g, '');
-
-      // Append globalRoutineCode elements before </filter>
-      if (globalElements) {
-        putXml = putXml.replace('</filter>', `${globalElements}\n  </filter>`);
-      }
+      const putXml = injectFilterRoutine(dtpGetResponse.body, fieldName, dtpUpper, routineInjection, globalElements);
 
       // PUT with fresh client
       const putClient = createClientFromEnv();

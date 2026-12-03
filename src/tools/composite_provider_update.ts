@@ -177,6 +177,224 @@ function removeCompositeElement(xml: string, fieldName: string): string {
   return strippedHead + tail.replace(mappingRe, '');
 }
 
+interface FieldChangeState {
+  xml: string;
+  processed: string[];
+  skipped: Array<{ field: string; reason: string }>;
+  mapped: Array<{ field: string; part_providers: string[] }>;
+  compoundingParents: Array<{ field: string; parent: string }>;
+}
+
+type ProviderHit = { input: CompositeInput; element: string };
+
+/** A compounded field needs its compounding parent as a field of the CompositeProvider. */
+function assertNoCompoundedChildren(head: string, field: string, fieldNames: string[]): void {
+  const children = [...head.matchAll(/<element\b[^>]*>[\s\S]*?<\/element>/g)]
+    .filter((e) => new RegExp(`<compoundInfoObject>#\\/\\/\\/[^<]*\\/${field}<\\/compoundInfoObject>`).test(e[0]))
+    .map((e) => attr(e[0].match(/<element\b[^>]*>/)?.[0] ?? '', 'name'))
+    .filter((name) => name && !fieldNames.includes(name));
+  if (children.length > 0) {
+    throw new Error(
+      `${field} is the compounding parent of ${children.join(', ')}; a compounded field needs it. ` +
+      'Remove the compounded fields in the same call, or first.',
+    );
+  }
+}
+
+/**
+ * A join key pair needs a target field both sides are mapped onto; without it the
+ * CompositeProvider does not activate.
+ */
+function assertNotJoinTarget(xml: string, field: string): void {
+  const carried = joinKeyTargets(xml).filter((k) => k.commonTargets.length === 1 && k.commonTargets[0] === field);
+  if (carried.length > 0) {
+    throw new Error(
+      `${field} is the common target field of the join condition ` +
+      carried.map((k) => `${k.leftKey} (${k.leftAlias}) = ${k.rightKey} (${k.rightAlias})`).join(', ') +
+      `; the join needs it. Remove or change the join condition first ("remove_join" or "update_join").`,
+    );
+  }
+}
+
+function removeFields(state: FieldChangeState, fieldNames: string[], cpUpper: string): void {
+  for (const field of fieldNames) {
+    const { head } = splitAtFirstInput(state.xml);
+    if (!findElement(head, field)) {
+      state.skipped.push({ field, reason: `not present in CompositeProvider ${cpUpper}` });
+      continue;
+    }
+    assertNoCompoundedChildren(head, field, fieldNames);
+    assertNotJoinTarget(state.xml, field);
+    state.xml = removeCompositeElement(state.xml, field);
+    state.processed.push(field);
+  }
+}
+
+function selectCandidates(inputs: CompositeInput[], providerFilter: string[]): CompositeInput[] {
+  if (!providerFilter.length) return inputs;
+  return inputs.filter(
+    (input) =>
+      providerFilter.includes(input.providerName) ||
+      providerFilter.includes(input.alias.toUpperCase())
+  );
+}
+
+/**
+ * One fresh reader session for all part provider reads: a provider changed earlier through
+ * the shared client could otherwise be served from a stale session buffer.
+ */
+function createProviderReader(): (name: string) => Promise<string> {
+  const providerReader = createClientFromEnv();
+  const providerViews = new Map<string, string>();
+  return async (name: string): Promise<string> => {
+    const cached = providerViews.get(name);
+    if (cached !== undefined) return cached;
+    const result = await providerReader.get(
+      `/sap/bw/modeling/infoprov/${encodeURIComponent(bwEscapeName(name))}/a?view=dt`,
+      IPROV_ACCEPT
+    );
+    providerViews.set(name, result.body);
+    return result.body;
+  };
+}
+
+async function findProviderHits(
+  candidates: CompositeInput[],
+  field: string,
+  readProvider: (name: string) => Promise<string>
+): Promise<ProviderHit[]> {
+  const hits: ProviderHit[] = [];
+  for (const input of candidates) {
+    const providerElement = findElement(await readProvider(input.providerName), field);
+    if (providerElement) hits.push({ input, element: providerElement });
+  }
+  return hits;
+}
+
+function missingCompoundingParents(hits: ProviderHit[], head: string, queuedParents: Set<string>): string[] {
+  if (hits.length === 0) return [];
+  return [...hits[0].element.matchAll(/<compoundInfoObject>#\/\/\/([^<]+)<\/compoundInfoObject>/g)]
+    .map((c) => c[1])
+    .filter((parent) => !findElement(head, parent) && !queuedParents.has(parent));
+}
+
+/** Insert the CP element for `field` and map it in every part provider that has it. */
+function insertField(
+  state: FieldChangeState,
+  field: string,
+  hits: ProviderHit[],
+  cpUpper: string,
+  defaults: NewElementDefaults
+): void {
+  const nameUsage = resolveNameUsage(defaults.nameUsage, field, field);
+  if (nameUsage === 'direct' && directlyUsedNames(state.xml).has(field)) {
+    state.skipped.push({ field, reason: `InfoObject ${field} is already used directly by another element` });
+    return;
+  }
+  let xml = state.xml;
+  const group = resolveGroup(xml, defaults.dimension, isKeyFigureElement(hits[0].element), cpUpper);
+  const elementXml = buildCompositeElement(hits[0].element, field, nameUsage, group);
+  const idx = xml.indexOf('<input');
+  xml = idx === -1 ? xml.replace('</viewNode>', () => `${elementXml}</viewNode>`)
+                   : xml.slice(0, idx) + elementXml + xml.slice(idx);
+  xml = ensureGroupDeclared(xml, group);
+
+  for (const hit of hits) xml = appendMapping(xml, hit.input, field);
+  state.xml = xml;
+
+  state.processed.push(field);
+  state.mapped.push({ field, part_providers: hits.map((h) => h.input.providerName) });
+}
+
+async function addFields(
+  state: FieldChangeState,
+  fieldNames: string[],
+  candidates: CompositeInput[],
+  cpUpper: string,
+  defaults: NewElementDefaults
+): Promise<void> {
+  const readProvider = createProviderReader();
+
+  // A compounded field needs its compounding parent as a field of the CompositeProvider;
+  // the modeling tools add the parents along with it.
+  const queue = [...fieldNames];
+  const queuedParents = new Set<string>();
+  while (queue.length > 0) {
+    const field = queue.shift()!;
+    const { head } = splitAtFirstInput(state.xml);
+    if (findElement(head, field)) {
+      if (!queuedParents.has(field)) state.skipped.push({ field, reason: `already present in CompositeProvider ${cpUpper}` });
+      continue;
+    }
+
+    const hits = await findProviderHits(candidates, field, readProvider);
+
+    const missingParents = missingCompoundingParents(hits, head, queuedParents);
+    if (missingParents.length > 0) {
+      for (const parent of missingParents) {
+        queuedParents.add(parent);
+        state.compoundingParents.push({ field, parent });
+      }
+      queue.unshift(...missingParents, field);
+      continue;
+    }
+
+    if (hits.length === 0) {
+      state.skipped.push({
+        field,
+        reason: `not found in part provider(s) ${candidates.map((i) => i.providerName).join(', ')}`,
+      });
+      continue;
+    }
+
+    insertField(state, field, hits, cpUpper, defaults);
+  }
+}
+
+async function writeCompositeModel(
+  client: BwClient,
+  compositeProviderName: string,
+  xml: string,
+  timestamp: string | undefined,
+  transport: string | undefined
+): Promise<string> {
+  const lockHandle = await client.lock('hcpr', compositeProviderName);
+  try {
+    await client.put('hcpr', compositeProviderName, lockHandle, leaveScope(xml), timestamp, transport);
+  } catch (err) {
+    await client.unlock('hcpr', compositeProviderName).catch(() => {/* ignore unlock error */});
+    throw err;
+  }
+  return lockHandle;
+}
+
+function buildFieldChangeResult(
+  state: FieldChangeState,
+  action: CompositeProviderFieldAction,
+  cpUpper: string,
+  lockHandle: string
+): string {
+  const { processed, skipped, mapped, compoundingParents } = state;
+  const verb = action === 'remove_field' ? 'removed from' : 'added to';
+  const result: Record<string, unknown> = {
+    success: true,
+    message:
+      `${processed.join(', ')} ${verb} CompositeProvider ${cpUpper}. Call bw_activate to activate.` +
+      (compoundingParents.length
+        ? ' Added along, since a compounded field needs its compounding parent: ' +
+          compoundingParents.map((c) => `${c.parent} (parent of ${c.field})`).join(', ') + '.'
+        : ''),
+    lock_handle: lockHandle,
+    composite_provider_name: cpUpper,
+    object_type: 'hcpr',
+    processed,
+  };
+  if (mapped.length > 0) result['mapped'] = mapped;
+  if (compoundingParents.length > 0) result['compounding_parents_added'] = compoundingParents;
+  if (skipped.length > 0) result['skipped'] = skipped;
+  return JSON.stringify(result);
+}
+
 /**
  * bw_update_composite_provider — add or remove one or more fields of a CompositeProvider.
  *
@@ -214,53 +432,20 @@ export async function bwUpdateCompositeProvider(
   const cpPath = `/sap/bw/modeling/hcpr/${bwSeg(compositeProviderName)}/m`;
   const cpResult = await freshRead(cpPath, hcprAccept());
   const timestamp = cpResult.headers['timestamp'] ?? cpResult.headers['TIMESTAMP'];
-  let xml = enterScope(cpResult.body);
+  const state: FieldChangeState = {
+    xml: enterScope(cpResult.body),
+    processed: [],
+    skipped: [],
+    mapped: [],
+    compoundingParents: [],
+  };
 
-  const inputs = parseInputs(xml);
-  const processed: string[] = [];
-  const skipped: Array<{ field: string; reason: string }> = [];
-  const mapped: Array<{ field: string; part_providers: string[] }> = [];
-  const compoundingParents: Array<{ field: string; parent: string }> = [];
+  const inputs = parseInputs(state.xml);
 
   if (action === 'remove_field') {
-    for (const field of fieldNames) {
-      const { head } = splitAtFirstInput(xml);
-      if (!findElement(head, field)) {
-        skipped.push({ field, reason: `not present in CompositeProvider ${cpUpper}` });
-        continue;
-      }
-      // A compounded field needs its compounding parent as a field of the CompositeProvider.
-      const children = [...head.matchAll(/<element\b[^>]*>[\s\S]*?<\/element>/g)]
-        .filter((e) => new RegExp(`<compoundInfoObject>#\\/\\/\\/[^<]*\\/${field}<\\/compoundInfoObject>`).test(e[0]))
-        .map((e) => attr(e[0].match(/<element\b[^>]*>/)?.[0] ?? '', 'name'))
-        .filter((name) => name && !fieldNames.includes(name));
-      if (children.length > 0) {
-        throw new Error(
-          `${field} is the compounding parent of ${children.join(', ')}; a compounded field needs it. ` +
-          'Remove the compounded fields in the same call, or first.',
-        );
-      }
-      // A join key pair needs a target field both sides are mapped onto; without it the
-      // CompositeProvider does not activate.
-      const carried = joinKeyTargets(xml).filter((k) => k.commonTargets.length === 1 && k.commonTargets[0] === field);
-      if (carried.length > 0) {
-        throw new Error(
-          `${field} is the common target field of the join condition ` +
-          carried.map((k) => `${k.leftKey} (${k.leftAlias}) = ${k.rightKey} (${k.rightAlias})`).join(', ') +
-          `; the join needs it. Remove or change the join condition first ("remove_join" or "update_join").`,
-        );
-      }
-      xml = removeCompositeElement(xml, field);
-      processed.push(field);
-    }
+    removeFields(state, fieldNames, cpUpper);
   } else {
-    const candidates = providerFilter.length
-      ? inputs.filter(
-          (input) =>
-            providerFilter.includes(input.providerName) ||
-            providerFilter.includes(input.alias.toUpperCase())
-        )
-      : inputs;
+    const candidates = selectCandidates(inputs, providerFilter);
 
     if (candidates.length === 0) {
       return JSON.stringify({
@@ -271,111 +456,17 @@ export async function bwUpdateCompositeProvider(
       });
     }
 
-    // One fresh reader session for all part provider reads: a provider changed earlier through
-    // the shared client could otherwise be served from a stale session buffer.
-    const providerReader = createClientFromEnv();
-    const providerViews = new Map<string, string>();
-    const readProvider = async (name: string): Promise<string> => {
-      const cached = providerViews.get(name);
-      if (cached !== undefined) return cached;
-      const result = await providerReader.get(
-        `/sap/bw/modeling/infoprov/${encodeURIComponent(bwEscapeName(name))}/a?view=dt`,
-        IPROV_ACCEPT
-      );
-      providerViews.set(name, result.body);
-      return result.body;
-    };
-
-    // A compounded field needs its compounding parent as a field of the CompositeProvider;
-    // the modeling tools add the parents along with it.
-    const queue = [...fieldNames];
-    const queuedParents = new Set<string>();
-    while (queue.length > 0) {
-      const field = queue.shift()!;
-      const { head } = splitAtFirstInput(xml);
-      if (findElement(head, field)) {
-        if (!queuedParents.has(field)) skipped.push({ field, reason: `already present in CompositeProvider ${cpUpper}` });
-        continue;
-      }
-
-      const hits: Array<{ input: CompositeInput; element: string }> = [];
-      for (const input of candidates) {
-        const providerElement = findElement(await readProvider(input.providerName), field);
-        if (providerElement) hits.push({ input, element: providerElement });
-      }
-
-      const missingParents = hits.length === 0 ? [] :
-        [...hits[0].element.matchAll(/<compoundInfoObject>#\/\/\/([^<]+)<\/compoundInfoObject>/g)]
-          .map((c) => c[1])
-          .filter((parent) => !findElement(head, parent) && !queuedParents.has(parent));
-      if (missingParents.length > 0) {
-        for (const parent of missingParents) {
-          queuedParents.add(parent);
-          compoundingParents.push({ field, parent });
-        }
-        queue.unshift(...missingParents, field);
-        continue;
-      }
-
-      if (hits.length === 0) {
-        skipped.push({
-          field,
-          reason: `not found in part provider(s) ${candidates.map((i) => i.providerName).join(', ')}`,
-        });
-        continue;
-      }
-
-      const nameUsage = resolveNameUsage(defaults.nameUsage, field, field);
-      if (nameUsage === 'direct' && directlyUsedNames(xml).has(field)) {
-        skipped.push({ field, reason: `InfoObject ${field} is already used directly by another element` });
-        continue;
-      }
-      const group = resolveGroup(xml, defaults.dimension, isKeyFigureElement(hits[0].element), cpUpper);
-      const elementXml = buildCompositeElement(hits[0].element, field, nameUsage, group);
-      const idx = xml.indexOf('<input');
-      xml = idx === -1 ? xml.replace('</viewNode>', () => `${elementXml}</viewNode>`)
-                       : xml.slice(0, idx) + elementXml + xml.slice(idx);
-      xml = ensureGroupDeclared(xml, group);
-
-      for (const hit of hits) xml = appendMapping(xml, hit.input, field);
-
-      processed.push(field);
-      mapped.push({ field, part_providers: hits.map((h) => h.input.providerName) });
-    }
+    await addFields(state, fieldNames, candidates, cpUpper, defaults);
   }
 
-  if (processed.length === 0) {
+  if (state.processed.length === 0) {
     return JSON.stringify({
       success: false,
       message: `No field changed in CompositeProvider ${cpUpper}.`,
-      skipped,
+      skipped: state.skipped,
     });
   }
 
-  const lockHandle = await client.lock('hcpr', compositeProviderName);
-  try {
-    await client.put('hcpr', compositeProviderName, lockHandle, leaveScope(xml), timestamp, transport);
-  } catch (err) {
-    await client.unlock('hcpr', compositeProviderName).catch(() => {/* ignore unlock error */});
-    throw err;
-  }
-
-  const verb = action === 'remove_field' ? 'removed from' : 'added to';
-  const result: Record<string, unknown> = {
-    success: true,
-    message:
-      `${processed.join(', ')} ${verb} CompositeProvider ${cpUpper}. Call bw_activate to activate.` +
-      (compoundingParents.length
-        ? ' Added along, since a compounded field needs its compounding parent: ' +
-          compoundingParents.map((c) => `${c.parent} (parent of ${c.field})`).join(', ') + '.'
-        : ''),
-    lock_handle: lockHandle,
-    composite_provider_name: cpUpper,
-    object_type: 'hcpr',
-    processed,
-  };
-  if (mapped.length > 0) result['mapped'] = mapped;
-  if (compoundingParents.length > 0) result['compounding_parents_added'] = compoundingParents;
-  if (skipped.length > 0) result['skipped'] = skipped;
-  return JSON.stringify(result);
+  const lockHandle = await writeCompositeModel(client, compositeProviderName, state.xml, timestamp, transport);
+  return buildFieldChangeResult(state, action, cpUpper, lockHandle);
 }

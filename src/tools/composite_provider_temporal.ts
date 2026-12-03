@@ -163,6 +163,93 @@ export function stripTemporalJoin(xml: string, aliases: string[]): string {
   return setRootTemporalJoin(out, false);
 }
 
+/** What writeTemporalJoin collects while it goes through the inputs. */
+interface TemporalParts {
+  out: string;
+  fieldObjects: string[];
+  joinProviders: string[];
+  operands: string[];
+  providers: TemporalProviderInfo[];
+  timeDependentInputs: number;
+}
+
+/** Derived validity (a period field turned into an interval, a shifted key date) is carried over as it stands. */
+function keptDerivedParts(xml: string, nodeName: string, present: Set<string>): { keptOperands: string[]; keptFields: string[] } {
+  const keptOperands = [...xml.matchAll(OPERAND)].map((m) => m[0]).filter((op) => {
+    const alias = aliasOfRef(attr(op, 'input'), nodeName);
+    return alias !== undefined && present.has(alias) && DERIVED_OPERANDS.includes(attr(op, 'type'));
+  });
+  const keptFields = [...xml.matchAll(FIELD_OBJECT)].map((m) => m[0]).filter((fo) => {
+    const alias = aliasOfRef(attr(fo, 'input'), nodeName);
+    return alias !== undefined && present.has(alias) && DERIVED_FIELDS.includes(attr(fo, 'type'));
+  });
+  return { keptOperands, keptFields };
+}
+
+function joinProviderTag(input: TemporalInput, ref: string, shown: boolean, intervalValidity: boolean): string {
+  let type: string;
+  if (input.kind === 'IOBJ') type = shown ? 'CQ' : 'CP';
+  else type = intervalValidity ? 'AQ' : 'AA';
+  return (
+    `<temporalJoinProvider type="${type}" input="${ref}"` +
+    (input.kind === 'IOBJ' ? ` baseName="${input.baseName || input.providerName}"` : '') + '/>');
+}
+
+function temporalProviderInfo(
+  input: TemporalInput,
+  choice: TemporalChoice,
+  timeDependent: boolean,
+  interval: boolean,
+  keyDate: string | undefined,
+): TemporalProviderInfo {
+  return {
+    alias: input.alias,
+    provider: input.providerName,
+    time_dependent: timeDependent,
+    ...(interval ? { valid_from_field: choice.validFrom, valid_to_field: choice.validTo } : {}),
+    ...(keyDate ? { key_date_field: keyDate } : {}),
+  };
+}
+
+/** Add the temporal parts of one characteristic or DataStore input. */
+function addTemporalInput(
+  parts: TemporalParts,
+  input: TemporalInput,
+  choice: TemporalChoice,
+  nodeName: string,
+  keptOperands: string[],
+): void {
+  const ref = `#///${nodeName}/${input.alias}`;
+  const has = (field: string | undefined) => Boolean(field) && input.fields.includes(field!);
+  const interval = input.kind === 'ADSO' && has(choice.validFrom) && has(choice.validTo);
+  const shown = input.kind === 'IOBJ' && input.timeDependent && choice.showTimeDependent !== false;
+  const derivedInterval = keptOperands.some((op) => attr(op, 'type') === 'TI' && aliasOfRef(attr(op, 'input'), nodeName) === input.alias);
+
+  parts.joinProviders.push(joinProviderTag(input, ref, shown, interval || derivedInterval));
+  for (const field of input.fields) parts.fieldObjects.push(fieldObject('IO', field, `${ref}/${field}`, { input: ref }));
+
+  if (input.kind === 'IOBJ' && input.timeDependent) parts.out = setInputDateElements(parts.out, input.alias, shown);
+  if (shown) {
+    parts.fieldObjects.push(
+      fieldObject('FR', '0DATEFROM', `${ref}/0DATEFROM`, { reference: ref, additional: true }),
+      fieldObject('TO', '0DATETO', `${ref}/0DATETO`, { reference: ref, additional: true }),
+      fieldObject('TE', 'DATEFROM', `${ref}/DATEFROM`, { input: ref }),
+      fieldObject('TE', 'DATETO', `${ref}/DATETO`, { input: ref }),
+    );
+    parts.operands.push(`<temporalOperand type="CH" temporalArgument="${ref}" input="${ref}"/>`);
+    parts.timeDependentInputs++;
+  }
+  if (interval) {
+    parts.operands.push(
+      `<temporalOperand type="TD" temporalArgument="${ref}/${choice.validFrom}" input="${ref}" ` +
+      `compoundedTemporalArgument="${ref}/${choice.validTo}"/>`);
+    parts.timeDependentInputs++;
+  }
+  const keyDate = has(choice.keyDate) ? choice.keyDate : undefined;
+  if (keyDate) parts.operands.push(`<temporalOperand type="DT" temporalArgument="${ref}/${keyDate}" input="${ref}"/>`);
+  parts.providers.push(temporalProviderInfo(input, choice, shown || interval || derivedInterval, interval, keyDate));
+}
+
 /**
  * Write the temporal join of one join node from the choices per input. Returns the document
  * and whether it is a temporal join at all: without a time-dependent input there is nothing
@@ -175,83 +262,40 @@ export function writeTemporalJoin(
   choices: Map<string, TemporalChoice>,
 ): { xml: string; enabled: boolean; providers: TemporalProviderInfo[] } {
   const present = new Set(inputs.map((i) => i.alias));
-  // Derived validity (a period field turned into an interval, a shifted key date) is carried over as it stands.
-  const keptOperands = [...xml.matchAll(OPERAND)].map((m) => m[0]).filter((op) => {
-    const alias = aliasOfRef(attr(op, 'input'), nodeName);
-    return alias !== undefined && present.has(alias) && DERIVED_OPERANDS.includes(attr(op, 'type'));
-  });
-  const keptFields = [...xml.matchAll(FIELD_OBJECT)].map((m) => m[0]).filter((fo) => {
-    const alias = aliasOfRef(attr(fo, 'input'), nodeName);
-    return alias !== undefined && present.has(alias) && DERIVED_FIELDS.includes(attr(fo, 'type'));
-  });
+  const { keptOperands, keptFields } = keptDerivedParts(xml, nodeName, present);
 
-  let out = stripTemporalJoin(xml, inputs.map((i) => i.alias));
-  const fieldObjects: string[] = [];
-  const joinProviders: string[] = [];
-  const operands: string[] = [];
-  const providers: TemporalProviderInfo[] = [];
-  let timeDependentInputs = keptOperands.filter((op) => attr(op, 'type') === 'TI').length;
+  const parts: TemporalParts = {
+    out: stripTemporalJoin(xml, inputs.map((i) => i.alias)),
+    fieldObjects: [],
+    joinProviders: [],
+    operands: [],
+    providers: [],
+    timeDependentInputs: keptOperands.filter((op) => attr(op, 'type') === 'TI').length,
+  };
 
   for (const input of inputs) {
     if (input.kind !== 'IOBJ' && input.kind !== 'ADSO') continue;
-    const choice = choices.get(input.alias) ?? {};
-    const ref = `#///${nodeName}/${input.alias}`;
-    const has = (field: string | undefined) => Boolean(field) && input.fields.includes(field!);
-    const interval = input.kind === 'ADSO' && has(choice.validFrom) && has(choice.validTo);
-    const shown = input.kind === 'IOBJ' && input.timeDependent && choice.showTimeDependent !== false;
-    const derivedInterval = keptOperands.some((op) => attr(op, 'type') === 'TI' && aliasOfRef(attr(op, 'input'), nodeName) === input.alias);
-
-    const type = input.kind === 'IOBJ' ? (shown ? 'CQ' : 'CP') : interval || derivedInterval ? 'AQ' : 'AA';
-    joinProviders.push(
-      `<temporalJoinProvider type="${type}" input="${ref}"` +
-      (input.kind === 'IOBJ' ? ` baseName="${input.baseName || input.providerName}"` : '') + '/>');
-    for (const field of input.fields) fieldObjects.push(fieldObject('IO', field, `${ref}/${field}`, { input: ref }));
-
-    if (input.kind === 'IOBJ' && input.timeDependent) out = setInputDateElements(out, input.alias, shown);
-    if (shown) {
-      fieldObjects.push(
-        fieldObject('FR', '0DATEFROM', `${ref}/0DATEFROM`, { reference: ref, additional: true }),
-        fieldObject('TO', '0DATETO', `${ref}/0DATETO`, { reference: ref, additional: true }),
-        fieldObject('TE', 'DATEFROM', `${ref}/DATEFROM`, { input: ref }),
-        fieldObject('TE', 'DATETO', `${ref}/DATETO`, { input: ref }),
-      );
-      operands.push(`<temporalOperand type="CH" temporalArgument="${ref}" input="${ref}"/>`);
-      timeDependentInputs++;
-    }
-    if (interval) {
-      operands.push(
-        `<temporalOperand type="TD" temporalArgument="${ref}/${choice.validFrom}" input="${ref}" ` +
-        `compoundedTemporalArgument="${ref}/${choice.validTo}"/>`);
-      timeDependentInputs++;
-    }
-    const keyDate = has(choice.keyDate) ? choice.keyDate : undefined;
-    if (keyDate) operands.push(`<temporalOperand type="DT" temporalArgument="${ref}/${keyDate}" input="${ref}"/>`);
-    providers.push({
-      alias: input.alias,
-      provider: input.providerName,
-      time_dependent: shown || interval || derivedInterval,
-      ...(interval ? { valid_from_field: choice.validFrom, valid_to_field: choice.validTo } : {}),
-      ...(keyDate ? { key_date_field: keyDate } : {}),
-    });
+    addTemporalInput(parts, input, choices.get(input.alias) ?? {}, nodeName, keptOperands);
   }
 
-  if (timeDependentInputs === 0) {
+  let out = parts.out;
+  if (parts.timeDependentInputs === 0) {
     for (const input of inputs) out = setInputDateElements(out, input.alias, undefined);
     out = out.replace(/hiddenTemporalFields="true"/g, 'hiddenTemporalFields="false"');
     return { xml: out, enabled: false, providers: [] };
   }
 
-  const parts =
-    fieldObjects.join('') + keptFields.join('') +
+  const xmlParts =
+    parts.fieldObjects.join('') + keptFields.join('') +
     fieldObject('FR', '0DATEFROM', '#///0DATEFROM', { additional: true }) +
     fieldObject('TO', '0DATETO', '#///0DATETO', { additional: true }) +
     fieldObject('SE', 'DATESEL', '#///DATESEL', { additional: true }) +
-    joinProviders.join('') + operands.join('') + keptOperands.join('') +
+    parts.joinProviders.join('') + parts.operands.join('') + keptOperands.join('') +
     dateElement('globalTemporalElement', '0DATEFROM', '0DATEFROM') +
     dateElement('globalTemporalElement', '0DATETO', '0DATETO') +
     dateElement('globalTemporalElement', 'DATESEL', '0DATEFROM');
-  out = setRootTemporalJoin(out, true).replace(/<\/Composite:compositeView>\s*$/, () => `${parts}</Composite:compositeView>`);
-  return { xml: out, enabled: true, providers };
+  out = setRootTemporalJoin(out, true).replace(/<\/Composite:compositeView>\s*$/, () => `${xmlParts}</Composite:compositeView>`);
+  return { xml: out, enabled: true, providers: parts.providers };
 }
 
 /** The date elements of one input, as they stand. */

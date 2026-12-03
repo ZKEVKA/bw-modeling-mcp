@@ -25,6 +25,7 @@ import {
   viewNodes,
 } from './composite_provider_nodes.js';
 import {
+  TemporalChoice,
   TemporalInput,
   inputDateElements,
   isTemporalJoin,
@@ -171,6 +172,145 @@ export function resolveGroup(
   );
 }
 
+function viewTypeLabel(localViewType: string): string {
+  if (localViewType === 'JoinNode') return 'Join';
+  return localViewType;
+}
+
+/** The description of a field: its local text, else the text of its InfoObject. */
+function compositeFieldLabel(elemBody: string): string {
+  return decodeXmlEntities(
+    elemBody.match(/<localProperties\b[^>]*>([\s\S]*?)<\/localProperties>/)?.[1]
+      .match(/<descriptions\b[^>]*\blabel="([^"]*)"/)?.[1] ??
+      elemBody.match(/<endUserTexts\b[^>]*\blabel="([^"]*)"/)?.[1] ??
+      ''
+  );
+}
+
+function parseCompositeField(elemAttrs: string, elemBody: string): Record<string, unknown> {
+  const name = attr(elemAttrs, 'name');
+  const infoObjectName = attr(elemAttrs, 'infoObjectName');
+  const dimension = attr(elemAttrs, 'dimension');
+  const dimName = dimension.match(/#\/\/\/([^§]*)§/)?.[1] ?? dimension;
+  // The __KEYFIGURES dimension only exists in models that are modelled with dimensions;
+  // a plain Union node carries no dimension at all. The element body always says what
+  // the field is, so read that first and keep the dimension as a fallback.
+  const isKeyFigure =
+    /consumptionViewProperties\b[^>]*objectType="KYF"/.test(elemBody) ||
+    /<localProperties\b[^>]*LocalKeyfigureProperties/.test(elemBody) ||
+    dimName.includes('__KEYFIGURES');
+  const globalName = attr(compositeInlineType(elemBody), 'globalElementName');
+  const navigationAttributes = elementNavigationAttributes(elemBody);
+  const label = compositeFieldLabel(elemBody);
+  const nameUsage = globalName ? 'direct' : 'unique_name';
+  return {
+    name,
+    ...(label ? { description: label } : {}),
+    ...(infoObjectName ? { info_object_name: infoObjectName } : {}),
+    ...(infoObjectName ? { name_usage: nameUsage } : {}),
+    dimension: dimName,
+    is_key_figure: isKeyFigure,
+    ...(navigationAttributes.length ? { navigation_attributes: navigationAttributes } : {}),
+  };
+}
+
+function parseCompositeFields(viewNodeBody: string): Array<Record<string, unknown>> {
+  const fields: Array<Record<string, unknown>> = [];
+  const elemRegex = /<element\b([\s\S]*?)(?:\/>|>([\s\S]*?)<\/element>)/g;
+  let em: RegExpExecArray | null;
+  while ((em = elemRegex.exec(viewNodeBody)) !== null) {
+    if (!attr(em[1], 'name')) continue;
+    fields.push(parseCompositeField(em[1], em[2] ?? ''));
+  }
+  return fields;
+}
+
+function parseCompositeInput(block: string, inputAttrs: string, inputBody: string, name: string): Record<string, unknown> {
+  const alias = attr(inputAttrs, 'alias');
+  const lastModified = attr(inputAttrs, 'lastModified');
+  const providerType = alias.split('.')[1] ?? '';
+  const allMappings = [...inputBody.matchAll(/<mapping\b[^>]*/g)];
+  const constantMappings = allMappings
+    .filter(m => m[0].includes('ConstantElementMapping'))
+    .map(m => ({
+      target: attr(m[0], 'targetName'),
+      value: attr(m[0], 'value'),
+    }));
+  return {
+    name,
+    alias,
+    ...(lastModified ? { last_modified: lastModified } : {}),
+    provider_type: providerType,
+    ...(nodeOfInput(block) ? { view_node: nodeOfInput(block) } : {}),
+    ...(hanaViewOfInput(block) ? { hana_view: hanaViewOfInput(block) } : {}),
+    mapping_count: allMappings.length,
+    regular_mapping_count: allMappings.length - constantMappings.length,
+    constant_mappings: constantMappings,
+  };
+}
+
+function parseCompositeInputs(viewNodeBody: string): Array<Record<string, unknown>> {
+  const inputs: Array<Record<string, unknown>> = [];
+  const inputRegex = /<input\b([\s\S]*?)>([\s\S]*?)<\/input>/g;
+  let im: RegExpExecArray | null;
+  while ((im = inputRegex.exec(viewNodeBody)) !== null) {
+    const name = bwUnescapeName(attr(im[1], 'name'));
+    if (!name) continue;
+    inputs.push(parseCompositeInput(im[0], im[1], im[2], name));
+  }
+  return inputs;
+}
+
+/** "#///J1/J1.IOBJ.2" → last non-empty path segment = alias */
+function aliasOfRef(ref: string): string {
+  return ref.split('/').filter(Boolean).pop() ?? '';
+}
+
+function parseJoinCondition(viewNodeBody: string): Record<string, unknown> | undefined {
+  const joinMatch = viewNodeBody.match(/<join\b([\s\S]*?)>([\s\S]*?)<\/join>/);
+  if (!joinMatch) return undefined;
+  const joinAttrs = joinMatch[1];
+  const joinBody = joinMatch[2];
+  const leftKeys = [...joinBody.matchAll(/<leftElementName>([^<]+)<\/leftElementName>/g)].map(m => m[1]);
+  const rightKeys = [...joinBody.matchAll(/<rightElementName>([^<]+)<\/rightElementName>/g)].map(m => m[1]);
+  return {
+    join_type: attr(joinAttrs, 'joinType'),
+    cardinality: attr(joinAttrs, 'cardinality'),
+    left_input_alias: aliasOfRef(attr(joinAttrs, 'leftInput')),
+    right_input_alias: aliasOfRef(attr(joinAttrs, 'rightInput')),
+    left_key_fields: leftKeys,
+    right_key_fields: rightKeys,
+  };
+}
+
+function temporalJoinDetails(xml: string, viewNodeName: string): Record<string, unknown> {
+  const aqRef = xml.match(/<temporalJoinProvider\b[^>]*type="AQ"[^>]*input="([^"]*)"/)?.[1] ?? '';
+  const cqRef = xml.match(/<temporalJoinProvider\b[^>]*type="CQ"[^>]*input="([^"]*)"/)?.[1] ?? '';
+
+  const operands = [...xml.matchAll(/<temporalOperand\b([\s\S]*?)(?:\/>|>)/g)].map(m => {
+    const opAttrs = m[1];
+    const temporalArg = attr(opAttrs, 'temporalArgument');
+    const field = temporalArg.split('/').filter(Boolean).pop() ?? temporalArg;
+    return {
+      type: attr(opAttrs, 'type'),
+      field,
+      input_alias: aliasOfRef(attr(opAttrs, 'input')),
+    };
+  });
+
+  return {
+    anchor_query_alias: aliasOfRef(aqRef),
+    characteristic_query_alias: aliasOfRef(cqRef),
+    operands,
+    inputs: [...readTemporalChoices(xml, viewNodeName)].map(([alias, choice]) => ({
+      alias,
+      ...(choice.showTimeDependent !== undefined ? { time_dependent_fields: choice.showTimeDependent } : {}),
+      ...(choice.validFrom ? { valid_from_field: choice.validFrom, valid_to_field: choice.validTo } : {}),
+      ...(choice.keyDate ? { key_date_field: choice.keyDate } : {}),
+    })),
+  };
+}
+
 export async function bwGetCompositeProvider(
   client: BwClient,
   compositeProviderName: string
@@ -211,46 +351,10 @@ export async function bwGetCompositeProvider(
 
   // Strip namespace prefix and normalise type name
   const rawViewType = attr(viewNodeAttrs, 'xsi:type');
-  const localViewType = rawViewType.split(':').pop() ?? rawViewType;
-  const viewType = localViewType === 'JoinNode' ? 'Join' : localViewType === 'Union' ? 'Union' : localViewType;
+  const viewType = viewTypeLabel(rawViewType.split(':').pop() ?? rawViewType);
 
   // Fields
-  const fields: Array<Record<string, unknown>> = [];
-  const elemRegex = /<element\b([\s\S]*?)(?:\/>|>([\s\S]*?)<\/element>)/g;
-  let em: RegExpExecArray | null;
-  while ((em = elemRegex.exec(viewNodeBody)) !== null) {
-    const elemAttrs = em[1];
-    const name = attr(elemAttrs, 'name');
-    if (!name) continue;
-    const infoObjectName = attr(elemAttrs, 'infoObjectName');
-    const elemBody = em[2] ?? '';
-    const dimension = attr(elemAttrs, 'dimension');
-    const dimName = dimension.match(/#\/\/\/([^§]*)§/)?.[1] ?? dimension;
-    // The __KEYFIGURES dimension only exists in models that are modelled with dimensions;
-    // a plain Union node carries no dimension at all. The element body always says what
-    // the field is, so read that first and keep the dimension as a fallback.
-    const isKeyFigure =
-      /consumptionViewProperties\b[^>]*objectType="KYF"/.test(elemBody) ||
-      /<localProperties\b[^>]*LocalKeyfigureProperties/.test(elemBody) ||
-      dimName.includes('__KEYFIGURES');
-    const globalName = attr(compositeInlineType(elemBody), 'globalElementName');
-    const navigationAttributes = elementNavigationAttributes(elemBody);
-    const label = decodeXmlEntities(
-      elemBody.match(/<localProperties\b[^>]*>([\s\S]*?)<\/localProperties>/)?.[1]
-        .match(/<descriptions\b[^>]*\blabel="([^"]*)"/)?.[1] ??
-        elemBody.match(/<endUserTexts\b[^>]*\blabel="([^"]*)"/)?.[1] ??
-        ''
-    );
-    fields.push({
-      name,
-      ...(label ? { description: label } : {}),
-      ...(infoObjectName ? { info_object_name: infoObjectName } : {}),
-      ...(infoObjectName ? { name_usage: globalName ? 'direct' : 'unique_name' } : {}),
-      dimension: dimName,
-      is_key_figure: isKeyFigure,
-      ...(navigationAttributes.length ? { navigation_attributes: navigationAttributes } : {}),
-    });
-  }
+  const fields = parseCompositeFields(viewNodeBody);
 
   const totalFields = fields.length;
   const keyFigureCount = fields.filter(f => f['is_key_figure']).length;
@@ -269,36 +373,7 @@ export async function bwGetCompositeProvider(
   );
 
   // Inputs (source providers)
-  const inputs: Array<Record<string, unknown>> = [];
-  const inputRegex = /<input\b([\s\S]*?)>([\s\S]*?)<\/input>/g;
-  let im: RegExpExecArray | null;
-  while ((im = inputRegex.exec(viewNodeBody)) !== null) {
-    const inputAttrs = im[1];
-    const inputBody = im[2];
-    const name = bwUnescapeName(attr(inputAttrs, 'name'));
-    if (!name) continue;
-    const alias = attr(inputAttrs, 'alias');
-    const lastModified = attr(inputAttrs, 'lastModified');
-    const providerType = alias.split('.')[1] ?? '';
-    const allMappings = [...inputBody.matchAll(/<mapping\b[^>]*/g)];
-    const constantMappings = allMappings
-      .filter(m => m[0].includes('ConstantElementMapping'))
-      .map(m => ({
-        target: attr(m[0], 'targetName'),
-        value: attr(m[0], 'value'),
-      }));
-    inputs.push({
-      name,
-      alias,
-      ...(lastModified ? { last_modified: lastModified } : {}),
-      provider_type: providerType,
-      ...(nodeOfInput(im[0]) ? { view_node: nodeOfInput(im[0]) } : {}),
-      ...(hanaViewOfInput(im[0]) ? { hana_view: hanaViewOfInput(im[0]) } : {}),
-      mapping_count: allMappings.length,
-      regular_mapping_count: allMappings.length - constantMappings.length,
-      constant_mappings: constantMappings,
-    });
-  }
+  const inputs = parseCompositeInputs(viewNodeBody);
 
   const filterExpression = viewNodeMatch ? setNodeFilter(viewNodeMatch[0], '').previous : '';
 
@@ -336,55 +411,11 @@ export async function bwGetCompositeProvider(
   };
 
   // Join condition (Join CPs only)
-  if (viewType === 'Join') {
-    const joinMatch = viewNodeBody.match(/<join\b([\s\S]*?)>([\s\S]*?)<\/join>/);
-    if (joinMatch) {
-      const joinAttrs = joinMatch[1];
-      const joinBody = joinMatch[2];
-      // "#///J1/J1.IOBJ.2" → last non-empty path segment = alias
-      const extractAlias = (ref: string) => ref.split('/').filter(Boolean).pop() ?? '';
-      const leftKeys = [...joinBody.matchAll(/<leftElementName>([^<]+)<\/leftElementName>/g)].map(m => m[1]);
-      const rightKeys = [...joinBody.matchAll(/<rightElementName>([^<]+)<\/rightElementName>/g)].map(m => m[1]);
-      output['join_condition'] = {
-        join_type: attr(joinAttrs, 'joinType'),
-        cardinality: attr(joinAttrs, 'cardinality'),
-        left_input_alias: extractAlias(attr(joinAttrs, 'leftInput')),
-        right_input_alias: extractAlias(attr(joinAttrs, 'rightInput')),
-        left_key_fields: leftKeys,
-        right_key_fields: rightKeys,
-      };
-    }
-  }
+  const joinCondition = viewType === 'Join' ? parseJoinCondition(viewNodeBody) : undefined;
+  if (joinCondition) output['join_condition'] = joinCondition;
 
   // Temporal join details
-  if (temporalJoinFlag === 'true') {
-    const extractAlias = (ref: string) => ref.split('/').filter(Boolean).pop() ?? '';
-    const aqRef = xml.match(/<temporalJoinProvider\b[^>]*type="AQ"[^>]*input="([^"]*)"/)?.[1] ?? '';
-    const cqRef = xml.match(/<temporalJoinProvider\b[^>]*type="CQ"[^>]*input="([^"]*)"/)?.[1] ?? '';
-
-    const operands = [...xml.matchAll(/<temporalOperand\b([\s\S]*?)(?:\/>|>)/g)].map(m => {
-      const opAttrs = m[1];
-      const temporalArg = attr(opAttrs, 'temporalArgument');
-      const field = temporalArg.split('/').filter(Boolean).pop() ?? temporalArg;
-      return {
-        type: attr(opAttrs, 'type'),
-        field,
-        input_alias: extractAlias(attr(opAttrs, 'input')),
-      };
-    });
-
-    output['temporal_join_details'] = {
-      anchor_query_alias: extractAlias(aqRef),
-      characteristic_query_alias: extractAlias(cqRef),
-      operands,
-      inputs: [...readTemporalChoices(xml, viewNodeName)].map(([alias, choice]) => ({
-        alias,
-        ...(choice.showTimeDependent !== undefined ? { time_dependent_fields: choice.showTimeDependent } : {}),
-        ...(choice.validFrom ? { valid_from_field: choice.validFrom, valid_to_field: choice.validTo } : {}),
-        ...(choice.keyDate ? { key_date_field: choice.keyDate } : {}),
-      })),
-    };
-  }
+  if (temporalJoinFlag === 'true') output['temporal_join_details'] = temporalJoinDetails(xml, viewNodeName);
 
   return JSON.stringify(output, null, 2);
 }
@@ -887,16 +918,7 @@ export async function fetchCompositeSourceFields(
   providerName: string
 ): Promise<{ fieldNamePrefix: string; lastModified?: string; fields: SourceFieldMeta[] }> {
   const hanaView = parseHanaViewName(providerName);
-  if (hanaView) {
-    const viewXml = (await freshRead(
-      `/sap/bw/modeling/hana/repository/${encodeURIComponent(hanaView.packageName)}/${encodeURIComponent(hanaView.viewName)}`,
-      HANA_VIEW_ACCEPT,
-    )).body;
-    const type = attr(viewXml.match(/<entity:Entity\b[^>]*/)?.[0] ?? '', 'objectType');
-    if (HANA_VIEW_TYPES.includes(type)) hanaViewTypes.set(providerName.trim(), type);
-    // A view has no generated field names; the prefix only says that the fields were read.
-    return { fieldNamePrefix: hanaView.viewName, fields: hanaViewFields(viewXml) };
-  }
+  if (hanaView) return fetchHanaViewSourceFields(providerName, hanaView);
   const path = `/sap/bw/modeling/infoprov/${bwSegUpper(providerName)}/a?view=dt`;
   const xml = (await freshRead(path, IPROV_ACCEPT)).body;
 
@@ -908,58 +930,93 @@ export async function fetchCompositeSourceFields(
     const elemRegex = /<element\b([\s\S]*?)(?:\/>|>([\s\S]*?)<\/element>)/g;
     let em: RegExpExecArray | null;
     while ((em = elemRegex.exec(xml)) !== null) {
-      const elemAttrs = em[1];
-      const body = em[2] ?? '';
-      const name = attr(elemAttrs, 'name');
-      const dimension = attr(elemAttrs, 'dimension');
-      const sourceInfoObject = attr(elemAttrs, 'infoObjectName');
-      // Two source shapes. A field-based provider names its fields "<prefix>-<FIELD>" and
-      // marks them with a dimension; an InfoObject-based one names them after the
-      // InfoObject. Those carry no dimension unless the provider has field groups (an aDSO
-      // with field groups, an aggregation level on it): then the group is the dimension.
-      // Everything else — navigation attributes, and fields whose name was too long and got
-      // hashed into "<prefix>-<hash>" — is not addressable as an input field.
-      const fieldBased = Boolean(dimension) && name.startsWith(`${fieldNamePrefix}-`);
-      // A navigation attribute is named "<BASE>__<ATTRIBUTE>" after its InfoObject as well.
-      const infoObjectBased =
-        !fieldBased && Boolean(sourceInfoObject) && name === sourceInfoObject && !name.includes('__');
-      if (!name || (!fieldBased && !infoObjectBased)) continue;
-
-      const inlineTypeXml = compositeInlineType(body);
-      const unitCurrencyRaw = body.match(/<unitCurrencyElement>([^<]*)<\/unitCurrencyElement>/)?.[1];
-      const refPrefix = `#///${fieldNamePrefix}-`;
-      const outputLengthRaw = attr(elemAttrs, 'outputLength');
-
-      fields.push({
-        sourceName: name,
-        defaultTargetName: fieldBased ? name.slice(fieldNamePrefix.length + 1) : name,
-        infoObjectName: infoObjectBased ? sourceInfoObject : undefined,
-        conversionType: attr(elemAttrs, 'conversionType') || undefined,
-        label: decodeXmlEntities(body.match(/<endUserTexts label="([^"]*)"/)?.[1] ?? ''),
-        inlineTypeXml,
-        dataType: attr(inlineTypeXml, 'name'),
-        isKeyFigure: /LocalKeyfigureProperties/.test(body),
-        aggregationBehavior: attr(elemAttrs, 'aggregationBehavior') || 'NONE',
-        conversionRoutine: attr(elemAttrs, 'conversionRoutine') || undefined,
-        fixedUnit: body.match(/<fixedUnit\b[^>]*>([^<]*)<\/fixedUnit>/)?.[1],
-        fixedCurrency: body.match(/<fixedCurrency\b[^>]*>([^<]*)<\/fixedCurrency>/)?.[1],
-        // A field of the provider itself carries the provider prefix, an InfoObject its bare name.
-        unitCurrencyRefBareName: unitCurrencyRaw?.startsWith(refPrefix)
-          ? unitCurrencyRaw.slice(refPrefix.length)
-          : unitCurrencyRaw?.startsWith('#///') && !unitCurrencyRaw.slice(4).includes('/')
-            ? unitCurrencyRaw.slice(4)
-            : undefined,
-        outputLength: outputLengthRaw ? parseInt(outputLengthRaw, 10) : 0,
-        isMetaObject: isTechnicalSourceElement(body),
-        timeDependent: attr(elemAttrs, 'timeDependent') === 'true' || undefined,
-        baseInfoObjectName: attr(elemAttrs, 'baseInfoObjectName') || undefined,
-        compoundParents: [...body.matchAll(/<compoundInfoObject>#\/\/\/([^<]+)<\/compoundInfoObject>/g)]
-          .map((c) => (c[1].startsWith(`${fieldNamePrefix}-`) ? c[1].slice(fieldNamePrefix.length + 1) : c[1])),
-      });
+      const field = parseSourceField(em[1], em[2] ?? '', fieldNamePrefix);
+      if (field) fields.push(field);
     }
   }
 
   return { fieldNamePrefix, lastModified, fields };
+}
+
+async function fetchHanaViewSourceFields(
+  providerName: string,
+  hanaView: { packageName: string; viewName: string }
+): Promise<{ fieldNamePrefix: string; fields: SourceFieldMeta[] }> {
+  const viewXml = (await freshRead(
+    `/sap/bw/modeling/hana/repository/${encodeURIComponent(hanaView.packageName)}/${encodeURIComponent(hanaView.viewName)}`,
+    HANA_VIEW_ACCEPT,
+  )).body;
+  const type = attr(viewXml.match(/<entity:Entity\b[^>]*/)?.[0] ?? '', 'objectType');
+  if (HANA_VIEW_TYPES.includes(type)) hanaViewTypes.set(providerName.trim(), type);
+  // A view has no generated field names; the prefix only says that the fields were read.
+  return { fieldNamePrefix: hanaView.viewName, fields: hanaViewFields(viewXml) };
+}
+
+/** The unit or currency field an element refers to, by its bare name; undefined for one of another provider. */
+function unitCurrencyRefBareName(unitCurrencyRaw: string | undefined, fieldNamePrefix: string): string | undefined {
+  // A field of the provider itself carries the provider prefix, an InfoObject its bare name.
+  const refPrefix = `#///${fieldNamePrefix}-`;
+  if (unitCurrencyRaw?.startsWith(refPrefix)) return unitCurrencyRaw.slice(refPrefix.length);
+  if (unitCurrencyRaw?.startsWith('#///') && !unitCurrencyRaw.slice(4).includes('/')) return unitCurrencyRaw.slice(4);
+  return undefined;
+}
+
+/**
+ * One element of a provider view as an input field, or undefined when it is not addressable.
+ *
+ * Two source shapes. A field-based provider names its fields "<prefix>-<FIELD>" and
+ * marks them with a dimension; an InfoObject-based one names them after the
+ * InfoObject. Those carry no dimension unless the provider has field groups (an aDSO
+ * with field groups, an aggregation level on it): then the group is the dimension.
+ * Everything else — navigation attributes, and fields whose name was too long and got
+ * hashed into "<prefix>-<hash>" — is not addressable as an input field.
+ */
+function parseSourceField(elemAttrs: string, body: string, fieldNamePrefix: string): SourceFieldMeta | undefined {
+  const name = attr(elemAttrs, 'name');
+  const dimension = attr(elemAttrs, 'dimension');
+  const sourceInfoObject = attr(elemAttrs, 'infoObjectName');
+  const fieldBased = Boolean(dimension) && name.startsWith(`${fieldNamePrefix}-`);
+  // A navigation attribute is named "<BASE>__<ATTRIBUTE>" after its InfoObject as well.
+  const infoObjectBased =
+    !fieldBased && Boolean(sourceInfoObject) && name === sourceInfoObject && !name.includes('__');
+  if (!name || (!fieldBased && !infoObjectBased)) return undefined;
+  return buildSourceFieldMeta(name, elemAttrs, body, fieldNamePrefix, fieldBased, infoObjectBased ? sourceInfoObject : undefined);
+}
+
+function buildSourceFieldMeta(
+  name: string,
+  elemAttrs: string,
+  body: string,
+  fieldNamePrefix: string,
+  fieldBased: boolean,
+  infoObjectName: string | undefined
+): SourceFieldMeta {
+  const inlineTypeXml = compositeInlineType(body);
+  const unitCurrencyRaw = body.match(/<unitCurrencyElement>([^<]*)<\/unitCurrencyElement>/)?.[1];
+  const outputLengthRaw = attr(elemAttrs, 'outputLength');
+  const ownPrefix = `${fieldNamePrefix}-`;
+
+  return {
+    sourceName: name,
+    defaultTargetName: fieldBased ? name.slice(fieldNamePrefix.length + 1) : name,
+    infoObjectName,
+    conversionType: attr(elemAttrs, 'conversionType') || undefined,
+    label: decodeXmlEntities(body.match(/<endUserTexts label="([^"]*)"/)?.[1] ?? ''),
+    inlineTypeXml,
+    dataType: attr(inlineTypeXml, 'name'),
+    isKeyFigure: /LocalKeyfigureProperties/.test(body),
+    aggregationBehavior: attr(elemAttrs, 'aggregationBehavior') || 'NONE',
+    conversionRoutine: attr(elemAttrs, 'conversionRoutine') || undefined,
+    fixedUnit: body.match(/<fixedUnit\b[^>]*>([^<]*)<\/fixedUnit>/)?.[1],
+    fixedCurrency: body.match(/<fixedCurrency\b[^>]*>([^<]*)<\/fixedCurrency>/)?.[1],
+    unitCurrencyRefBareName: unitCurrencyRefBareName(unitCurrencyRaw, fieldNamePrefix),
+    outputLength: outputLengthRaw ? parseInt(outputLengthRaw, 10) : 0,
+    isMetaObject: isTechnicalSourceElement(body),
+    timeDependent: attr(elemAttrs, 'timeDependent') === 'true' || undefined,
+    baseInfoObjectName: attr(elemAttrs, 'baseInfoObjectName') || undefined,
+    compoundParents: [...body.matchAll(/<compoundInfoObject>#\/\/\/([^<]+)<\/compoundInfoObject>/g)]
+      .map((c) => (c[1].startsWith(ownPrefix) ? c[1].slice(ownPrefix.length) : c[1])),
+  };
 }
 
 /** Build the target element block for a field that the CompositeProvider does not have yet. */
@@ -978,6 +1035,14 @@ function targetInfoObject(field: SourceFieldMeta, override?: string): string | u
   return field.infoObjectName ?? override ?? AUTO_IOBJ_FOR_TYPE[field.dataType];
 }
 
+/** The parts of a new target element both element shapes share. */
+interface TargetElementParts {
+  inlineType: string;
+  dimensionAttr: string;
+  authorizationLine: string[];
+  fixedLines: string[];
+}
+
 function buildTargetElementXml(
   field: SourceFieldMeta,
   targetName: string,
@@ -987,51 +1052,80 @@ function buildTargetElementXml(
 ): string {
   const infoObjectName = targetInfoObject(field, opts.infoObjectNameOverride);
   const direct = opts.nameUsage === 'direct';
-  const inlineType = field.inlineTypeXml
-    ? withGlobalElementName(field.inlineTypeXml, direct ? infoObjectName : undefined)
-    : '';
-  const dimensionAttr = `dimension="${groupRef(opts.group)}"`;
-  // A directly used InfoObject brings its authorization relevance along; BWMT drops the
-  // local override when switching an element to direct usage.
-  const authorizationLine = direct ? [] : [`      <authorizationRelevant>N</authorizationRelevant>`];
-  const fixedLines = [
-    ...(field.fixedCurrency ? [`    <fixedCurrency>${field.fixedCurrency}</fixedCurrency>`] : []),
-    ...(field.fixedUnit ? [`    <fixedUnit>${field.fixedUnit}</fixedUnit>`] : []),
-  ];
+  const parts: TargetElementParts = {
+    inlineType: field.inlineTypeXml
+      ? withGlobalElementName(field.inlineTypeXml, direct ? infoObjectName : undefined)
+      : '',
+    dimensionAttr: `dimension="${groupRef(opts.group)}"`,
+    // A directly used InfoObject brings its authorization relevance along; BWMT drops the
+    // local override when switching an element to direct usage.
+    authorizationLine: direct ? [] : [`      <authorizationRelevant>N</authorizationRelevant>`],
+    fixedLines: [
+      ...(field.fixedCurrency ? [`    <fixedCurrency>${field.fixedCurrency}</fixedCurrency>`] : []),
+      ...(field.fixedUnit ? [`    <fixedUnit>${field.fixedUnit}</fixedUnit>`] : []),
+    ],
+  };
 
   // A field the source models through an InfoObject is rebuilt in the shape an active
   // CompositeProvider uses for it: the label in endUserTexts and the association back to
   // the InfoObject. See payloads/hcpr_add_input_infoobject_based.md.
-  if (field.infoObjectName) {
-    const iobjAttrs = [
-      `name="${targetName}"`,
-      ...(field.isKeyFigure ? [`aggregationBehavior="${field.aggregationBehavior}"`] : []),
-      `infoObjectName="${field.infoObjectName}"`,
-      dimensionAttr,
-      ...(field.conversionRoutine ? [`conversionRoutine="${field.conversionRoutine}"`] : []),
-      ...(field.conversionType ? [`conversionType="${field.conversionType}"`] : []),
-      ...(field.outputLength ? [`outputLength="${field.outputLength}"`] : []),
-    ].join(' ');
-    const iobjLines = [`  <element xsi:type="BwCore:BwElement" ${iobjAttrs}>`];
-    iobjLines.push(`    <endUserTexts label="${escapeXmlAttr(field.label)}"/>`);
-    if (inlineType) iobjLines.push(`    ${inlineType}`);
-    iobjLines.push(...fixedLines);
-    if (field.isKeyFigure) {
-      iobjLines.push(`    <localProperties xsi:type="BwCore:LocalKeyfigureProperties"/>`);
-      const semantics = SEMANTICS_TAG[field.dataType];
-      if (semantics) iobjLines.push(`    <semantics>${semantics}</semantics>`);
-    } else if (authorizationLine.length) {
-      iobjLines.push(`    <localProperties xsi:type="BwCore:LocalCharacteristicProperties">`);
-      iobjLines.push(...authorizationLine);
-      iobjLines.push(`    </localProperties>`);
-    } else {
-      iobjLines.push(`    <localProperties xsi:type="BwCore:LocalCharacteristicProperties"/>`);
-    }
-    iobjLines.push(`    <associationType>1</associationType>`);
-    iobjLines.push(`  </element>`);
-    return iobjLines.join('\n');
-  }
+  if (field.infoObjectName) return infoObjectTargetElementXml(field, field.infoObjectName, targetName, parts);
+  return fieldTargetElementXml(field, infoObjectName, targetName, nodeName, resolveUnitCurrencyTarget, parts);
+}
 
+function infoObjectTargetElementXml(
+  field: SourceFieldMeta,
+  fieldInfoObject: string,
+  targetName: string,
+  parts: TargetElementParts
+): string {
+  const { inlineType, dimensionAttr, authorizationLine, fixedLines } = parts;
+  const iobjAttrs = [
+    `name="${targetName}"`,
+    ...(field.isKeyFigure ? [`aggregationBehavior="${field.aggregationBehavior}"`] : []),
+    `infoObjectName="${fieldInfoObject}"`,
+    dimensionAttr,
+    ...(field.conversionRoutine ? [`conversionRoutine="${field.conversionRoutine}"`] : []),
+    ...(field.conversionType ? [`conversionType="${field.conversionType}"`] : []),
+    ...(field.outputLength ? [`outputLength="${field.outputLength}"`] : []),
+  ].join(' ');
+  const iobjLines = [`  <element xsi:type="BwCore:BwElement" ${iobjAttrs}>`];
+  iobjLines.push(`    <endUserTexts label="${escapeXmlAttr(field.label)}"/>`);
+  if (inlineType) iobjLines.push(`    ${inlineType}`);
+  iobjLines.push(...fixedLines);
+  iobjLines.push(...infoObjectLocalPropertiesLines(field, authorizationLine));
+  iobjLines.push(`    <associationType>1</associationType>`);
+  iobjLines.push(`  </element>`);
+  return iobjLines.join('\n');
+}
+
+function infoObjectLocalPropertiesLines(field: SourceFieldMeta, authorizationLine: string[]): string[] {
+  if (field.isKeyFigure) {
+    const semantics = SEMANTICS_TAG[field.dataType];
+    return [
+      `    <localProperties xsi:type="BwCore:LocalKeyfigureProperties"/>`,
+      ...(semantics ? [`    <semantics>${semantics}</semantics>`] : []),
+    ];
+  }
+  if (authorizationLine.length) {
+    return [
+      `    <localProperties xsi:type="BwCore:LocalCharacteristicProperties">`,
+      ...authorizationLine,
+      `    </localProperties>`,
+    ];
+  }
+  return [`    <localProperties xsi:type="BwCore:LocalCharacteristicProperties"/>`];
+}
+
+function fieldTargetElementXml(
+  field: SourceFieldMeta,
+  infoObjectName: string | undefined,
+  targetName: string,
+  nodeName: string,
+  resolveUnitCurrencyTarget: (bareSourceName: string) => string | undefined,
+  parts: TargetElementParts
+): string {
+  const { inlineType, dimensionAttr, authorizationLine, fixedLines } = parts;
   const attrs = [
     `name="${targetName}"`,
     `aggregationBehavior="${field.aggregationBehavior}"`,
@@ -1079,12 +1173,144 @@ function buildConstantMappingXml(targetName: string, value: string): string {
   return `    <mapping xsi:type="Type:ConstantElementMapping" targetName="${targetName}" value="${escapeXmlAttr(value)}"/>`;
 }
 
+/** The bare source field name of a mapping; a mapping without a source reads the field named like its target. */
+function mappingSource(m: FieldMapping): string {
+  return (m.source ?? m.target).trim().toUpperCase();
+}
+
+function isMappedSource(mappings: FieldMapping[], source: string): boolean {
+  return mappings.some((o) => o.constantValue === undefined && mappingSource(o) === source);
+}
+
+/** The mapping list being extended by withBroughtAlongMappings, with what it looks things up in. */
+interface BroughtAlongContext {
+  mappings: FieldMapping[];
+  byBare: Map<string, SourceFieldMeta>;
+  existingXml: string;
+  compounding: CompoundingMapping[];
+  fedByOthers: (target: string) => boolean;
+}
+
+/**
+ * Insert the compounding parents of mapping `m` (at index `i`) in front of it. Returns the
+ * index `m` has afterwards.
+ */
+function insertCompoundingParents(ctx: BroughtAlongContext, i: number, m: FieldMapping, field: SourceFieldMeta | undefined): number {
+  const { mappings, byBare, existingXml, compounding } = ctx;
+  let at = i;
+  for (const parent of field?.compoundParents ?? []) {
+    const parentField = byBare.get(parent);
+    if (!parentField || isMappedSource(mappings, parent)) continue;
+    // A field bound to the parent's InfoObject, whichever input feeds it, satisfies the rule.
+    const present = parentField.infoObjectName !== undefined &&
+      [...existingXml.matchAll(/<element\b[^>]*>/g)].some((e) => attr(e[0], 'infoObjectName') === parentField.infoObjectName);
+    if (present) continue;
+    const target = shortenTargetName(parent);
+    mappings.splice(at, 0, { target, source: parent });
+    compounding.push({ field: m.target.trim().toUpperCase(), parent, target });
+    at++;
+  }
+  return at;
+}
+
+/**
+ * An amount or quantity needs its currency or unit as a field ("no currency information
+ * for amount key figure …"); the modeling tools map it along with the key figure.
+ */
+function insertUnitMapping(ctx: BroughtAlongContext, i: number, m: FieldMapping, field: SourceFieldMeta | undefined): void {
+  const { mappings, byBare, existingXml, compounding, fedByOthers } = ctx;
+  const unit = field?.unitCurrencyRefBareName;
+  const unitField = unit ? byBare.get(unit) : undefined;
+  if (!unit || !unitField || isMappedSource(mappings, unit)) return;
+  const target = shortenTargetName(unit);
+  const present = [...existingXml.matchAll(/<element\b[^>]*>/g)].find((e) =>
+    attr(e[0], 'name') === target ||
+    (unitField.infoObjectName !== undefined && attr(e[0], 'infoObjectName') === unitField.infoObjectName));
+  // In a union every input feeds the field; elsewhere only one input may.
+  if (present && getViewNodeType(existingXml) !== 'Union' && fedByOthers(attr(present[0], 'name'))) return;
+  const onto = present ? attr(present[0], 'name') : target;
+  mappings.splice(i + 1, 0, { target: onto, source: unit });
+  compounding.push({ field: m.target.trim().toUpperCase(), parent: unit, target: onto, unit: true });
+}
+
+/**
+ * The mapping list with the fields a mapped field needs brought along.
+ *
+ * A compounded field needs its compounding parent as a field of the CompositeProvider
+ * ("compounding parent … is missing for field …"). The modeling tools map the parents of
+ * a compounded source field along with it; a parent the caller maps itself is left alone.
+ */
+function withBroughtAlongMappings(
+  requested: FieldMapping[],
+  fields: SourceFieldMeta[],
+  existingXml: string,
+  ownAlias: string | undefined
+): { mappings: FieldMapping[]; compounding: CompoundingMapping[] } {
+  const fedByOthers = (target: string) =>
+    [...existingXml.matchAll(/<input\b[^>]*>[\s\S]*?<\/input>/g)].some((block) =>
+      attr(block[0].match(/<input\b[^>]*>/)?.[0] ?? '', 'alias') !== ownAlias &&
+      [...block[0].matchAll(/<mapping\b[^>]*>/g)].some((mapping) => attr(mapping[0], 'targetName') === target));
+  const ctx: BroughtAlongContext = {
+    mappings: [...requested],
+    byBare: new Map(fields.map((f) => [f.defaultTargetName, f])),
+    existingXml,
+    compounding: [],
+    fedByOthers,
+  };
+  const { mappings, byBare } = ctx;
+  let i = 0;
+  while (i < mappings.length) {
+    const m = mappings[i];
+    if (m.constantValue === undefined) {
+      const field = byBare.get(mappingSource(m));
+      i = insertCompoundingParents(ctx, i, m, field);
+      insertUnitMapping(ctx, i, m, field);
+    }
+    i++;
+  }
+  return { mappings, compounding: ctx.compounding };
+}
+
+/** What resolveMappings needs to create the element of a new target field. */
+interface NewElementContext {
+  existingXml: string;
+  nodeName: string;
+  cpUpper: string;
+  defaults: NewElementDefaults;
+  /** Two elements using the same InfoObject directly would both answer to its name. */
+  directNames: Set<string>;
+  groups: Set<string>;
+  targetNameByBareSource: Map<string, string>;
+}
+
+function newTargetElementXml(ctx: NewElementContext, m: FieldMapping, field: SourceFieldMeta, target: string): string {
+  const infoObjectName = targetInfoObject(field, m.infoObjectName);
+  const nameUsage = resolveNameUsage(m.nameUsage ?? ctx.defaults.nameUsage, target, infoObjectName);
+  if (nameUsage === 'direct' && infoObjectName) {
+    if (ctx.directNames.has(infoObjectName)) {
+      throw new Error(
+        `InfoObject ${infoObjectName} is already used directly by another element of CompositeProvider ` +
+        `${ctx.cpUpper}, so ${target} cannot use it directly as well. Map onto that element, or pass ` +
+        `name_usage "unique_name" for ${target}.`
+      );
+    }
+    ctx.directNames.add(infoObjectName);
+  }
+  const group = resolveGroup(ctx.existingXml, m.dimension ?? ctx.defaults.dimension, field.isKeyFigure, ctx.cpUpper);
+  ctx.groups.add(group);
+  return buildTargetElementXml(field, target, ctx.nodeName, (bare) => ctx.targetNameByBareSource.get(bare), {
+    infoObjectNameOverride: m.infoObjectName,
+    nameUsage,
+    group,
+  });
+}
+
 /**
  * Resolve a mapping list against the source's field metadata: build the mapping elements
  * and, for every target the CompositeProvider does not have yet, its element block.
  */
 function resolveMappings(
-  mappings: FieldMapping[],
+  requested: FieldMapping[],
   fields: SourceFieldMeta[],
   providerName: string,
   nodeName: string,
@@ -1092,65 +1318,24 @@ function resolveMappings(
   defaults: NewElementDefaults = {},
   ownAlias?: string
 ): { mappingsXml: string[]; newElementsXml: string[]; groups: Set<string>; compounding: CompoundingMapping[] } {
-  const fedByOthers = (target: string) =>
-    [...existingXml.matchAll(/<input\b[^>]*>[\s\S]*?<\/input>/g)].some((block) =>
-      attr(block[0].match(/<input\b[^>]*>/)?.[0] ?? '', 'alias') !== ownAlias &&
-      [...block[0].matchAll(/<mapping\b[^>]*>/g)].some((mapping) => attr(mapping[0], 'targetName') === target));
-  // A compounded field needs its compounding parent as a field of the CompositeProvider
-  // ("compounding parent … is missing for field …"). The modeling tools map the parents of
-  // a compounded source field along with it; a parent the caller maps itself is left alone.
-  const compounding: CompoundingMapping[] = [];
-  const byBare = new Map(fields.map((f) => [f.defaultTargetName, f]));
-  const sourceOf = (m: FieldMapping) => (m.source ?? m.target).trim().toUpperCase();
-  mappings = [...mappings];
-  for (let i = 0; i < mappings.length; i++) {
-    const m = mappings[i];
-    if (m.constantValue !== undefined) continue;
-    const field = byBare.get(sourceOf(m));
-    for (const parent of field?.compoundParents ?? []) {
-      const parentField = byBare.get(parent);
-      if (!parentField || mappings.some((o) => o.constantValue === undefined && sourceOf(o) === parent)) continue;
-      // A field bound to the parent's InfoObject, whichever input feeds it, satisfies the rule.
-      const present = parentField.infoObjectName !== undefined &&
-        [...existingXml.matchAll(/<element\b[^>]*>/g)].some((e) => attr(e[0], 'infoObjectName') === parentField.infoObjectName);
-      if (present) continue;
-      const target = shortenTargetName(parent);
-      mappings.splice(i, 0, { target, source: parent });
-      compounding.push({ field: m.target.trim().toUpperCase(), parent, target });
-      i++;
-    }
-    // An amount or quantity needs its currency or unit as a field ("no currency information
-    // for amount key figure …"); the modeling tools map it along with the key figure.
-    const unit = field?.unitCurrencyRefBareName;
-    const unitField = unit ? byBare.get(unit) : undefined;
-    if (unit && unitField && !mappings.some((o) => o.constantValue === undefined && sourceOf(o) === unit)) {
-      const target = shortenTargetName(unit);
-      const present = [...existingXml.matchAll(/<element\b[^>]*>/g)].find((e) =>
-        attr(e[0], 'name') === target ||
-        (unitField.infoObjectName !== undefined && attr(e[0], 'infoObjectName') === unitField.infoObjectName));
-      // In a union every input feeds the field; elsewhere only one input may.
-      if (!present || getViewNodeType(existingXml) === 'Union' || !fedByOthers(attr(present[0], 'name'))) {
-        const onto = present ? attr(present[0], 'name') : target;
-        mappings.splice(i + 1, 0, { target: onto, source: unit });
-        compounding.push({ field: m.target.trim().toUpperCase(), parent: unit, target: onto, unit: true });
-      }
-    }
-  }
+  const { mappings, compounding } = withBroughtAlongMappings(requested, fields, existingXml, ownAlias);
 
   const byBareName = new Map(fields.map((f) => [f.defaultTargetName, f]));
-  const cpUpper = existingXml.match(/<Composite:compositeView\b[^>]*\bname="([^"]*)"/)?.[1] ?? '';
-  // Two elements using the same InfoObject directly would both answer to its name.
-  const directNames = directlyUsedNames(existingXml);
-  const groups = new Set<string>();
-
   // Resolve target names up front so a unit or currency reference can point at a sibling
   // field of the same batch before that field's element block exists.
   const targetNameByBareSource = new Map<string, string>();
   for (const m of mappings) {
-    if (m.constantValue === undefined) {
-      targetNameByBareSource.set((m.source ?? m.target).trim().toUpperCase(), m.target.trim().toUpperCase());
-    }
+    if (m.constantValue === undefined) targetNameByBareSource.set(mappingSource(m), m.target.trim().toUpperCase());
   }
+  const ctx: NewElementContext = {
+    existingXml,
+    nodeName,
+    cpUpper: existingXml.match(/<Composite:compositeView\b[^>]*\bname="([^"]*)"/)?.[1] ?? '',
+    defaults,
+    directNames: directlyUsedNames(existingXml),
+    groups: new Set<string>(),
+    targetNameByBareSource,
+  };
 
   const mappingsXml: string[] = [];
   const newElementsXml: string[] = [];
@@ -1160,7 +1345,7 @@ function resolveMappings(
       mappingsXml.push(buildConstantMappingXml(target, m.constantValue));
       continue;
     }
-    const bareSource = (m.source ?? m.target).trim().toUpperCase();
+    const bareSource = mappingSource(m);
     const field = byBareName.get(bareSource);
     if (!field) {
       throw new Error(
@@ -1171,31 +1356,9 @@ function resolveMappings(
     mappingsXml.push(buildTypeMappingXml(target, field.sourceName));
     const elementRe = new RegExp(`<element\\b[^>]*\\bname="${escapeRegex(target)}"`);
     const exists = elementRe.test(existingXml) || newElementsXml.some((block) => elementRe.test(block));
-    if (!exists) {
-      const infoObjectName = targetInfoObject(field, m.infoObjectName);
-      const nameUsage = resolveNameUsage(m.nameUsage ?? defaults.nameUsage, target, infoObjectName);
-      if (nameUsage === 'direct' && infoObjectName) {
-        if (directNames.has(infoObjectName)) {
-          throw new Error(
-            `InfoObject ${infoObjectName} is already used directly by another element of CompositeProvider ` +
-            `${cpUpper}, so ${target} cannot use it directly as well. Map onto that element, or pass ` +
-            `name_usage "unique_name" for ${target}.`
-          );
-        }
-        directNames.add(infoObjectName);
-      }
-      const group = resolveGroup(existingXml, m.dimension ?? defaults.dimension, field.isKeyFigure, cpUpper);
-      groups.add(group);
-      newElementsXml.push(
-        buildTargetElementXml(field, target, nodeName, (bare) => targetNameByBareSource.get(bare), {
-          infoObjectNameOverride: m.infoObjectName,
-          nameUsage,
-          group,
-        })
-      );
-    }
+    if (!exists) newElementsXml.push(newTargetElementXml(ctx, m, field, target));
   }
-  return { mappingsXml, newElementsXml, groups, compounding };
+  return { mappingsXml, newElementsXml, groups: ctx.groups, compounding };
 }
 
 function declareGroups(xml: string, groups: Iterable<string>): string {
@@ -1311,101 +1474,116 @@ export async function bwUpdateCompositeProviderInput(
   const cpUpper = compositeProviderName.toUpperCase();
   const cpResult = await readModel(compositeProviderName);
   const timestamp = cpResult.headers['timestamp'] ?? cpResult.headers['TIMESTAMP'];
-  let xml = cpResult.body;
 
-  let message: string;
-  let resultAlias: string | undefined;
-  let compoundingAdded: CompoundingMapping[] = [];
-
+  let change: InputChange;
   if (action === 'remove_input') {
-    const alias = (inputAlias ?? '').trim();
-    if (!alias) throw new Error('remove_input requires inputAlias.');
-    const inputRegex = new RegExp(
-      `[ \\t]*<input\\b[^>]*\\balias="${escapeRegex(alias)}"[^>]*>[\\s\\S]*?<\\/input>\\n?`
-    );
-    if (!inputRegex.test(xml)) {
-      return JSON.stringify({
-        success: false,
-        message: `Input ${alias} not found in CompositeProvider ${cpUpper}. No changes made.`,
-      });
-    }
-    xml = xml.replace(inputRegex, '');
-    // The join that names the input stays: a join node saved without any join element ends in
-    // a runtime error on the server. It is replaced when the condition is set again.
-    const joins = joinsOfInput(xml, alias);
-    message =
-      `Input ${alias} removed from CompositeProvider ${cpUpper}.` +
-      (joins > 0
-        ? ` ${joins} join condition(s) still name it: a join node needs two inputs again and its condition set ` +
-          'anew ("add_input", then "update_join") before it activates.'
-        : '') +
-      ' Call bw_activate to activate.';
+    const removed = removeInputBlock(cpResult.body, inputAlias, cpUpper);
+    if (typeof removed === 'string') return removed;
+    change = removed;
   } else {
-    if (!input) throw new Error('add_input requires an input definition.');
-
-    const nodeName = getViewNodeName(xml);
-    if (!nodeName) throw new Error(`Could not determine view node name for CompositeProvider ${cpUpper}.`);
-
-    const { fieldNamePrefix, lastModified, fields } = await fetchCompositeSourceFields(input.providerName);
-    if (!fieldNamePrefix) {
-      throw new Error(
-        `Could not determine the field name prefix for source InfoProvider ` +
-        `${input.providerName.toUpperCase()}; it reports no fieldNamePrefix.`
-      );
-    }
-
-    const requested: FieldMapping[] =
-      input.mappings && input.mappings.length > 0
-        ? input.mappings
-        : buildAutoMappings(fields, xml, getViewNodeType(xml));
-
-    const alias = nextInputAlias(xml, nodeName, inputAliasType(input.providerName, input.providerType));
-    const { mappingsXml, newElementsXml, groups, compounding } = resolveMappings(
-      requested, fields, input.providerName, nodeName, xml, defaults
-    );
-    compoundingAdded = compounding;
-    xml = openViewNode(xml);
-
-    if (newElementsXml.length > 0) {
-      xml = injectBeforeAnchor(xml, newElementsXml.join('\n'), ['<input', '<join'], '</viewNode>');
-    }
-    xml = declareGroups(xml, groups);
-    xml = ensureNamespace(xml, 'BwCore', 'http://www.sap.com/bw/modeling/BwCore.ecore');
-    xml = ensureNamespace(xml, 'Type', 'http://www.sap.com/ndb/DataModelType.ecore');
-
-    const lastModifiedAttr = lastModified ? ` lastModified="${lastModified}"` : '';
-    const inputXml =
-      `  <input xsi:type="Composite:CompositeInput" alias="${alias}" selectAll="false"` +
-      ` hiddenNavigationAttributes="true" hiddenTemporalFields="false"${lastModifiedAttr}>\n` +
-      `    <entity>${buildEntityRef(input.providerName)}</entity>\n` +
-      `${mappingsXml.join('\n')}\n` +
-      `  </input>`;
-    xml = injectBeforeAnchor(xml, inputXml, ['<join'], '</viewNode>');
-    resultAlias = alias;
-    message =
-      `Input ${alias} (${input.providerName.toUpperCase()}) added to CompositeProvider ${cpUpper} ` +
-      `with ${mappingsXml.length} mapping(s). Call bw_activate to activate.` +
-      broughtAlongNote(compounding);
+    change = await addInputBlock(cpResult.body, input, defaults, cpUpper);
   }
 
-  xml = await keepTemporalJoin(xml);
-  const lockHandle = await client.lock('hcpr', compositeProviderName);
-  try {
-    await client.put('hcpr', compositeProviderName, lockHandle, leaveScope(xml), timestamp, transport);
-  } catch (err) {
-    await client.unlock('hcpr', compositeProviderName).catch(() => {/* ignore */});
-    throw err;
-  }
+  const xml = await keepTemporalJoin(change.xml);
+  const lockHandle = await putModel(client, compositeProviderName, xml, timestamp, transport);
 
   return JSON.stringify({
     success: true,
-    message,
+    message: change.message,
     lock_handle: lockHandle,
     composite_provider_name: cpUpper,
     object_type: 'hcpr',
-    ...(resultAlias ? { input_alias: resultAlias } : {}),
-    ...(compoundingAdded.length ? { compounding_parents_mapped: compoundingAdded } : {}),
+    ...(change.alias ? { input_alias: change.alias } : {}),
+    ...(change.compounding.length ? { compounding_parents_mapped: change.compounding } : {}),
   });
+}
+
+/** The model after add_input or remove_input, with what the result reports about it. */
+interface InputChange {
+  xml: string;
+  message: string;
+  alias?: string;
+  compounding: CompoundingMapping[];
+}
+
+/** remove_input: the changed model, or the result text when the input is not there. */
+function removeInputBlock(xml: string, inputAlias: string | undefined, cpUpper: string): InputChange | string {
+  const alias = (inputAlias ?? '').trim();
+  if (!alias) throw new Error('remove_input requires inputAlias.');
+  const inputRegex = new RegExp(
+    `[ \\t]*<input\\b[^>]*\\balias="${escapeRegex(alias)}"[^>]*>[\\s\\S]*?<\\/input>\\n?`
+  );
+  if (!inputRegex.test(xml)) {
+    return JSON.stringify({
+      success: false,
+      message: `Input ${alias} not found in CompositeProvider ${cpUpper}. No changes made.`,
+    });
+  }
+  const out = xml.replace(inputRegex, '');
+  // The join that names the input stays: a join node saved without any join element ends in
+  // a runtime error on the server. It is replaced when the condition is set again.
+  const joins = joinsOfInput(out, alias);
+  const message =
+    `Input ${alias} removed from CompositeProvider ${cpUpper}.` +
+    (joins > 0
+      ? ` ${joins} join condition(s) still name it: a join node needs two inputs again and its condition set ` +
+        'anew ("add_input", then "update_join") before it activates.'
+      : '') +
+    ' Call bw_activate to activate.';
+  return { xml: out, message, compounding: [] };
+}
+
+async function addInputBlock(
+  model: string,
+  input: InputProviderDef | undefined,
+  defaults: NewElementDefaults | undefined,
+  cpUpper: string
+): Promise<InputChange> {
+  if (!input) throw new Error('add_input requires an input definition.');
+  let xml = model;
+
+  const nodeName = getViewNodeName(xml);
+  if (!nodeName) throw new Error(`Could not determine view node name for CompositeProvider ${cpUpper}.`);
+
+  const { fieldNamePrefix, lastModified, fields } = await fetchCompositeSourceFields(input.providerName);
+  if (!fieldNamePrefix) {
+    throw new Error(
+      `Could not determine the field name prefix for source InfoProvider ` +
+      `${input.providerName.toUpperCase()}; it reports no fieldNamePrefix.`
+    );
+  }
+
+  const requested: FieldMapping[] =
+    input.mappings && input.mappings.length > 0
+      ? input.mappings
+      : buildAutoMappings(fields, xml, getViewNodeType(xml));
+
+  const alias = nextInputAlias(xml, nodeName, inputAliasType(input.providerName, input.providerType));
+  const { mappingsXml, newElementsXml, groups, compounding } = resolveMappings(
+    requested, fields, input.providerName, nodeName, xml, defaults
+  );
+  xml = openViewNode(xml);
+
+  if (newElementsXml.length > 0) {
+    xml = injectBeforeAnchor(xml, newElementsXml.join('\n'), ['<input', '<join'], '</viewNode>');
+  }
+  xml = declareGroups(xml, groups);
+  xml = ensureNamespace(xml, 'BwCore', 'http://www.sap.com/bw/modeling/BwCore.ecore');
+  xml = ensureNamespace(xml, 'Type', 'http://www.sap.com/ndb/DataModelType.ecore');
+
+  const lastModifiedAttr = lastModified ? ` lastModified="${lastModified}"` : '';
+  const inputXml =
+    `  <input xsi:type="Composite:CompositeInput" alias="${alias}" selectAll="false"` +
+    ` hiddenNavigationAttributes="true" hiddenTemporalFields="false"${lastModifiedAttr}>\n` +
+    `    <entity>${buildEntityRef(input.providerName)}</entity>\n` +
+    `${mappingsXml.join('\n')}\n` +
+    `  </input>`;
+  xml = injectBeforeAnchor(xml, inputXml, ['<join'], '</viewNode>');
+  const message =
+    `Input ${alias} (${input.providerName.toUpperCase()}) added to CompositeProvider ${cpUpper} ` +
+    `with ${mappingsXml.length} mapping(s). Call bw_activate to activate.` +
+    broughtAlongNote(compounding);
+  return { xml, message, alias, compounding };
 }
 
 /**
@@ -1846,6 +2024,136 @@ function setElementAttr(openTag: string, key: string, value: string): string {
     : openTag.replace(/^(<element\b)/, `$1 ${key}="${value}"`);
 }
 
+/** What every field of one update_fields call is changed with, and the model it changes. */
+interface FieldsUpdateContext {
+  xml: string;
+  cpUpper: string;
+  dimension?: string;
+  nameUsage?: NameUsage;
+  description?: string;
+  newName?: string;
+  groups: Set<string>;
+}
+
+/** One field being changed: its element as read and as it becomes. */
+interface FieldEdit {
+  field: string;
+  element: string;
+  openTag: string;
+  newOpen: string;
+  newElement: string;
+  result: Record<string, string>;
+}
+
+function validateFieldsUpdate(fieldNames: string[], opts: { dimension?: string; nameUsage?: NameUsage; description?: string; newName?: string }, newName: string | undefined): void {
+  const { dimension, nameUsage, description } = opts;
+  if (fieldNames.length === 0) throw new Error('update_fields requires info_object_name (one or more field names).');
+  if (dimension === undefined && nameUsage === undefined && description === undefined && newName === undefined) {
+    throw new Error('update_fields requires dimension, name_usage, field_description and/or new_field_name.');
+  }
+  if (newName !== undefined) {
+    if (fieldNames.length !== 1) throw new Error('new_field_name renames one field: pass exactly one field in info_object_name.');
+    if (!/^[A-Z0-9_/][A-Z0-9_/]{0,29}$/.test(newName)) throw new Error(`"${opts.newName}" is not a field name: up to 30 characters, letters, digits and underscores.`);
+  }
+}
+
+function applyFieldGroup(ctx: FieldsUpdateContext, edit: FieldEdit, dimension: string): void {
+  const isKeyFigure = /<localProperties\b[^>]*LocalKeyfigureProperties/.test(edit.element);
+  const group = resolveGroup(ctx.xml, dimension, isKeyFigure, ctx.cpUpper);
+  ctx.groups.add(group);
+  edit.newOpen = setElementAttr(edit.newOpen, 'dimension', groupRef(group));
+  edit.result['dimension'] = group;
+}
+
+/** Switch the name usage of a field; returns why the field is skipped, if it is. */
+function applyFieldNameUsage(ctx: FieldsUpdateContext, edit: FieldEdit, nameUsage: NameUsage): string | undefined {
+  const infoObjectName = attr(edit.openTag, 'infoObjectName');
+  const inlineType = edit.element.match(/<inlineType\b[^>]*\/>/)?.[0];
+  if (!infoObjectName) return 'a plain field without an InfoObject has no name usage to switch';
+  if (!inlineType) return 'the element carries no inlineType; remove and re-add the field';
+  if (nameUsage === 'direct') {
+    const alreadyDirect = attr(inlineType, 'globalElementName') === infoObjectName;
+    if (!alreadyDirect && directlyUsedNames(ctx.xml).has(infoObjectName)) {
+      return `InfoObject ${infoObjectName} is already used directly by another element`;
+    }
+    edit.newElement = edit.newElement
+      .replace(inlineType, withGlobalElementName(inlineType, infoObjectName))
+      .replace(/\s*<authorizationRelevant>[^<]*<\/authorizationRelevant>/, '');
+  } else {
+    edit.newElement = withLocalNavigationAttributeNames(
+      edit.newElement.replace(inlineType, withGlobalElementName(inlineType, undefined)),
+      usedFieldNames(ctx.xml)
+    );
+  }
+  edit.result['name_usage'] = nameUsage;
+  return undefined;
+}
+
+/** Set the description of a field; returns why the field is skipped, if it is. */
+function applyFieldDescription(edit: FieldEdit, description: string): string | undefined {
+  const label = description.trim().replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  // The text of a field is a local property: the server puts the InfoObject text back into
+  // <endUserTexts> and drops a text there on a field without one.
+  const local = edit.newElement.match(/<localProperties\b([^>]*?)(?:\/>|>([\s\S]*?)<\/localProperties>)/);
+  if (local) {
+    const inner = (local[2] ?? '').replace(/<descriptions\b[^>]*\/>/, '');
+    const own = label ? `<descriptions label="${label}"/>` : '';
+    edit.newElement = edit.newElement.replace(local[0], () => `<localProperties${local[1]}>${own}${inner}</localProperties>`);
+  } else if (attr(edit.openTag, 'infoObjectName')) {
+    return 'the element carries no local properties to hold a description of its own';
+  } else {
+    const texts = edit.newElement.match(/<endUserTexts\b[^>]*\/>/)?.[0];
+    const openTag = edit.openTag;
+    edit.newElement = texts
+      ? edit.newElement.replace(texts, () => `<endUserTexts label="${label}"/>`)
+      : edit.newElement.replace(openTag, () => `${openTag}<endUserTexts label="${label}"/>`);
+  }
+  edit.result['description'] = description.trim();
+  return undefined;
+}
+
+/** Rename a field; returns why the field is skipped, if it is. */
+function applyFieldRename(ctx: FieldsUpdateContext, edit: FieldEdit, newName: string): string | undefined {
+  // A field that is exposed under the name of its InfoObject is found by queries under that
+  // name; it keeps it until the name usage is switched, which the same call may do.
+  const inline = edit.newElement.match(/<inlineType\b[^>]*\/>/)?.[0] ?? '';
+  if (attr(inline, 'globalElementName')) {
+    return `it is exposed under the InfoObject name ${attr(inline, 'globalElementName')}; switch name_usage to "unique_name" first`;
+  }
+  if (findViewElement(ctx.xml, newName)) {
+    return `CompositeProvider ${ctx.cpUpper} already has a field ${newName}`;
+  }
+  edit.newOpen = setElementAttr(edit.newOpen, 'name', newName);
+  noteFieldRename(edit.field, newName);
+  edit.result['renamed_to'] = newName;
+  return undefined;
+}
+
+/** Apply the requested changes to one field; returns why the field is skipped, if it is. */
+function applyFieldEdits(ctx: FieldsUpdateContext, edit: FieldEdit): string | undefined {
+  if (ctx.dimension !== undefined) applyFieldGroup(ctx, edit, ctx.dimension);
+  const usageSkip = ctx.nameUsage !== undefined ? applyFieldNameUsage(ctx, edit, ctx.nameUsage) : undefined;
+  if (usageSkip) return usageSkip;
+  const descriptionSkip = ctx.description !== undefined ? applyFieldDescription(edit, ctx.description) : undefined;
+  if (descriptionSkip) return descriptionSkip;
+  if (ctx.newName !== undefined && ctx.newName !== edit.field) return applyFieldRename(ctx, edit, ctx.newName);
+  return undefined;
+}
+
+/** Write a changed field back into the model, together with everything that points at a renamed one. */
+function commitFieldEdit(ctx: FieldsUpdateContext, edit: FieldEdit): void {
+  const { field, element, openTag, newOpen } = edit;
+  const newElement = edit.newElement.replace(openTag, () => newOpen);
+  ctx.xml = ctx.xml.replace(element, () => newElement);
+  if (edit.result['renamed_to']) {
+    // Everything that points at the field: the mappings of every input, and the references of
+    // other fields to it (unit or currency, compounding).
+    ctx.xml = ctx.xml
+      .replace(new RegExp(`(<mapping\\b[^>]*\\btargetName=")${escapeRegex(field)}(")`, 'g'), `$1${ctx.newName}$2`)
+      .replace(new RegExp(`(#\\/\\/\\/[^/<"]+\\/)${escapeRegex(field)}(?=[<"])`, 'g'), `$1${ctx.newName}`);
+  }
+}
+
 /**
  * bw_update_composite_provider action "update_fields" — move existing fields into a field
  * group and/or switch how an InfoObject-bound field is exposed (see NameUsage).
@@ -1859,126 +2167,37 @@ export async function bwUpdateCompositeProviderFields(
   const cpUpper = compositeProviderName.toUpperCase();
   const { dimension, nameUsage, description, transport } = opts;
   const newName = opts.newName?.trim().toUpperCase();
-  if (fieldNames.length === 0) throw new Error('update_fields requires info_object_name (one or more field names).');
-  if (dimension === undefined && nameUsage === undefined && description === undefined && newName === undefined) {
-    throw new Error('update_fields requires dimension, name_usage, field_description and/or new_field_name.');
-  }
-  if (newName !== undefined) {
-    if (fieldNames.length !== 1) throw new Error('new_field_name renames one field: pass exactly one field in info_object_name.');
-    if (!/^[A-Z0-9_/][A-Z0-9_/]{0,29}$/.test(newName)) throw new Error(`"${opts.newName}" is not a field name: up to 30 characters, letters, digits and underscores.`);
-  }
+  validateFieldsUpdate(fieldNames, opts, newName);
 
   const cpResult = await readModel(compositeProviderName);
   const timestamp = cpResult.headers['timestamp'] ?? cpResult.headers['TIMESTAMP'];
-  let xml = cpResult.body;
+  const ctx: FieldsUpdateContext = { xml: cpResult.body, cpUpper, dimension, nameUsage, description, newName, groups: new Set<string>() };
 
   const changed: Array<Record<string, string>> = [];
   const skipped: Array<{ field: string; reason: string }> = [];
-  const groups = new Set<string>();
 
   for (const raw of fieldNames) {
     const field = raw.trim().toUpperCase();
-    const element = findViewElement(xml, field);
+    const element = findViewElement(ctx.xml, field);
     if (!element) {
       skipped.push({ field, reason: `not a field of CompositeProvider ${cpUpper}` });
       continue;
     }
     const openTag = element.match(/^<element\b[^>]*?\/?>/)?.[0] ?? '';
-    let newOpen = openTag;
-    let newElement = element;
-    const result: Record<string, string> = { field };
-
-    if (dimension !== undefined) {
-      const isKeyFigure = /<localProperties\b[^>]*LocalKeyfigureProperties/.test(element);
-      const group = resolveGroup(xml, dimension, isKeyFigure, cpUpper);
-      groups.add(group);
-      newOpen = setElementAttr(newOpen, 'dimension', groupRef(group));
-      result['dimension'] = group;
+    const edit: FieldEdit = { field, element, openTag, newOpen: openTag, newElement: element, result: { field } };
+    const reason = applyFieldEdits(ctx, edit);
+    if (reason) {
+      skipped.push({ field, reason });
+      continue;
     }
-
-    if (nameUsage !== undefined) {
-      const infoObjectName = attr(openTag, 'infoObjectName');
-      const inlineType = element.match(/<inlineType\b[^>]*\/>/)?.[0];
-      if (!infoObjectName) {
-        skipped.push({ field, reason: 'a plain field without an InfoObject has no name usage to switch' });
-        continue;
-      }
-      if (!inlineType) {
-        skipped.push({ field, reason: 'the element carries no inlineType; remove and re-add the field' });
-        continue;
-      }
-      if (nameUsage === 'direct') {
-        const alreadyDirect = attr(inlineType, 'globalElementName') === infoObjectName;
-        if (!alreadyDirect && directlyUsedNames(xml).has(infoObjectName)) {
-          skipped.push({ field, reason: `InfoObject ${infoObjectName} is already used directly by another element` });
-          continue;
-        }
-        newElement = newElement
-          .replace(inlineType, withGlobalElementName(inlineType, infoObjectName))
-          .replace(/\s*<authorizationRelevant>[^<]*<\/authorizationRelevant>/, '');
-      } else {
-        newElement = withLocalNavigationAttributeNames(
-          newElement.replace(inlineType, withGlobalElementName(inlineType, undefined)),
-          usedFieldNames(xml)
-        );
-      }
-      result['name_usage'] = nameUsage;
-    }
-
-    if (description !== undefined) {
-      const label = description.trim().replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-      // The text of a field is a local property: the server puts the InfoObject text back into
-      // <endUserTexts> and drops a text there on a field without one.
-      const local = newElement.match(/<localProperties\b([^>]*?)(?:\/>|>([\s\S]*?)<\/localProperties>)/);
-      if (local) {
-        const inner = (local[2] ?? '').replace(/<descriptions\b[^>]*\/>/, '');
-        const own = label ? `<descriptions label="${label}"/>` : '';
-        newElement = newElement.replace(local[0], () => `<localProperties${local[1]}>${own}${inner}</localProperties>`);
-      } else if (attr(openTag, 'infoObjectName')) {
-        skipped.push({ field, reason: 'the element carries no local properties to hold a description of its own' });
-        continue;
-      } else {
-        const texts = newElement.match(/<endUserTexts\b[^>]*\/>/)?.[0];
-        newElement = texts
-          ? newElement.replace(texts, () => `<endUserTexts label="${label}"/>`)
-          : newElement.replace(openTag, () => `${openTag}<endUserTexts label="${label}"/>`);
-      }
-      result['description'] = description.trim();
-    }
-
-    if (newName !== undefined && newName !== field) {
-      // A field that is exposed under the name of its InfoObject is found by queries under that
-      // name; it keeps it until the name usage is switched, which the same call may do.
-      const inline = newElement.match(/<inlineType\b[^>]*\/>/)?.[0] ?? '';
-      if (attr(inline, 'globalElementName')) {
-        skipped.push({ field, reason: `it is exposed under the InfoObject name ${attr(inline, 'globalElementName')}; switch name_usage to "unique_name" first` });
-        continue;
-      }
-      if (findViewElement(xml, newName)) {
-        skipped.push({ field, reason: `CompositeProvider ${cpUpper} already has a field ${newName}` });
-        continue;
-      }
-      newOpen = setElementAttr(newOpen, 'name', newName);
-      noteFieldRename(field, newName);
-      result['renamed_to'] = newName;
-    }
-
-    newElement = newElement.replace(openTag, () => newOpen);
-    xml = xml.replace(element, () => newElement);
-    if (result['renamed_to']) {
-      // Everything that points at the field: the mappings of every input, and the references of
-      // other fields to it (unit or currency, compounding).
-      xml = xml
-        .replace(new RegExp(`(<mapping\\b[^>]*\\btargetName=")${escapeRegex(field)}(")`, 'g'), `$1${newName}$2`)
-        .replace(new RegExp(`(#\\/\\/\\/[^/<"]+\\/)${escapeRegex(field)}(?=[<"])`, 'g'), `$1${newName}`);
-    }
-    changed.push(result);
+    commitFieldEdit(ctx, edit);
+    changed.push(edit.result);
   }
 
   if (changed.length === 0) {
     return JSON.stringify({ success: false, message: `No field changed in CompositeProvider ${cpUpper}.`, skipped });
   }
-  xml = declareGroups(ensureNamespace(xml, 'BwCore', 'http://www.sap.com/bw/modeling/BwCore.ecore'), groups);
+  const xml = declareGroups(ensureNamespace(ctx.xml, 'BwCore', 'http://www.sap.com/bw/modeling/BwCore.ecore'), ctx.groups);
   const lockHandle = await putModel(client, compositeProviderName, xml, timestamp, transport);
 
   return JSON.stringify({
@@ -2030,6 +2249,52 @@ function refuseOnTemporalJoin(xml: string, action: string, cpUpper: string): voi
       `CompositeProvider ${cpUpper} is a temporal join, which lives in one join node; ${action} is not available on it. ` +
       'Switch the temporal join off with action "update_temporal_join" (temporal_join: false) first.');
   }
+}
+
+/** The field of a temporal input a date parameter names, by its full or bare name; undefined for an empty one. */
+function temporalDateField(input: TemporalInput, given: string, param: string): string | undefined {
+  const wanted = given.trim().toUpperCase();
+  if (!wanted) return undefined;
+  const field = input.fields.find((f) => f === wanted || f.endsWith(`-${wanted}`));
+  if (!field) throw new Error(`${param}: ${wanted} is not a field of ${input.providerName}. Fields: ${input.fields.join(', ')}.`);
+  return field;
+}
+
+function applyValidityInterval(input: TemporalInput, choice: TemporalChoice, opts: TemporalJoinOptions): void {
+  if (input.kind !== 'ADSO') {
+    throw new Error(`valid_from_field and valid_to_field apply to an aDSO input; ${input.providerName} (${input.alias}) is of type ${input.kind}.`);
+  }
+  const from = temporalDateField(input, opts.validFromField ?? choice.validFrom ?? '', 'valid_from_field');
+  const to = temporalDateField(input, opts.validToField ?? choice.validTo ?? '', 'valid_to_field');
+  if (Boolean(from) !== Boolean(to)) throw new Error('A validity interval needs both valid_from_field and valid_to_field; pass both empty to remove it.');
+  choice.validFrom = from;
+  choice.validTo = to;
+}
+
+/** Change where the validity of the input named in the options comes from. */
+function applyTemporalInputChoice(
+  choices: Map<string, TemporalChoice>,
+  inputs: TemporalInput[],
+  opts: TemporalJoinOptions,
+  cpUpper: string
+): void {
+  const alias = opts.inputAlias?.trim();
+  const input = inputs.find((i) => i.alias === alias);
+  if (!input) {
+    throw new Error(
+      `update_temporal_join needs input_alias for time_dependent_fields, valid_from_field, valid_to_field and key_date_field. ` +
+      `Inputs of ${cpUpper}: ${inputs.map((i) => i.alias).join(', ') || '(none)'}.`);
+  }
+  const choice = { ...(choices.get(input.alias) ?? {}) };
+  if (opts.timeDependentFields !== undefined) {
+    if (input.kind !== 'IOBJ' || !input.timeDependent) {
+      throw new Error(`time_dependent_fields applies to a characteristic with time-dependent attributes; ${input.providerName} (${input.alias}) is not one.`);
+    }
+    choice.showTimeDependent = opts.timeDependentFields;
+  }
+  if (opts.validFromField !== undefined || opts.validToField !== undefined) applyValidityInterval(input, choice, opts);
+  if (opts.keyDateField !== undefined) choice.keyDate = temporalDateField(input, opts.keyDateField, 'key_date_field');
+  choices.set(input.alias, choice);
 }
 
 export interface TemporalJoinOptions {
@@ -2085,41 +2350,7 @@ export async function bwUpdateCompositeProviderTemporalJoin(
   }
   const choices = readTemporalChoices(xml, nodeName);
   const perInput =[opts.timeDependentFields, opts.validFromField, opts.validToField, opts.keyDateField].some((v) => v !== undefined);
-  if (perInput) {
-    const alias = opts.inputAlias?.trim();
-    const input = inputs.find((i) => i.alias === alias);
-    if (!input) {
-      throw new Error(
-        `update_temporal_join needs input_alias for time_dependent_fields, valid_from_field, valid_to_field and key_date_field. ` +
-        `Inputs of ${cpUpper}: ${inputs.map((i) => i.alias).join(', ') || '(none)'}.`);
-    }
-    const choice = { ...(choices.get(input.alias) ?? {}) };
-    const dateField = (given: string, param: string): string | undefined => {
-      const wanted = given.trim().toUpperCase();
-      if (!wanted) return undefined;
-      const field = input.fields.find((f) => f === wanted || f.endsWith(`-${wanted}`));
-      if (!field) throw new Error(`${param}: ${wanted} is not a field of ${input.providerName}. Fields: ${input.fields.join(', ')}.`);
-      return field;
-    };
-    if (opts.timeDependentFields !== undefined) {
-      if (input.kind !== 'IOBJ' || !input.timeDependent) {
-        throw new Error(`time_dependent_fields applies to a characteristic with time-dependent attributes; ${input.providerName} (${input.alias}) is not one.`);
-      }
-      choice.showTimeDependent = opts.timeDependentFields;
-    }
-    if (opts.validFromField !== undefined || opts.validToField !== undefined) {
-      if (input.kind !== 'ADSO') {
-        throw new Error(`valid_from_field and valid_to_field apply to an aDSO input; ${input.providerName} (${input.alias}) is of type ${input.kind}.`);
-      }
-      const from = dateField(opts.validFromField ?? choice.validFrom ?? '', 'valid_from_field');
-      const to = dateField(opts.validToField ?? choice.validTo ?? '', 'valid_to_field');
-      if (Boolean(from) !== Boolean(to)) throw new Error('A validity interval needs both valid_from_field and valid_to_field; pass both empty to remove it.');
-      choice.validFrom = from;
-      choice.validTo = to;
-    }
-    if (opts.keyDateField !== undefined) choice.keyDate = dateField(opts.keyDateField, 'key_date_field');
-    choices.set(input.alias, choice);
-  }
+  if (perInput) applyTemporalInputChoice(choices, inputs, opts, cpUpper);
 
   const result = writeTemporalJoin(xml, nodeName, inputs, choices);
   if (!result.enabled && inputs.some((i) => i.timeDependent)) {
@@ -2451,23 +2682,8 @@ export async function bwUpdateCompositeProviderNavigationAttributes(
 
   const iobjXml = (await freshRead(`/sap/bw/modeling/iobj/${bwSeg(base)}/a`, MEDIA_TYPES['iobj'])).body;
   const catalog = navigationAttributeCatalog(iobjXml, base);
-  const byFullName = new Map([...catalog.values()].map((a) => [a.name, a]));
 
-  const requested: NavigationAttributeDef[] = [];
-  const unknown: string[] = [];
-  for (const raw of attributes) {
-    const name = raw.trim().toUpperCase();
-    const def = byFullName.get(name) ?? catalog.get(name.startsWith(`${base}__`) ? name.slice(base.length + 2) : name);
-    if (def) requested.push(def);
-    else unknown.push(name);
-  }
-  if (unknown.length) {
-    const offered = [...catalog.values()].map((a) => a.name);
-    throw new Error(
-      `${unknown.join(', ')} ${unknown.length === 1 ? 'is not a navigation attribute' : 'are not navigation attributes'} of ${base}. ` +
-      (offered.length ? `It offers: ${offered.join(', ')}.` : `${base} has no navigation attributes.`)
-    );
-  }
+  const requested = requestedNavigationAttributes(attributes, catalog, base);
 
   const before = new Set(elementNavigationAttributes(element));
   const changed = requested.filter((a) => before.has(a.name) !== enabled).map((a) => a.name);
@@ -2481,19 +2697,7 @@ export async function bwUpdateCompositeProviderNavigationAttributes(
 
   // In a union every part that supplies the field must deliver the attribute as well,
   // otherwise activation refuses it; say so before the round trip to activation does.
-  const unsupported: Array<{ input_alias: string; provider: string; navigation_attributes: string[] }> = [];
-  if (enabled) {
-    const viewNode = xml.match(/<viewNode\b[\s\S]*?<\/viewNode>/)?.[0] ?? '';
-    for (const im of viewNode.matchAll(/<input\b([^>]*)>([\s\S]*?)<\/input>/g)) {
-      const mapsField = new RegExp(`<mapping\\b[^>]*\\btargetName="${escapeRegex(field)}"`).test(im[2]);
-      const provider = extractProviderNameFromInput(im[2]);
-      // A SAP HANA view has no BW provider view; BW resolves the attribute through the InfoObject.
-      if (!mapsField || !provider || parseHanaViewName(provider)) continue;
-      const sourceXml = (await freshRead(`/sap/bw/modeling/infoprov/${bwSegUpper(provider)}/a?view=dt`, IPROV_ACCEPT)).body;
-      const missing = changed.filter((n) => !sourceSupportsNavigationAttribute(sourceXml, n));
-      if (missing.length) unsupported.push({ input_alias: attr(im[1], 'alias'), provider, navigation_attributes: missing });
-    }
-  }
+  const unsupported = enabled ? await unsupportedNavigationParts(xml, field, changed) : [];
 
   let newElement = enabled
     ? withNavigationAttributes(element, requested.filter((a) => changed.includes(a.name)), [])
@@ -2515,16 +2719,62 @@ export async function bwUpdateCompositeProviderNavigationAttributes(
     field,
     navigation_attributes: elementNavigationAttributes(newElement),
     ...(unchanged.length ? { unchanged } : {}),
-    ...(unsupported.length
-      ? {
-          warning:
-            'These part providers supply the field but cannot deliver the navigation attribute; activation will fail ' +
-            'until they can (for example through a CompositeProvider in between that has the attribute switched on) ' +
-            'or the field is no longer mapped from them.',
-          unsupported_parts: unsupported,
-        }
-      : {}),
+    ...unsupportedPartsWarning(unsupported),
   });
+}
+
+type UnsupportedPart = { input_alias: string; provider: string; navigation_attributes: string[] };
+
+/** The requested navigation attributes, by full or bare name; an unknown one is an error. */
+function requestedNavigationAttributes(
+  attributes: string[],
+  catalog: Map<string, NavigationAttributeDef>,
+  base: string
+): NavigationAttributeDef[] {
+  const byFullName = new Map([...catalog.values()].map((a) => [a.name, a]));
+  const requested: NavigationAttributeDef[] = [];
+  const unknown: string[] = [];
+  for (const raw of attributes) {
+    const name = raw.trim().toUpperCase();
+    const def = byFullName.get(name) ?? catalog.get(name.startsWith(`${base}__`) ? name.slice(base.length + 2) : name);
+    if (def) requested.push(def);
+    else unknown.push(name);
+  }
+  if (unknown.length) {
+    const offered = [...catalog.values()].map((a) => a.name);
+    throw new Error(
+      `${unknown.join(', ')} ${unknown.length === 1 ? 'is not a navigation attribute' : 'are not navigation attributes'} of ${base}. ` +
+      (offered.length ? `It offers: ${offered.join(', ')}.` : `${base} has no navigation attributes.`)
+    );
+  }
+  return requested;
+}
+
+/** The part providers that feed the field but cannot deliver the given navigation attributes. */
+async function unsupportedNavigationParts(xml: string, field: string, changed: string[]): Promise<UnsupportedPart[]> {
+  const unsupported: UnsupportedPart[] = [];
+  const viewNode = xml.match(/<viewNode\b[\s\S]*?<\/viewNode>/)?.[0] ?? '';
+  for (const im of viewNode.matchAll(/<input\b([^>]*)>([\s\S]*?)<\/input>/g)) {
+    const mapsField = new RegExp(`<mapping\\b[^>]*\\btargetName="${escapeRegex(field)}"`).test(im[2]);
+    const provider = extractProviderNameFromInput(im[2]);
+    // A SAP HANA view has no BW provider view; BW resolves the attribute through the InfoObject.
+    if (!mapsField || !provider || parseHanaViewName(provider)) continue;
+    const sourceXml = (await freshRead(`/sap/bw/modeling/infoprov/${bwSegUpper(provider)}/a?view=dt`, IPROV_ACCEPT)).body;
+    const missing = changed.filter((n) => !sourceSupportsNavigationAttribute(sourceXml, n));
+    if (missing.length) unsupported.push({ input_alias: attr(im[1], 'alias'), provider, navigation_attributes: missing });
+  }
+  return unsupported;
+}
+
+function unsupportedPartsWarning(unsupported: UnsupportedPart[]): Record<string, unknown> {
+  if (!unsupported.length) return {};
+  return {
+    warning:
+      'These part providers supply the field but cannot deliver the navigation attribute; activation will fail ' +
+      'until they can (for example through a CompositeProvider in between that has the attribute switched on) ' +
+      'or the field is no longer mapped from them.',
+    unsupported_parts: unsupported,
+  };
 }
 
 // ── bw_update_composite_provider: join conditions ────────────────────────────
@@ -2616,6 +2866,28 @@ export function joinsOfInput(xml: string, alias: string): number {
     [attr(m[0], 'leftInput'), attr(m[0], 'rightInput')].some((ref) => ref.replace(/^.*\//, '') === alias)).length;
 }
 
+/** The model without the mapping of one source field onto one target in an input; undefined when there is none. */
+function withoutMapping(xml: string, alias: string, sourceName: string, target: string): string | undefined {
+  const block = inputBlockOf(xml, alias);
+  if (!block) return undefined;
+  const mapping = [...block.matchAll(/[ \t]*<mapping\b[^>]*\/>\n?/g)].find((m) =>
+    attr(m[0], 'sourceName') === sourceName && attr(m[0], 'targetName') === target);
+  if (!mapping) return undefined;
+  return xml.replace(block, block.replace(mapping[0], ''));
+}
+
+/** Whether a key pair that stays in the join still maps both sides onto the target. */
+function sharedByKeptPair(
+  xml: string,
+  leftAlias: string,
+  rightAlias: string,
+  keep: Array<{ leftKey: string; rightKey: string }>,
+  target: string,
+): boolean {
+  return keep.some((k) => mappedTargets(xml, leftAlias, k.leftKey).includes(target) &&
+    mappedTargets(xml, rightAlias, k.rightKey).includes(target));
+}
+
 /**
  * Take back the double mapping of key pairs that are no longer part of a join. In a join only
  * a key field may be fed by both inputs; any other target field with a mapping from each side
@@ -2635,14 +2907,10 @@ export function releaseJoinKeys(
     if (keep.some((k) => k.leftKey === pair.leftKey && k.rightKey === pair.rightKey)) continue;
     for (const target of pair.commonTargets) {
       // A target another kept pair still shares stays double mapped.
-      if (keep.some((k) => mappedTargets(xml, leftAlias, k.leftKey).includes(target) &&
-        mappedTargets(xml, rightAlias, k.rightKey).includes(target))) continue;
-      const block = inputBlockOf(out, rightAlias);
-      if (!block) continue;
-      const mapping = [...block.matchAll(/[ \t]*<mapping\b[^>]*\/>\n?/g)].find((m) =>
-        attr(m[0], 'sourceName') === pair.rightKey && attr(m[0], 'targetName') === target);
-      if (!mapping) continue;
-      out = out.replace(block, block.replace(mapping[0], ''));
+      if (sharedByKeptPair(xml, leftAlias, rightAlias, keep, target)) continue;
+      const without = withoutMapping(out, rightAlias, pair.rightKey, target);
+      if (without === undefined) continue;
+      out = without;
       released.push({ key: pair.rightKey, target });
     }
   }
@@ -2684,6 +2952,90 @@ function resolveSourceFieldName(
     );
   }
   return field.sourceName;
+}
+
+/** The join being written by bwUpdateCompositeProviderJoin, with the target fields its keys got. */
+interface JoinTargetContext {
+  xml: string;
+  viewNodeName: string;
+  left: string;
+  right: string;
+  leftMeta: { providerName: string; fields: SourceFieldMeta[] };
+  rightMeta: { providerName: string; fields: SourceFieldMeta[] };
+  commonTargets: Array<{ left: string; right: string; target: string; created: boolean }>;
+  ownTargets: Array<{ input: string; key: string; target: string }>;
+}
+
+/** Map one key of an input onto a new target field named after it; returns that target. */
+function mapKeyOntoNewTarget(
+  ctx: JoinTargetContext,
+  alias: string,
+  meta: { providerName: string; fields: SourceFieldMeta[] },
+  bare: string
+): string {
+  let xml = ctx.xml;
+  const target = dedupeTargetName(shortenTargetName(bare), xml, new Set());
+  const resolved = resolveMappings([{ target, source: bare }], meta.fields, meta.providerName, ctx.viewNodeName, xml);
+  if (resolved.newElementsXml.length > 0) {
+    xml = injectBeforeAnchor(openViewNode(xml), resolved.newElementsXml.join('\n'), ['<input', '<join'], '</viewNode>');
+  }
+  xml = declareGroups(xml, resolved.groups);
+  xml = ensureNamespace(xml, 'BwCore', 'http://www.sap.com/bw/modeling/BwCore.ecore');
+  xml = ensureNamespace(xml, 'Type', 'http://www.sap.com/ndb/DataModelType.ecore');
+  ctx.xml = appendMappings(xml, alias, resolved.mappingsXml);
+  return target;
+}
+
+/** A key not compared for equality: each side that has no target field gets one of its own. */
+function ensureOwnTargets(ctx: JoinTargetContext, pair: JoinKeyPair): void {
+  for (const [alias, meta, key] of [[ctx.left, ctx.leftMeta, pair.left], [ctx.right, ctx.rightMeta, pair.right]] as const) {
+    const source = resolveSourceFieldName(meta.fields, key, meta.providerName);
+    if (mappedTargets(ctx.xml, alias, source).length > 0) continue;
+    const bare = key.trim().toUpperCase();
+    const target = mapKeyOntoNewTarget(ctx, alias, meta, bare);
+    ctx.ownTargets.push({ input: alias, key: bare, target });
+  }
+}
+
+/** An equality key pair: both sides mapped onto one target field, the left key's or a new one. */
+function ensureCommonTarget(ctx: JoinTargetContext, pair: JoinKeyPair): void {
+  const { left, right, leftMeta, rightMeta } = ctx;
+  const leftSource = resolveSourceFieldName(leftMeta.fields, pair.left, leftMeta.providerName);
+  const rightSource = resolveSourceFieldName(rightMeta.fields, pair.right, rightMeta.providerName);
+  const leftTargets = mappedTargets(ctx.xml, left, leftSource);
+  const rightTargets = mappedTargets(ctx.xml, right, rightSource);
+  if (leftTargets.some((t) => rightTargets.includes(t))) return;
+
+  let target = leftTargets[0];
+  let created = false;
+  if (!target) {
+    target = mapKeyOntoNewTarget(ctx, left, leftMeta, pair.left.trim().toUpperCase());
+    created = true;
+  }
+  ctx.xml = ensureNamespace(ctx.xml, 'Type', 'http://www.sap.com/ndb/DataModelType.ecore');
+  ctx.xml = appendMappings(ctx.xml, right, [buildTypeMappingXml(target, rightSource)]);
+  ctx.commonTargets.push({ left: pair.left.trim().toUpperCase(), right: pair.right.trim().toUpperCase(), target, created });
+}
+
+/** The sentences on the target fields a join condition changed. */
+function joinTargetsNote(ctx: JoinTargetContext, released: Array<{ key: string; target: string }>): string {
+  const { commonTargets, ownTargets, right } = ctx;
+  const createdNote = (c: { created: boolean }) => (c.created ? ' (created)' : '');
+  return (
+    (commonTargets.length
+      ? ' Both sides of a join key need a common target field: ' +
+        commonTargets.map((c) =>
+          `${c.right} of ${right} is now also mapped onto ${c.target}${createdNote(c)}`).join('; ') + '.'
+      : '') +
+    (ownTargets.length
+      ? ' A key that is not compared for equality needs a target field of its own: ' +
+        ownTargets.map((o) => `${o.key} of ${o.input} is now mapped onto ${o.target}`).join('; ') + '.'
+      : '') +
+    (released.length
+      ? ` No longer join keys, so ${right} no longer feeds ` +
+        released.map((r) => `${r.target} (from ${r.key})`).join(', ') + '.'
+      : '')
+  );
 }
 
 /**
@@ -2746,56 +3098,24 @@ export async function bwUpdateCompositeProviderJoin(
     leftKey: resolveSourceFieldName(leftMeta.fields, k.left, leftMeta.providerName),
     rightKey: resolveSourceFieldName(rightMeta.fields, k.right, rightMeta.providerName),
   })));
-  xml = released.xml;
-
-  const commonTargets: Array<{ left: string; right: string; target: string; created: boolean }> = [];
-  const ownTargets: Array<{ input: string; key: string; target: string }> = [];
+  const ctx: JoinTargetContext = {
+    xml: released.xml,
+    viewNodeName,
+    left,
+    right,
+    leftMeta,
+    rightMeta,
+    commonTargets: [],
+    ownTargets: [],
+  };
   for (const pair of keyPairs) {
     // Two keys that are compared for anything but equality hold different values, so each
     // gets a target field of its own; the server refuses a join key without one.
-    if (joinOperatorOf(pair) !== 'EQ') {
-      for (const [alias, meta, key] of [[left, leftMeta, pair.left], [right, rightMeta, pair.right]] as const) {
-        const source = resolveSourceFieldName(meta.fields, key, meta.providerName);
-        if (mappedTargets(xml, alias, source).length > 0) continue;
-        const bare = key.trim().toUpperCase();
-        const target = dedupeTargetName(shortenTargetName(bare), xml, new Set());
-        const resolved = resolveMappings([{ target, source: bare }], meta.fields, meta.providerName, viewNodeName, xml);
-        if (resolved.newElementsXml.length > 0) {
-          xml = injectBeforeAnchor(openViewNode(xml), resolved.newElementsXml.join('\n'), ['<input', '<join'], '</viewNode>');
-        }
-        xml = declareGroups(xml, resolved.groups);
-        xml = ensureNamespace(xml, 'BwCore', 'http://www.sap.com/bw/modeling/BwCore.ecore');
-        xml = ensureNamespace(xml, 'Type', 'http://www.sap.com/ndb/DataModelType.ecore');
-        xml = appendMappings(xml, alias, resolved.mappingsXml);
-        ownTargets.push({ input: alias, key: bare, target });
-      }
-      continue;
-    }
-    const leftSource = resolveSourceFieldName(leftMeta.fields, pair.left, leftMeta.providerName);
-    const rightSource = resolveSourceFieldName(rightMeta.fields, pair.right, rightMeta.providerName);
-    const leftTargets = mappedTargets(xml, left, leftSource);
-    const rightTargets = mappedTargets(xml, right, rightSource);
-    if (leftTargets.some((t) => rightTargets.includes(t))) continue;
-
-    let target = leftTargets[0];
-    let created = false;
-    if (!target) {
-      const bare = pair.left.trim().toUpperCase();
-      target = dedupeTargetName(shortenTargetName(bare), xml, new Set());
-      const resolved = resolveMappings([{ target, source: bare }], leftMeta.fields, leftMeta.providerName, viewNodeName, xml);
-      if (resolved.newElementsXml.length > 0) {
-        xml = injectBeforeAnchor(openViewNode(xml), resolved.newElementsXml.join('\n'), ['<input', '<join'], '</viewNode>');
-      }
-      xml = declareGroups(xml, resolved.groups);
-      xml = ensureNamespace(xml, 'BwCore', 'http://www.sap.com/bw/modeling/BwCore.ecore');
-      xml = ensureNamespace(xml, 'Type', 'http://www.sap.com/ndb/DataModelType.ecore');
-      xml = appendMappings(xml, left, resolved.mappingsXml);
-      created = true;
-    }
-    xml = ensureNamespace(xml, 'Type', 'http://www.sap.com/ndb/DataModelType.ecore');
-    xml = appendMappings(xml, right, [buildTypeMappingXml(target, rightSource)]);
-    commonTargets.push({ left: pair.left.trim().toUpperCase(), right: pair.right.trim().toUpperCase(), target, created });
+    if (joinOperatorOf(pair) !== 'EQ') ensureOwnTargets(ctx, pair);
+    else ensureCommonTarget(ctx, pair);
   }
+  const { commonTargets, ownTargets } = ctx;
+  xml = ctx.xml;
 
   const joinXml =
     `  <join${withOperators ? ' xsi:type="Composite:BwJoin"' : ''} leftInput="#///${viewNodeName}/${left}" rightInput="#///${viewNodeName}/${right}"` +
@@ -2809,32 +3129,14 @@ export async function bwUpdateCompositeProviderJoin(
     ? xml.replace(existing[0], joinXml + '\n')
     : injectBeforeAnchor(openViewNode(xml), joinXml, ['</viewNode>'], '</viewNode>');
 
-  const lockHandle = await client.lock('hcpr', compositeProviderName);
-  try {
-    await client.put('hcpr', compositeProviderName, lockHandle, leaveScope(xml), timestamp, transport);
-  } catch (err) {
-    await client.unlock('hcpr', compositeProviderName).catch(() => {/* ignore */});
-    throw err;
-  }
+  const lockHandle = await putModel(client, compositeProviderName, xml, timestamp, transport);
 
   return JSON.stringify({
     success: true,
     message:
       `Join condition set in CompositeProvider ${cpUpper} (${left} / ${right}, ` +
       `${keyPairs.length} key pair(s)). Call bw_activate to activate.` +
-      (commonTargets.length
-        ? ' Both sides of a join key need a common target field: ' +
-          commonTargets.map((c) =>
-            `${c.right} of ${right} is now also mapped onto ${c.target}${c.created ? ' (created)' : ''}`).join('; ') + '.'
-        : '') +
-      (ownTargets.length
-        ? ' A key that is not compared for equality needs a target field of its own: ' +
-          ownTargets.map((o) => `${o.key} of ${o.input} is now mapped onto ${o.target}`).join('; ') + '.'
-        : '') +
-      (released.released.length
-        ? ` No longer join keys, so ${right} no longer feeds ` +
-          released.released.map((r) => `${r.target} (from ${r.key})`).join(', ') + '.'
-        : ''),
+      joinTargetsNote(ctx, released.released),
     lock_handle: lockHandle,
     composite_provider_name: cpUpper,
     object_type: 'hcpr',
