@@ -128,15 +128,15 @@ function groupName(raw: string): string {
   return name;
 }
 
-/** Add, rename and remove field groups. A group that still holds fields is not removed. */
-export function changeFieldGroups(xml: string, changes: FieldGroupChanges): { xml: string; changes: string[] } {
-  let out = xml;
-  const done: string[] = [];
-  const exists = (name: string) => readFieldGroups(out).some((g) => g.name.toUpperCase() === name);
+function groupExists(xml: string, name: string): boolean {
+  return readFieldGroups(xml).some((g) => g.name.toUpperCase() === name);
+}
 
-  for (const group of changes.add ?? []) {
+function addFieldGroups(xml: string, add: NonNullable<FieldGroupChanges['add']>, done: string[]): string {
+  let out = xml;
+  for (const group of add) {
     const name = groupName(group.name);
-    if (exists(name)) throw new Error(`Field group ${name} already exists.`);
+    if (groupExists(out, name)) throw new Error(`Field group ${name} already exists.`);
     const element = group.description?.trim()
       ? `<dimension name="${name}"><descriptions label="${escapeAttr(group.description.trim())}"/></dimension>`
       : `<dimension name="${name}"/>`;
@@ -150,37 +150,49 @@ export function changeFieldGroups(xml: string, changes: FieldGroupChanges): { xm
     }
     done.push(`field group ${name} added`);
   }
+  return out;
+}
 
-  for (const group of changes.rename ?? []) {
-    const name = groupName(group.name);
-    const element = [...out.matchAll(GROUP_ELEMENT)].find((m) => (m[0].match(/\bname="([^"]*)"/)?.[1] ?? '').toUpperCase() === name);
-    if (!element) throw new Error(`Field group ${name} does not exist.`);
-    const oldName = element[0].match(/\bname="([^"]*)"/)?.[1] ?? name;
-    const newName = group.new_name ? groupName(group.new_name) : oldName;
-    if (newName !== oldName && exists(newName)) throw new Error(`Field group ${newName} already exists.`);
-    const oldLabel = element[0].match(/<descriptions\b[^>]*\blabel="([^"]*)"/)?.[1];
-    const label = group.description === undefined ? oldLabel : escapeAttr(group.description.trim());
-    const replacement = label ? `<dimension name="${newName}"><descriptions label="${label}"/></dimension>` : `<dimension name="${newName}"/>`;
-    if (replacement === element[0]) continue;
-    out = out.replace(element[0], replacement);
-    if (newName !== oldName) {
-      out = out.replace(new RegExp(`\\bdimension="#\\/\\/\\/${escapeRegExp(oldName)}§"`, 'g'), `dimension="#///${newName}§"`);
-      done.push(`field group ${oldName} renamed to ${newName}`);
-    }
-    if (group.description !== undefined && label !== oldLabel) done.push(`field group ${newName} described`);
+function renameFieldGroup(xml: string, group: NonNullable<FieldGroupChanges['rename']>[number], done: string[]): string {
+  const name = groupName(group.name);
+  const element = [...xml.matchAll(GROUP_ELEMENT)].find((m) => (m[0].match(/\bname="([^"]*)"/)?.[1] ?? '').toUpperCase() === name);
+  if (!element) throw new Error(`Field group ${name} does not exist.`);
+  const oldName = element[0].match(/\bname="([^"]*)"/)?.[1] ?? name;
+  const newName = group.new_name ? groupName(group.new_name) : oldName;
+  if (newName !== oldName && groupExists(xml, newName)) throw new Error(`Field group ${newName} already exists.`);
+  const oldLabel = element[0].match(/<descriptions\b[^>]*\blabel="([^"]*)"/)?.[1];
+  const label = group.description === undefined ? oldLabel : escapeAttr(group.description.trim());
+  const replacement = label ? `<dimension name="${newName}"><descriptions label="${label}"/></dimension>` : `<dimension name="${newName}"/>`;
+  if (replacement === element[0]) return xml;
+  let out = xml.replace(element[0], replacement);
+  if (newName !== oldName) {
+    out = out.replace(new RegExp(`\\bdimension="#\\/\\/\\/${escapeRegExp(oldName)}§"`, 'g'), `dimension="#///${newName}§"`);
+    done.push(`field group ${oldName} renamed to ${newName}`);
   }
+  if (group.description !== undefined && label !== oldLabel) done.push(`field group ${newName} described`);
+  return out;
+}
 
-  for (const raw of changes.remove ?? []) {
-    const name = groupName(raw);
-    const group = readFieldGroups(out).find((g) => g.name.toUpperCase() === name);
-    if (!group) throw new Error(`Field group ${name} does not exist.`);
-    if (group.fields.length > 0) {
-      throw new Error(`Field group ${name} still holds ${group.fields.join(', ')}; move these fields to another group first.`);
-    }
-    const element = [...out.matchAll(GROUP_ELEMENT)].find((m) => m[0].match(/\bname="([^"]*)"/)?.[1] === group.name);
-    if (element) out = out.replace(element[0], '');
-    done.push(`field group ${name} removed`);
+function removeFieldGroup(xml: string, raw: string, done: string[]): string {
+  const name = groupName(raw);
+  const group = readFieldGroups(xml).find((g) => g.name.toUpperCase() === name);
+  if (!group) throw new Error(`Field group ${name} does not exist.`);
+  if (group.fields.length > 0) {
+    throw new Error(`Field group ${name} still holds ${group.fields.join(', ')}; move these fields to another group first.`);
   }
+  let out = xml;
+  const element = [...out.matchAll(GROUP_ELEMENT)].find((m) => m[0].match(/\bname="([^"]*)"/)?.[1] === group.name);
+  if (element) out = out.replace(element[0], '');
+  done.push(`field group ${name} removed`);
+  return out;
+}
+
+/** Add, rename and remove field groups. A group that still holds fields is not removed. */
+export function changeFieldGroups(xml: string, changes: FieldGroupChanges): { xml: string; changes: string[] } {
+  const done: string[] = [];
+  let out = addFieldGroups(xml, changes.add ?? [], done);
+  for (const group of changes.rename ?? []) out = renameFieldGroup(out, group, done);
+  for (const raw of changes.remove ?? []) out = removeFieldGroup(out, raw, done);
   return { xml: out, changes: done };
 }
 
@@ -229,6 +241,91 @@ function addInitialization(xml: string, attributes: string): string {
   return at >= 0 ? xml.slice(0, at) + element + xml.slice(at) : xml.replace('</adso:dataStore>', `${element}</adso:dataStore>`);
 }
 
+function inlineAttr(inline: string, name: string): string | undefined {
+  return inline.match(new RegExp(`\\s${name}="([^"]*)"`))?.[1];
+}
+
+function setInlineAttr(inline: string, name: string, value: string | undefined): string {
+  const without = inline.replace(new RegExp(`\\s${name}="[^"]*"`), '');
+  return value === undefined ? without : without.replace(/^<inlineType\b/, `<inlineType ${name}="${value}"`);
+}
+
+function assertInlineNumber(name: 'length' | 'precision' | 'scale', value: number, dataType: string, decimal: boolean): void {
+  if (!Number.isInteger(value) || value < 0) throw new Error(`${name} is a whole number, not ${value}.`);
+  if (name === 'length' && decimal) throw new Error(`A ${dataType} field has precision and scale, not a length.`);
+  if (name !== 'length' && !decimal) throw new Error(`A ${dataType} field has a length, not ${name}.`);
+}
+
+/** The inline type of a field with the requested data type, length, precision and scale. */
+function changeInlineType(inline: string, change: FieldChange, done: string[]): string {
+  let newInline = inline;
+  let dataType = inlineAttr(newInline, 'name') ?? '';
+  if (change.data_type !== undefined) {
+    const type = change.data_type.trim().toUpperCase();
+    if (!FIELD_DATA_TYPES.includes(type)) throw new Error(`Unknown data type ${type}. Valid types: ${FIELD_DATA_TYPES.join(', ')}.`);
+    if (type !== dataType) {
+      done.push(`data type ${dataType} → ${type}`);
+      newInline = setInlineAttr(newInline, 'name', type);
+      dataType = type;
+    }
+  }
+  const decimal = DECIMAL_TYPES.includes(dataType);
+  const numbers: Array<['length' | 'precision' | 'scale', number | undefined]> = [
+    ['length', change.length], ['precision', change.precision], ['scale', change.scale],
+  ];
+  for (const [name, value] of numbers) {
+    if (value === undefined) continue;
+    assertInlineNumber(name, value, dataType, decimal);
+    if (inlineAttr(newInline, name) !== String(value)) {
+      done.push(`${name} ${inlineAttr(newInline, name) ?? '(none)'} → ${value}`);
+      newInline = setInlineAttr(newInline, name, String(value));
+    }
+  }
+  return newInline;
+}
+
+/** The open tag of a field with the requested conversion routine. */
+function changeConversionRoutine(openTag: string, change: FieldChange, done: string[]): string {
+  if (change.conversion_routine === undefined) return openTag;
+  let open = openTag;
+  const routine = change.conversion_routine.trim().toUpperCase();
+  if (!/^[A-Z0-9_/]{0,5}$/.test(routine)) throw new Error('conversion_routine is the name of a conversion exit of up to five characters, such as "ALPHA".');
+  const now = open.match(/\sconversionRoutine="([^"]*)"/)?.[1] ?? '';
+  if (routine !== now) {
+    open = open.replace(/\sconversionRoutine="[^"]*"/, '');
+    if (routine) open = open.replace(/^<element\b/, `<element conversionRoutine="${routine}"`);
+    done.push(routine ? `conversion routine ${now || '(none)'} → ${routine}` : `conversion routine ${now} removed`);
+  }
+  return open;
+}
+
+function resolveNewFieldName(xml: string, oldName: string, change: FieldChange): string {
+  if (change.new_name === undefined) return oldName;
+  const newName = change.new_name.trim().toUpperCase();
+  if (!/^[A-Z][A-Z0-9_]{0,29}$/.test(newName)) {
+    throw new Error(`"${change.new_name}" is not a field name: up to 30 characters, letters, digits and underscores, starting with a letter.`);
+  }
+  if (newName !== oldName && fieldNames(xml).some((f) => f.toUpperCase() === newName)) throw new Error(`The aDSO already has a field ${newName}.`);
+  return newName;
+}
+
+function assertDataCanBeKept(xml: string, oldName: string, newName: string, change: FieldChange, retyped: boolean): void {
+  if (newName !== oldName && change.keep_data !== false && !supportsDataRules(xml)) {
+    throw new Error(
+      `This BW release has no rules that carry data into a renamed field: renaming ${oldName} gives up its data. ` +
+      `Pass keep_data false to rename it anyway.`,
+    );
+  }
+  // BW carries data only into a field of the same definition: its check refuses a replacement
+  // whose type or length differs from the field it replaces.
+  if (newName !== oldName && change.keep_data !== false && retyped) {
+    throw new Error(
+      `${oldName} cannot be renamed and retyped in one step while its data is kept: BW carries data only into a field of ` +
+      `the same definition. Rename it first, run the remodeling, then change the type or length; or pass keep_data false.`,
+    );
+  }
+}
+
 /**
  * Change a field that is not based on an InfoObject: its name, data type, length, precision,
  * scale and conversion routine. A field based on an InfoObject takes all of this from the
@@ -245,78 +342,17 @@ export function changeField(xml: string, change: FieldChange): { xml: string; ch
     throw new Error(`${wanted} is based on an InfoObject and takes its name and type from there; change the InfoObject instead.`);
   }
   const oldName = element[1].match(/\bname="([^"]+)"/)?.[1] ?? wanted;
-  let open = `<element${element[1]}>`;
   let body = element[2];
   const done: string[] = [];
 
   const inline = body.match(/<inlineType\b[^>]*\/>/)?.[0];
   if (!inline) throw new Error(`Field ${oldName} has no data type element to change.`);
-  let newInline = inline;
-  const inlineAttr = (name: string) => newInline.match(new RegExp(`\\s${name}="([^"]*)"`))?.[1];
-  const setInline = (name: string, value: string | undefined) => {
-    const without = newInline.replace(new RegExp(`\\s${name}="[^"]*"`), '');
-    newInline = value === undefined ? without : without.replace(/^<inlineType\b/, `<inlineType ${name}="${value}"`);
-  };
-  let dataType = inlineAttr('name') ?? '';
-  if (change.data_type !== undefined) {
-    const type = change.data_type.trim().toUpperCase();
-    if (!FIELD_DATA_TYPES.includes(type)) throw new Error(`Unknown data type ${type}. Valid types: ${FIELD_DATA_TYPES.join(', ')}.`);
-    if (type !== dataType) {
-      done.push(`data type ${dataType} → ${type}`);
-      setInline('name', type);
-      dataType = type;
-    }
-  }
-  const decimal = DECIMAL_TYPES.includes(dataType);
-  const numbers: Array<['length' | 'precision' | 'scale', number | undefined]> = [
-    ['length', change.length], ['precision', change.precision], ['scale', change.scale],
-  ];
-  for (const [name, value] of numbers) {
-    if (value === undefined) continue;
-    if (!Number.isInteger(value) || value < 0) throw new Error(`${name} is a whole number, not ${value}.`);
-    if (name === 'length' && decimal) throw new Error(`A ${dataType} field has precision and scale, not a length.`);
-    if (name !== 'length' && !decimal) throw new Error(`A ${dataType} field has a length, not ${name}.`);
-    if (inlineAttr(name) !== String(value)) {
-      done.push(`${name} ${inlineAttr(name) ?? '(none)'} → ${value}`);
-      setInline(name, String(value));
-    }
-  }
+  const newInline = changeInlineType(inline, change, done);
   if (newInline !== inline) body = body.replace(inline, newInline);
 
-  if (change.conversion_routine !== undefined) {
-    const routine = change.conversion_routine.trim().toUpperCase();
-    if (!/^[A-Z0-9_/]{0,5}$/.test(routine)) throw new Error('conversion_routine is the name of a conversion exit of up to five characters, such as "ALPHA".');
-    const now = open.match(/\sconversionRoutine="([^"]*)"/)?.[1] ?? '';
-    if (routine !== now) {
-      open = open.replace(/\sconversionRoutine="[^"]*"/, '');
-      if (routine) open = open.replace(/^<element\b/, `<element conversionRoutine="${routine}"`);
-      done.push(routine ? `conversion routine ${now || '(none)'} → ${routine}` : `conversion routine ${now} removed`);
-    }
-  }
-
-  let newName = oldName;
-  if (change.new_name !== undefined) {
-    newName = change.new_name.trim().toUpperCase();
-    if (!/^[A-Z][A-Z0-9_]{0,29}$/.test(newName)) {
-      throw new Error(`"${change.new_name}" is not a field name: up to 30 characters, letters, digits and underscores, starting with a letter.`);
-    }
-    if (newName !== oldName && fieldNames(xml).some((f) => f.toUpperCase() === newName)) throw new Error(`The aDSO already has a field ${newName}.`);
-  }
-
-  if (newName !== oldName && change.keep_data !== false && !supportsDataRules(xml)) {
-    throw new Error(
-      `This BW release has no rules that carry data into a renamed field: renaming ${oldName} gives up its data. ` +
-      `Pass keep_data false to rename it anyway.`,
-    );
-  }
-  // BW carries data only into a field of the same definition: its check refuses a replacement
-  // whose type or length differs from the field it replaces.
-  if (newName !== oldName && change.keep_data !== false && newInline !== inline) {
-    throw new Error(
-      `${oldName} cannot be renamed and retyped in one step while its data is kept: BW carries data only into a field of ` +
-      `the same definition. Rename it first, run the remodeling, then change the type or length; or pass keep_data false.`,
-    );
-  }
+  const open = changeConversionRoutine(`<element${element[1]}>`, change, done);
+  const newName = resolveNewFieldName(xml, oldName, change);
+  assertDataCanBeKept(xml, oldName, newName, change, newInline !== inline);
 
   let out = xml.replace(element[0], `${open}${body}</element>`);
   if (newName !== oldName) {
@@ -346,6 +382,39 @@ export interface FieldInitialization {
   remove?: boolean;
 }
 
+/** Apply one initialization rule to the document `out`; fields resolve against the original `xml`. */
+function applyInitialization(
+  xml: string,
+  out: string,
+  rule: FieldInitialization,
+  isInfoObject: (name: string) => boolean,
+  done: string[],
+): string {
+  const [field] = resolveFields(xml, [rule.field], 'Initialization');
+  const pending = [...out.matchAll(/<elementInitialization\b[^>]*\/>/g)].find((m) => new RegExp(`\\belementName="${escapeRegExp(field)}"`).test(m[0]));
+  if (rule.remove) {
+    if (rule.constant !== undefined || rule.from_field !== undefined) throw new Error(`The initialization of ${field}: remove goes without constant and from_field.`);
+    if (!pending) return out;
+    done.push(`the rule that fills ${field} is taken back`);
+    return out.replace(pending[0], '');
+  }
+  if ((rule.constant === undefined) === (rule.from_field === undefined)) {
+    throw new Error(`The initialization of ${field} needs exactly one of constant or from_field.`);
+  }
+  let result = pending ? out.replace(pending[0], '') : out;
+  const head = `elementName="${field}" remodelingVersion="${nextRemodelingVersion(result)}" elementIsInfoObject="${isInfoObject(field)}"`;
+  if (rule.constant !== undefined) {
+    result = addInitialization(result, `${head} mode="fillWithConstant" value="${escapeAttr(rule.constant)}" intValue="${escapeAttr(rule.constant)}" srcElementIsInfoObject="false"`);
+    done.push(`${field} is filled with "${rule.constant}"`);
+  } else {
+    const [source] = resolveFields(xml, [rule.from_field as string], `Initialization of ${field}`);
+    if (source === field) throw new Error(`${field} cannot be filled from itself.`);
+    result = addInitialization(result, `${head} mode="fillFromElement" sourceElement="${source}" srcElementIsInfoObject="${isInfoObject(source)}"`);
+    done.push(`${field} is filled from ${source}`);
+  }
+  return result;
+}
+
 /**
  * Tell BW how to fill fields from the data that exists when the aDSO activates: with a constant,
  * or with the value of another field. Without such a rule a new field stays initial.
@@ -358,32 +427,7 @@ export function initializeFields(xml: string, rules: FieldInitialization[]): { x
   const done: string[] = [];
   const elements = new Map([...xml.matchAll(/<element\b([^>]*)>/g)].map((m) => [m[1].match(/\bname="([^"]+)"/)?.[1] ?? '', m[1]]));
   const isInfoObject = (name: string) => /\binfoObjectName="[^"]+"/.test(elements.get(name) ?? '');
-  for (const rule of rules) {
-    const [field] = resolveFields(xml, [rule.field], 'Initialization');
-    const pending = [...out.matchAll(/<elementInitialization\b[^>]*\/>/g)].find((m) => new RegExp(`\\belementName="${escapeRegExp(field)}"`).test(m[0]));
-    if (rule.remove) {
-      if (rule.constant !== undefined || rule.from_field !== undefined) throw new Error(`The initialization of ${field}: remove goes without constant and from_field.`);
-      if (pending) {
-        out = out.replace(pending[0], '');
-        done.push(`the rule that fills ${field} is taken back`);
-      }
-      continue;
-    }
-    if ((rule.constant === undefined) === (rule.from_field === undefined)) {
-      throw new Error(`The initialization of ${field} needs exactly one of constant or from_field.`);
-    }
-    if (pending) out = out.replace(pending[0], '');
-    const head = `elementName="${field}" remodelingVersion="${nextRemodelingVersion(out)}" elementIsInfoObject="${isInfoObject(field)}"`;
-    if (rule.constant !== undefined) {
-      out = addInitialization(out, `${head} mode="fillWithConstant" value="${escapeAttr(rule.constant)}" intValue="${escapeAttr(rule.constant)}" srcElementIsInfoObject="false"`);
-      done.push(`${field} is filled with "${rule.constant}"`);
-    } else {
-      const [source] = resolveFields(xml, [rule.from_field as string], `Initialization of ${field}`);
-      if (source === field) throw new Error(`${field} cannot be filled from itself.`);
-      out = addInitialization(out, `${head} mode="fillFromElement" sourceElement="${source}" srcElementIsInfoObject="${isInfoObject(source)}"`);
-      done.push(`${field} is filled from ${source}`);
-    }
-  }
+  for (const rule of rules) out = applyInitialization(xml, out, rule, isInfoObject, done);
   return { xml: out, changes: done };
 }
 

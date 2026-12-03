@@ -301,6 +301,13 @@ async function readInfoObjectFacts(reader: BwClient, name: string): Promise<Info
   return parseInfoObjectFacts(name, result.body);
 }
 
+/** A characteristic, unit or time field that is not already on S or M. */
+const sidModeMayChange = (el: AdsoElementInfo): boolean =>
+  Boolean(el.infoObjectName) && ['CHA', 'TIM', 'UNI'].includes(el.objectType ?? '') && el.sidMode !== 'S' && el.sidMode !== 'M';
+
+const needsLoadTimeSids = (el: AdsoElementInfo, ctx: SidContext): boolean =>
+  (ctx.planning && (ctx.cube || ctx.directUpdate)) || (ctx.cube && el.compoundParents.length > 0);
+
 /**
  * The modeling tools re-default the SID mode of every characteristic, unit and time field whose
  * current mode the new type no longer allows. Only the two cases that restrict the list to
@@ -315,15 +322,12 @@ async function adjustSidModes(
   if (!ctx.cube && !(ctx.planning && ctx.directUpdate)) return { xml, adjusted };
   let out = xml;
   for (const el of adsoElements(xml)) {
-    if (!el.infoObjectName || !['CHA', 'TIM', 'UNI'].includes(el.objectType ?? '')) continue;
-    if (el.sidMode === 'S' || el.sidMode === 'M') continue;
+    if (!sidModeMayChange(el)) continue;
     const subject = await facts(el);
     // The server keeps an attribute-only or high-cardinality characteristic off load-time SIDs
     // whatever is sent, so those stay as they are.
     if (subject.attributeOnly || subject.highCardinality) continue;
-    const restricted =
-      (ctx.planning && (ctx.cube || ctx.directUpdate)) || (ctx.cube && el.compoundParents.length > 0);
-    if (!restricted) continue;
+    if (!needsLoadTimeSids(el, ctx)) continue;
     const open = new RegExp(`(<element\\b[^>]*\\bname="${el.name}"[^>]*?)\\bsidDeterminationMode="[^"]*"`);
     if (!open.test(out)) continue;
     out = out.replace(open, '$1sidDeterminationMode="S"');
@@ -379,6 +383,235 @@ async function readAdsoConfiguration(adsoName: string): Promise<Record<string, b
   }
 }
 
+type SubOptionKey = 'writeChangelog' | 'snapShotScenario' | 'uniqueDataRecords';
+
+const SUB_OPTIONS: Array<[SubOptionKey, string]> = [
+  ['writeChangelog', 'write_changelog'], ['snapShotScenario', 'snap_shot_scenario'], ['uniqueDataRecords', 'unique_data_records'],
+];
+
+/** Change log, snapshot and unique records belong to the standard type only. */
+function assertNoStandardSubOptions(
+  settings: AdsoSettings,
+  givenSubOptions: Array<[SubOptionKey, string]>,
+  targetType: string,
+  adsoUpper: string,
+): void {
+  const enabled = givenSubOptions.filter(([key]) => settings[key] === true).map(([, param]) => param);
+  if (enabled.length === 0) return;
+  throw new Error(
+    `${enabled.join(', ')} belong${enabled.length === 1 ? 's' : ''} to the standard type only; ` +
+    (settings.adsoType !== undefined
+      ? `adso_type "${targetType}" cannot carry ${enabled.length === 1 ? 'it' : 'them'}.`
+      : `aDSO ${adsoUpper} is of type "${targetType}". Pass adso_type "standard" in the same call to change the type.`),
+  );
+}
+
+/** The sub-options of a standard aDSO: as given, else as the document has them, else the defaults. */
+function setStandardSubOptions(flags: Record<string, boolean>, xml: string, settings: AdsoSettings, wasStandard: boolean): void {
+  flags.writeChangelog = settings.writeChangelog ?? (wasStandard ? rootFlagOf(xml, 'writeChangelog') : true);
+  flags.snapShotScenario = settings.snapShotScenario ?? (wasStandard ? rootFlagOf(xml, 'snapShotScenario') : false);
+  flags.uniqueDataRecords = settings.uniqueDataRecords ?? (wasStandard ? rootFlagOf(xml, 'uniqueDataRecords') : false);
+  if (flags.snapShotScenario && !flags.writeChangelog) {
+    throw new Error('snap_shot_scenario needs the change log: pass write_changelog true as well.');
+  }
+  if (flags.snapShotScenario && flags.uniqueDataRecords) {
+    throw new Error('snap_shot_scenario and unique_data_records exclude each other.');
+  }
+}
+
+/** Write the complete set of type flags for the requested type and its sub-options. */
+function applyModelingType(xml: string, settings: AdsoSettings, currentTypes: string[], adsoUpper: string): string {
+  const givenSubOptions = SUB_OPTIONS.filter(([key]) => settings[key] !== undefined);
+  const targetType = settings.adsoType ?? (givenSubOptions.length > 0 ? currentTypes[0] : undefined);
+
+  if (targetType !== undefined && targetType !== 'standard') {
+    assertNoStandardSubOptions(settings, givenSubOptions, targetType, adsoUpper);
+  }
+  if (settings.adsoType === undefined && !(targetType === 'standard' && givenSubOptions.length > 0)) return xml;
+  const wasStandard = currentTypes.includes('standard');
+  const flags: Record<string, boolean> = settings.adsoType !== undefined
+    ? { ...typePresets[settings.adsoType] }
+    : Object.fromEntries(TYPE_FLAGS.map((f) => [f, rootFlagOf(xml, f)]));
+  if (targetType === 'standard') setStandardSubOptions(flags, xml, settings, wasStandard);
+  let out = xml;
+  for (const flag of TYPE_FLAGS) out = setRootAttr(out, flag, String(flags[flag]));
+  return out;
+}
+
+async function applyWriteInterface(xml: string, settings: AdsoSettings, adsoName: string): Promise<string> {
+  if (settings.writeInterface === undefined || settings.writeInterface === rootFlagOf(xml, 'pushMode')) return xml;
+  let out = setRootAttr(xml, 'pushMode', String(settings.writeInterface));
+  if ((await readAdsoConfiguration(adsoName))['autoMergeSupported']) {
+    out = setRootAttr(out, 'mergeMode', settings.writeInterface ? 'AUTO' : 'SMART');
+  }
+  return out;
+}
+
+function applyTemperatureSchema(xml: string, settings: AdsoSettings, adsoUpper: string): string {
+  if (settings.temperatureSchema === undefined) return xml;
+  if (settings.temperatureSchema !== 'HO' && !rootFlagOf(xml, 'activateData') && !rootFlagOf(xml, 'directUpdate')) {
+    throw new Error(
+      `temperature_schema "${settings.temperatureSchema}" needs an aDSO with active data or direct update; ` +
+      `aDSO ${adsoUpper} has neither and stays on "HO".`,
+    );
+  }
+  if (settings.temperatureSchema === 'HWP' && (partitionFieldOf(xml) === undefined || isWriteOptimized(xml))) {
+    throw new Error(
+      `temperature_schema "HWP" tiers per partition, and aDSO ${adsoUpper} has no partitions. ` +
+      'Define them with action "manage_partitions" first, or use "HWO" for the whole object.',
+    );
+  }
+  const before = rootAttrOf(xml, 'temperatureSchema');
+  let out = setRootAttr(xml, 'temperatureSchema', settings.temperatureSchema);
+  // The expected row count describes the object-level layout and is reset with it.
+  if (settings.temperatureSchema === 'HWP' && before !== 'HWP' && before !== 'HWCP' && (rootAttrOf(out, 'expectedRowCount') ?? '0') !== '0') {
+    out = setRootAttr(out, 'expectedRowCount', '0');
+  }
+  return out;
+}
+
+function applyObjectSwitches(xml: string, settings: AdsoSettings): string {
+  let out = xml;
+  if (settings.externalHanaView !== undefined) out = setRootAttr(out, 'withHanaModel', String(settings.externalHanaView));
+  if (settings.logReadAccess !== undefined) out = setRootAttr(out, 'logRalOutput', String(settings.logReadAccess));
+  if (settings.odata !== undefined) out = setRootAttr(out, 'oDataGen', String(settings.odata));
+  return out;
+}
+
+function applyTableSettings(xml: string, settings: AdsoSettings, adsoUpper: string): string {
+  let out = xml;
+  if (settings.memoryOptimizedKey !== undefined) out = setRootAttr(out, 'invertedIndividuals', String(settings.memoryOptimizedKey));
+  if (settings.suppressCompoundIndex !== undefined) out = setRootAttr(out, 'forceNoConcat', String(settings.suppressCompoundIndex));
+  if (settings.expectedRowCount !== undefined) {
+    if (!Number.isInteger(settings.expectedRowCount) || settings.expectedRowCount < 0) {
+      throw new Error('expected_row_count is a whole number of rows, 0 or more.');
+    }
+    const schema = rootAttrOf(out, 'temperatureSchema');
+    if (settings.expectedRowCount > 0 && (schema === 'HWP' || schema === 'HWCP')) {
+      throw new Error(
+        `aDSO ${adsoUpper} tiers its data per partition (temperature schema ${schema}), where the expected row count of the whole object does not apply.`,
+      );
+    }
+    out = setRootAttr(out, 'expectedRowCount', String(settings.expectedRowCount));
+  }
+  return out;
+}
+
+interface DroppedParts {
+  xml: string;
+  removedKeyFields: string[];
+  removedPartitions: boolean;
+  removedDynamicPartitioning: boolean;
+  temperatureReset?: string;
+}
+
+/** The temperature schema without its cold and per-partition parts. */
+function objectLevelTemperature(schema: string): string {
+  if (schema.includes('H') && schema.includes('W')) return 'HWO';
+  return schema.includes('W') ? 'WO' : 'HO';
+}
+
+function dropForWriteOptimized(parts: DroppedParts): void {
+  if (partitionFieldOf(parts.xml) !== undefined || rootFlagOf(parts.xml, 'dynamicPartitions')) {
+    parts.xml = clearPartitioning(parts.xml);
+    parts.removedPartitions = true;
+  }
+  const schema = rootAttrOf(parts.xml, 'temperatureSchema');
+  if (schema !== undefined && /[CP]/.test(schema)) {
+    parts.temperatureReset = objectLevelTemperature(schema);
+    parts.xml = setRootAttr(parts.xml, 'temperatureSchema', parts.temperatureReset);
+  }
+  parts.xml = setRootAttrIfPresent(parts.xml, 'exceptionalUpdate', 'false');
+}
+
+function dropWhatTypeCannotCarry(xml: string): DroppedParts {
+  const parts: DroppedParts = { xml, removedKeyFields: [], removedPartitions: false, removedDynamicPartitioning: false };
+  if (rootFlagOf(xml, 'directUpdate')) {
+    if (rootFlagOf(xml, 'dynamicPartitions')) {
+      parts.xml = clearPartitioning(parts.xml);
+      parts.removedDynamicPartitioning = true;
+    }
+    parts.xml = setRootAttrIfPresent(parts.xml, 'exceptionalUpdate', 'false');
+    return parts;
+  }
+  if (rootFlagOf(xml, 'cubeDeltaOnly') || !rootFlagOf(xml, 'activateData')) {
+    parts.removedKeyFields.push(...keyFieldsOf(xml));
+    parts.xml = parts.xml.replace(/[ \t]*<keyElement>[^<]*<\/keyElement>\n?/g, '');
+  }
+  if (isWriteOptimized(parts.xml)) dropForWriteOptimized(parts);
+  return parts;
+}
+
+/** Write the aDSO's own text; see step 6 of bwUpdateAdsoSettings. */
+function setAdsoLabel(xml: string, label: string): string {
+  const endUserTextsTag = `<endUserTexts label="${escapeXmlAttr(label)}"/>`;
+  const at = xml.indexOf('<tlogoProperties');
+  const head = at >= 0 ? xml.slice(0, at) : '';
+  if (at >= 0 && /<endUserTexts[^>]*\/>/.test(head)) {
+    return head.replace(/<endUserTexts[^>]*\/>/, endUserTextsTag) + xml.slice(at);
+  }
+  if (at >= 0) return head + endUserTextsTag + xml.slice(at);
+  return xml;
+}
+
+const optionalString = (value: boolean | number | undefined): string | undefined =>
+  value === undefined ? undefined : String(value);
+
+/** The value a saved document holds for a switch; a release that drops it reads as the default. */
+const storedSwitch = (saved: string, attribute: string, value: string): string =>
+  rootAttrOf(saved, attribute) ?? (value === 'true' || value === 'false' ? 'false' : '0');
+
+/**
+ * A release that does not know one of these settings saves the document without it and says
+ * nothing, so the stored values decide what is reported.
+ */
+async function settingsNotKept(settings: AdsoSettings, adsoPath: string): Promise<string[]> {
+  const requestedSwitches: Array<[string, string, string | undefined]> = [
+    ['external_hana_view', 'withHanaModel', optionalString(settings.externalHanaView)],
+    ['log_read_access', 'logRalOutput', optionalString(settings.logReadAccess)],
+    ['odata', 'oDataGen', optionalString(settings.odata)],
+    ['memory_optimized_key', 'invertedIndividuals', optionalString(settings.memoryOptimizedKey)],
+    ['suppress_compound_index', 'forceNoConcat', optionalString(settings.suppressCompoundIndex)],
+    ['expected_row_count', 'expectedRowCount', optionalString(settings.expectedRowCount)],
+  ];
+  const notKept: string[] = [];
+  if (requestedSwitches.some(([, , value]) => value !== undefined)) {
+    const saved = (await freshRead(adsoPath, adsoAccept())).body;
+    for (const [setting, attribute, value] of requestedSwitches) {
+      if (value === undefined) continue;
+      if (storedSwitch(saved, attribute, value) !== value) notKept.push(setting);
+    }
+  }
+  return notKept;
+}
+
+function droppedPartsText(parts: DroppedParts): string {
+  return [
+    parts.removedKeyFields.length ? `the key definition (${parts.removedKeyFields.join(', ')})` : '',
+    parts.removedPartitions ? 'the partitioning' : '',
+    parts.removedDynamicPartitioning ? 'the dynamic partitioning' : '',
+    parts.temperatureReset ? `data tiering per partition (now "${parts.temperatureReset}")` : '',
+  ].filter(Boolean).join(', ');
+}
+
+function settingsMessage(
+  adsoUpper: string,
+  notKept: string[],
+  dropped: string,
+  needsKey: boolean,
+  adjustedSid: Array<{ field: string; from: string; to: string }>,
+): string {
+  return (
+    `aDSO ${adsoUpper} settings updated. Call bw_activate to activate.` +
+    (notKept.length ? ` The server did not keep ${notKept.join(', ')}: this BW release does not have ${notKept.length === 1 ? 'this setting' : 'these settings'}.` : '') +
+    (dropped ? ` The new type cannot carry ${dropped}, which was removed as the modeling tools do.` : '') +
+    (needsKey ? ' This type needs a key definition before it activates: set it with action "manage_keys".' : '') +
+    (adjustedSid.length
+      ? ` SID determination set to "S" for ${adjustedSid.map((a) => a.field).join(', ')}: the new type needs SIDs at load time.`
+      : '')
+  );
+}
+
 /**
  * bw_update_adso action "update_settings" — change aDSO type and/or boolean flags.
  *
@@ -407,42 +640,8 @@ export async function bwUpdateAdsoSettings(
 
   // 2. Modeling type and its sub-options
   const currentTypes = adsoTypeCandidates(rootTagOf(xml));
-  const subOptions: Array<['writeChangelog' | 'snapShotScenario' | 'uniqueDataRecords', string]> = [
-    ['writeChangelog', 'write_changelog'], ['snapShotScenario', 'snap_shot_scenario'], ['uniqueDataRecords', 'unique_data_records'],
-  ];
-  const givenSubOptions = subOptions.filter(([key]) => settings[key] !== undefined);
-  const targetType = settings.adsoType ?? (givenSubOptions.length > 0 ? currentTypes[0] : undefined);
   const typeChanges = settings.adsoType !== undefined && !currentTypes.includes(settings.adsoType);
-
-  if (targetType !== undefined && targetType !== 'standard') {
-    const enabled = givenSubOptions.filter(([key]) => settings[key] === true).map(([, param]) => param);
-    if (enabled.length > 0) {
-      throw new Error(
-        `${enabled.join(', ')} belong${enabled.length === 1 ? 's' : ''} to the standard type only; ` +
-        (settings.adsoType !== undefined
-          ? `adso_type "${targetType}" cannot carry ${enabled.length === 1 ? 'it' : 'them'}.`
-          : `aDSO ${adsoUpper} is of type "${targetType}". Pass adso_type "standard" in the same call to change the type.`),
-      );
-    }
-  }
-  if (settings.adsoType !== undefined || (targetType === 'standard' && givenSubOptions.length > 0)) {
-    const wasStandard = currentTypes.includes('standard');
-    const flags: Record<string, boolean> = settings.adsoType !== undefined
-      ? { ...typePresets[settings.adsoType] }
-      : Object.fromEntries(TYPE_FLAGS.map((f) => [f, rootFlagOf(xml, f)]));
-    if (targetType === 'standard') {
-      flags.writeChangelog = settings.writeChangelog ?? (wasStandard ? rootFlagOf(xml, 'writeChangelog') : true);
-      flags.snapShotScenario = settings.snapShotScenario ?? (wasStandard ? rootFlagOf(xml, 'snapShotScenario') : false);
-      flags.uniqueDataRecords = settings.uniqueDataRecords ?? (wasStandard ? rootFlagOf(xml, 'uniqueDataRecords') : false);
-      if (flags.snapShotScenario && !flags.writeChangelog) {
-        throw new Error('snap_shot_scenario needs the change log: pass write_changelog true as well.');
-      }
-      if (flags.snapShotScenario && flags.uniqueDataRecords) {
-        throw new Error('snap_shot_scenario and unique_data_records exclude each other.');
-      }
-    }
-    for (const flag of TYPE_FLAGS) xml = setRootAttr(xml, flag, String(flags[flag]));
-  }
+  xml = applyModelingType(xml, settings, currentTypes, adsoUpper);
 
   if (settings.planningMode !== undefined) {
     xml = setRootAttr(xml, 'planningMode', String(settings.planningMode));
@@ -450,85 +649,20 @@ export async function bwUpdateAdsoSettings(
 
   // writeInterface maps to the XML attribute "pushMode"; the merge mode follows it where the
   // server offers the automatic merge.
-  if (settings.writeInterface !== undefined && settings.writeInterface !== rootFlagOf(xml, 'pushMode')) {
-    xml = setRootAttr(xml, 'pushMode', String(settings.writeInterface));
-    if ((await readAdsoConfiguration(adsoName))['autoMergeSupported']) {
-      xml = setRootAttr(xml, 'mergeMode', settings.writeInterface ? 'AUTO' : 'SMART');
-    }
-  }
+  xml = await applyWriteInterface(xml, settings, adsoName);
 
   // 3. Data tiering. Anything but hot-only needs an active table to tier.
-  if (settings.temperatureSchema !== undefined) {
-    if (settings.temperatureSchema !== 'HO' && !rootFlagOf(xml, 'activateData') && !rootFlagOf(xml, 'directUpdate')) {
-      throw new Error(
-        `temperature_schema "${settings.temperatureSchema}" needs an aDSO with active data or direct update; ` +
-        `aDSO ${adsoUpper} has neither and stays on "HO".`,
-      );
-    }
-    if (settings.temperatureSchema === 'HWP' && (partitionFieldOf(xml) === undefined || isWriteOptimized(xml))) {
-      throw new Error(
-        `temperature_schema "HWP" tiers per partition, and aDSO ${adsoUpper} has no partitions. ` +
-        'Define them with action "manage_partitions" first, or use "HWO" for the whole object.',
-      );
-    }
-    const before = rootAttrOf(xml, 'temperatureSchema');
-    xml = setRootAttr(xml, 'temperatureSchema', settings.temperatureSchema);
-    // The expected row count describes the object-level layout and is reset with it.
-    if (settings.temperatureSchema === 'HWP' && before !== 'HWP' && before !== 'HWCP' && (rootAttrOf(xml, 'expectedRowCount') ?? '0') !== '0') {
-      xml = setRootAttr(xml, 'expectedRowCount', '0');
-    }
-  }
+  xml = applyTemperatureSchema(xml, settings, adsoUpper);
 
   // 3a. Switches of the aDSO as a whole.
-  if (settings.externalHanaView !== undefined) xml = setRootAttr(xml, 'withHanaModel', String(settings.externalHanaView));
-  if (settings.logReadAccess !== undefined) xml = setRootAttr(xml, 'logRalOutput', String(settings.logReadAccess));
-  if (settings.odata !== undefined) xml = setRootAttr(xml, 'oDataGen', String(settings.odata));
+  xml = applyObjectSwitches(xml, settings);
 
   // 3b. Technical settings of the tables.
-  if (settings.memoryOptimizedKey !== undefined) xml = setRootAttr(xml, 'invertedIndividuals', String(settings.memoryOptimizedKey));
-  if (settings.suppressCompoundIndex !== undefined) xml = setRootAttr(xml, 'forceNoConcat', String(settings.suppressCompoundIndex));
-  if (settings.expectedRowCount !== undefined) {
-    if (!Number.isInteger(settings.expectedRowCount) || settings.expectedRowCount < 0) {
-      throw new Error('expected_row_count is a whole number of rows, 0 or more.');
-    }
-    const schema = rootAttrOf(xml, 'temperatureSchema');
-    if (settings.expectedRowCount > 0 && (schema === 'HWP' || schema === 'HWCP')) {
-      throw new Error(
-        `aDSO ${adsoUpper} tiers its data per partition (temperature schema ${schema}), where the expected row count of the whole object does not apply.`,
-      );
-    }
-    xml = setRootAttr(xml, 'expectedRowCount', String(settings.expectedRowCount));
-  }
+  xml = applyTableSettings(xml, settings, adsoUpper);
 
   // 4. Drop what the resulting type cannot carry.
-  const removedKeyFields: string[] = [];
-  let removedPartitions = false;
-  let removedDynamicPartitioning = false;
-  let temperatureReset: string | undefined;
-  if (rootFlagOf(xml, 'directUpdate')) {
-    if (rootFlagOf(xml, 'dynamicPartitions')) {
-      xml = clearPartitioning(xml);
-      removedDynamicPartitioning = true;
-    }
-    xml = setRootAttrIfPresent(xml, 'exceptionalUpdate', 'false');
-  } else {
-    if (rootFlagOf(xml, 'cubeDeltaOnly') || !rootFlagOf(xml, 'activateData')) {
-      removedKeyFields.push(...keyFieldsOf(xml));
-      xml = xml.replace(/[ \t]*<keyElement>[^<]*<\/keyElement>\n?/g, '');
-    }
-    if (isWriteOptimized(xml)) {
-      if (partitionFieldOf(xml) !== undefined || rootFlagOf(xml, 'dynamicPartitions')) {
-        xml = clearPartitioning(xml);
-        removedPartitions = true;
-      }
-      const schema = rootAttrOf(xml, 'temperatureSchema');
-      if (schema !== undefined && /[CP]/.test(schema)) {
-        temperatureReset = schema.includes('H') && schema.includes('W') ? 'HWO' : schema.includes('W') ? 'WO' : 'HO';
-        xml = setRootAttr(xml, 'temperatureSchema', temperatureReset);
-      }
-      xml = setRootAttrIfPresent(xml, 'exceptionalUpdate', 'false');
-    }
-  }
+  const dropped = dropWhatTypeCannotCarry(xml);
+  xml = dropped.xml;
 
   // 5. SID modes the new type no longer allows
   let adjustedSid: Array<{ field: string; from: string; to: string }> = [];
@@ -543,16 +677,7 @@ export async function bwUpdateAdsoSettings(
   // <tlogoProperties>. The server serves the texts of the logon language; an aDSO without a text
   // in that language has no such element, and the first <endUserTexts> of the document is then
   // the one of the first field — replacing it, as this tool used to, never reached the aDSO.
-  if (settings.label !== undefined) {
-    const endUserTextsTag = `<endUserTexts label="${escapeXmlAttr(settings.label)}"/>`;
-    const at = xml.indexOf('<tlogoProperties');
-    const head = at >= 0 ? xml.slice(0, at) : '';
-    if (at >= 0 && /<endUserTexts[^>]*\/>/.test(head)) {
-      xml = head.replace(/<endUserTexts[^>]*\/>/, endUserTextsTag) + xml.slice(at);
-    } else if (at >= 0) {
-      xml = head + endUserTextsTag + xml.slice(at);
-    }
-  }
+  if (settings.label !== undefined) xml = setAdsoLabel(xml, settings.label);
 
   // 7. Lock → PUT
   const lockHandle = await client.lock('adso', adsoName);
@@ -563,46 +688,15 @@ export async function bwUpdateAdsoSettings(
     throw err;
   }
 
-  // A release that does not know one of these settings saves the document without it and says
-  // nothing, so the stored values decide what is reported.
-  const requestedSwitches: Array<[string, string, string | undefined]> = [
-    ['external_hana_view', 'withHanaModel', settings.externalHanaView === undefined ? undefined : String(settings.externalHanaView)],
-    ['log_read_access', 'logRalOutput', settings.logReadAccess === undefined ? undefined : String(settings.logReadAccess)],
-    ['odata', 'oDataGen', settings.odata === undefined ? undefined : String(settings.odata)],
-    ['memory_optimized_key', 'invertedIndividuals', settings.memoryOptimizedKey === undefined ? undefined : String(settings.memoryOptimizedKey)],
-    ['suppress_compound_index', 'forceNoConcat', settings.suppressCompoundIndex === undefined ? undefined : String(settings.suppressCompoundIndex)],
-    ['expected_row_count', 'expectedRowCount', settings.expectedRowCount === undefined ? undefined : String(settings.expectedRowCount)],
-  ];
-  const notKept: string[] = [];
-  if (requestedSwitches.some(([, , value]) => value !== undefined)) {
-    const saved = (await freshRead(adsoPath, adsoAccept())).body;
-    for (const [setting, attribute, value] of requestedSwitches) {
-      if (value === undefined) continue;
-      const stored = rootAttrOf(saved, attribute) ?? (value === 'true' || value === 'false' ? 'false' : '0');
-      if (stored !== value) notKept.push(setting);
-    }
-  }
-
-  const dropped = [
-    removedKeyFields.length ? `the key definition (${removedKeyFields.join(', ')})` : '',
-    removedPartitions ? 'the partitioning' : '',
-    removedDynamicPartitioning ? 'the dynamic partitioning' : '',
-    temperatureReset ? `data tiering per partition (now "${temperatureReset}")` : '',
-  ].filter(Boolean).join(', ');
+  const notKept = await settingsNotKept(settings, adsoPath);
+  const { removedKeyFields, removedPartitions, removedDynamicPartitioning, temperatureReset } = dropped;
   // A type with an active table and a key of its own does not activate without one.
   const needsKey =
     rootFlagOf(xml, 'activateData') && !rootFlagOf(xml, 'cubeDeltaOnly') && keyFieldsOf(xml).length === 0 &&
     adsoElements(xml).length > 0;
   return JSON.stringify({
     success: true,
-    message:
-      `aDSO ${adsoUpper} settings updated. Call bw_activate to activate.` +
-      (notKept.length ? ` The server did not keep ${notKept.join(', ')}: this BW release does not have ${notKept.length === 1 ? 'this setting' : 'these settings'}.` : '') +
-      (dropped ? ` The new type cannot carry ${dropped}, which was removed as the modeling tools do.` : '') +
-      (needsKey ? ' This type needs a key definition before it activates: set it with action "manage_keys".' : '') +
-      (adjustedSid.length
-        ? ` SID determination set to "S" for ${adjustedSid.map((a) => a.field).join(', ')}: the new type needs SIDs at load time.`
-        : ''),
+    message: settingsMessage(adsoUpper, notKept, droppedPartsText(dropped), needsKey, adjustedSid),
     lock_handle: lockHandle,
     adso_name: adsoUpper,
     object_type: 'adso',
@@ -636,30 +730,18 @@ export async function bwGetAdso(
   return summarizeAdso(adsoName.toUpperCase(), status, result.body, runtimeMode);
 }
 
-function summarizeAdso(
-  adsoName: string,
-  status: string,
-  xml: string,
-  runtimeMode?: PlanningMode,
-): string {
-  const lines: string[] = [];
+const summaryAttr = (src: string, name: string): string =>
+  src.match(new RegExp(`\\b${name}="([^"]*)"`)) ?.[1] ?? '';
 
-  // ── Attribute helpers ─────────────────────────────────────────────────────
-  const rootTagStr = xml.match(/<adso:dataStore\b[^>]*/)?.[0] ?? '';
-  const strAttr = (name: string, src: string = rootTagStr): string =>
-    src.match(new RegExp(`\\b${name}="([^"]*)"`)) ?.[1] ?? '';
-  const boolAttr = (name: string, def = false): boolean => {
-    const v = strAttr(name);
-    return v === 'true' ? true : v === 'false' ? false : def;
-  };
-  const flag = (name: string): string => strAttr(name) || 'false';
-
-  // ── Section 1: General ────────────────────────────────────────────────────
-  const name = strAttr('name') || adsoName;
-  const rawDesc = xml.match(/<endUserTexts label="([^"]*)"/)?.[1] ?? '';
-  const desc = rawDesc
+const decodeSummaryText = (raw: string): string =>
+  raw
     .replace(/&quot;/g, '"').replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&apos;/g, "'");
+
+function summaryGeneralLines(adsoName: string, status: string, xml: string, rootTagStr: string): string[] {
+  const name = summaryAttr(rootTagStr, 'name') || adsoName;
+  const rawDesc = xml.match(/<endUserTexts label="([^"]*)"/)?.[1] ?? '';
+  const desc = decodeSummaryText(rawDesc);
   const infoArea = stripInfoAreaSentinel(xml.match(/<infoArea>([^<]*)<\/infoArea>/)?.[1] ?? '');
   const pkg = xml.match(/<adtcore:packageRef\b[^>]*\badtcore:name="([^"]*)"/)?.[1] ?? '';
   const objectVersion = xml.match(/<objectVersion>([^<]*)<\/objectVersion>/)?.[1] ?? '';
@@ -669,47 +751,54 @@ function summarizeAdso(
     : '';
 
   const tlogoStr = xml.match(/<tlogoProperties\b[^>]*/)?.[0] ?? '';
-  const createdAt = strAttr('adtcore:createdAt', tlogoStr);
-  const createdBy = strAttr('adtcore:createdBy', tlogoStr);
-  const changedAt = strAttr('adtcore:changedAt', tlogoStr);
-  const changedBy = strAttr('adtcore:changedBy', tlogoStr);
+  const createdAt = summaryAttr(tlogoStr, 'adtcore:createdAt');
+  const createdBy = summaryAttr(tlogoStr, 'adtcore:createdBy');
+  const changedAt = summaryAttr(tlogoStr, 'adtcore:changedAt');
+  const changedBy = summaryAttr(tlogoStr, 'adtcore:changedBy');
 
-  lines.push('── General ──');
-  lines.push(`aDSO:        ${name}`);
-  lines.push(`Description: ${desc}`);
-  lines.push(`InfoArea:    ${infoArea || '(none)'}`);
-  lines.push(`Package:     ${pkg}`);
-  lines.push(`Status:      ${status}`);
-  lines.push(`Version:     ${versionLabel}`);
-  lines.push(`Created:     ${createdAt} (${createdBy})`);
-  lines.push(`Changed:     ${changedAt} (${changedBy})`);
+  return [
+    '── General ──',
+    `aDSO:        ${name}`,
+    `Description: ${desc}`,
+    `InfoArea:    ${infoArea || '(none)'}`,
+    `Package:     ${pkg}`,
+    `Status:      ${status}`,
+    `Version:     ${versionLabel}`,
+    `Created:     ${createdAt} (${createdBy})`,
+    `Changed:     ${changedAt} (${changedBy})`,
+  ];
+}
 
-  // ── Section 2: Flags ──────────────────────────────────────────────────────
-  lines.push('');
-  lines.push('── Flags ──');
-  lines.push(`Externe SAP HANA-View:              ${flag('withHanaModel')}`);
-  lines.push(`Lesezugriffsausgabe protokollieren: ${flag('logRalOutput')}`);
-  lines.push(`Schreib-Interface aktiviert:        ${flag('pushMode')}`);
-  lines.push(`Planung aktiviert:                  ${flag('planningMode')}`);
+function summaryFlagLines(flag: (name: string) => string, runtimeMode?: PlanningMode): string[] {
+  const lines = [
+    '',
+    '── Flags ──',
+    `Externe SAP HANA-View:              ${flag('withHanaModel')}`,
+    `Lesezugriffsausgabe protokollieren: ${flag('logRalOutput')}`,
+    `Schreib-Interface aktiviert:        ${flag('pushMode')}`,
+    `Planung aktiviert:                  ${flag('planningMode')}`,
+  ];
   if (runtimeMode) {
     const label = runtimeMode === 'planning' ? 'Planung' : 'Laden';
     lines.push(`Aktueller Modus:                    ${label} (${runtimeMode})`);
   }
   lines.push(`Bestand aktiviert:                  ${flag('isNcum')}`);
+  return lines;
+}
 
-  // ── Section 3: Modelling Type ─────────────────────────────────────────────
+function summaryTypeLines(rootTagStr: string, boolAttr: (name: string) => boolean): string[] {
   const writeChangelog   = boolAttr('writeChangelog');
   const snapShotScenario = boolAttr('snapShotScenario');
   const uniqueDataRecords = boolAttr('uniqueDataRecords');
 
-  lines.push('');
-  lines.push('── Modelling Type ──');
-  lines.push(adsoTypeLabel(adsoTypeCandidates(rootTagStr)));
+  const lines = ['', '── Modelling Type ──', adsoTypeLabel(adsoTypeCandidates(rootTagStr))];
   if (writeChangelog)    lines.push('  Change Log schreiben: yes');
   if (snapShotScenario)  lines.push('  Snapshot-Unterstützung: yes');
   if (uniqueDataRecords) lines.push('  Eindeutige Datensätze: yes');
+  return lines;
+}
 
-  // ── Section 4: Data Tiering ───────────────────────────────────────────────
+function summaryTieringLines(rootTagStr: string, flag: (name: string) => string): string[] {
   const tempMap: Record<string, string> = {
     HO:   'Hot',
     HWO:  'Hot, Warm',
@@ -721,15 +810,141 @@ function summarizeAdso(
     CO:   'Cold only',
     HCO:  'Hot, Cold',
   };
-  const tempRaw = strAttr('temperatureSchema');
+  const tempRaw = summaryAttr(rootTagStr, 'temperatureSchema');
   const exceptionalUpdate = flag('exceptionalUpdate');
-  const dapOrigin = strAttr('dapOrigin');
+  const dapOrigin = summaryAttr(rootTagStr, 'dapOrigin');
 
-  lines.push('');
-  lines.push('── Data Tiering ──');
-  lines.push(`Data Tiering:                      ${tempMap[tempRaw] ?? tempRaw}`);
-  lines.push(`Außergewöhnliche Fortschreibungen: ${exceptionalUpdate}`);
+  const lines = [
+    '',
+    '── Data Tiering ──',
+    `Data Tiering:                      ${tempMap[tempRaw] ?? tempRaw}`,
+    `Außergewöhnliche Fortschreibungen: ${exceptionalUpdate}`,
+  ];
   if (dapOrigin) lines.push(`Verbindung (DAP):                  ${dapOrigin}`);
+  return lines;
+}
+
+function summaryPartitionLines(xml: string, rootTagStr: string, boolAttr: (name: string) => boolean): string[] {
+  const partitionField = partitionFieldOf(xml);
+  if (partitionField === undefined) return [];
+  const attr = (s: string, key: string) => s.match(new RegExp(`\\b${key}="([^"]*)"`))?.[1] ?? '';
+  const lines = ['', '── Partitioning ──'];
+  if (boolAttr('dynamicPartitions')) {
+    lines.push(`Dynamic on ${partitionField}, granularity ${summaryAttr(rootTagStr, 'dynamicPartitionGranularity') || '(default)'}`);
+    return lines;
+  }
+  lines.push(`Field: ${partitionField}`);
+  for (const m of xml.matchAll(/<partitioningCriteria\b[^>]*>/gi)) {
+    const temperature = attr(m[0], 'temperature');
+    lines.push(
+      `  P${attr(m[0], 'partitionNumber')}: ${attr(m[0], 'rangeLow').trim()} – ${attr(m[0], 'rangeHigh').trim()}` +
+      (temperature ? ` (${temperature})` : ''),
+    );
+  }
+  return lines;
+}
+
+interface SummaryFieldRow {
+  name: string; type: string; length: string; agg: string;
+  dim: string; dimRaw: string; isKey: boolean; keyOrder: number; label: string; sid: string;
+}
+
+// QUAN/CURR: XML has precision=total_digits, scale=decimal_places (no length attr)
+// DEC: XML has length=total_digits, precision=decimal_places
+// Others: length only
+function summaryLength(lengthRaw: string, precRaw: string, scaleRaw: string): string {
+  if (precRaw && scaleRaw) return `${precRaw},${scaleRaw}`;
+  if (lengthRaw && precRaw) return `${lengthRaw},${precRaw}`;
+  return lengthRaw;
+}
+
+function summaryFieldRow(openAttrs: string, body: string, keyElements: string[], keySet: Set<string>): SummaryFieldRow | undefined {
+  const fieldName = summaryAttr(openAttrs, 'name');
+  if (!fieldName) return undefined;
+
+  const itStr      = body.match(/<inlineType\b[^>]*/)?.[0] ?? '';
+  const fieldType  = summaryAttr(itStr, 'name');
+  const agg        = summaryAttr(openAttrs, 'aggregationBehavior');
+  const dimRaw     = summaryAttr(openAttrs, 'dimension');
+  const dim        = dimRaw.replace(/^#\/\/\//, '').replace(/§$/, '');
+  const lengthDisp = summaryLength(summaryAttr(itStr, 'length'), summaryAttr(itStr, 'precision'), summaryAttr(itStr, 'scale'));
+  const isKey      = keySet.has(fieldName);
+  const keyOrder   = isKey ? keyElements.indexOf(fieldName) : -1;
+  const rawLabel   = body.match(/<endUserTexts label="([^"]*)"/)?.[1]
+                  ?? body.match(/<descriptions label="([^"]*)"/)?.[1]
+                  ?? '';
+  const label = decodeSummaryText(rawLabel);
+
+  const sid = summaryAttr(openAttrs, 'infoObjectName') ? summaryAttr(openAttrs, 'sidDeterminationMode') : '';
+  return { name: fieldName, type: fieldType, length: lengthDisp, agg, dim, dimRaw, isKey, keyOrder, label, sid };
+}
+
+/** Key fields first in key order, then characteristics, then key figures. */
+function compareSummaryRows(a: SummaryFieldRow, b: SummaryFieldRow): number {
+  if (a.isKey && b.isKey) return a.keyOrder - b.keyOrder;
+  if (a.isKey) return -1;
+  if (b.isKey) return 1;
+  const aKyf = a.dimRaw.includes('KEYFIGURES');
+  const bKyf = b.dimRaw.includes('KEYFIGURES');
+  if (!aKyf && bKyf) return -1;
+  if (aKyf && !bKyf) return 1;
+  return 0;
+}
+
+function summaryFieldLines(xml: string, keyElements: string[], keySet: Set<string>): string[] {
+  const fields: SummaryFieldRow[] = [];
+  const elemRe = /<element\b([^>]*)>([\s\S]*?)<\/element>/g;
+  let em: RegExpExecArray | null;
+  while ((em = elemRe.exec(xml)) !== null) {
+    const row = summaryFieldRow(em[1], em[2], keyElements, keySet);
+    if (row) fields.push(row);
+  }
+
+  fields.sort(compareSummaryRows);
+
+  const lines = ['', `── Fields (${fields.length}) ──`];
+
+  const headers = ['NAME', 'TYPE', 'LENGTH', 'AGG', 'DIM', 'KEY', 'SID', 'LABEL'];
+  const cols = fields.map(f => [f.name, f.type, f.length, f.agg, f.dim, f.isKey ? 'yes' : 'no', f.sid, f.label]);
+  const widths = headers.map((h, i) =>
+    Math.max(h.length, ...cols.map(r => r[i].length))
+  );
+  const row = (vals: string[]) => vals.map((v, i) => v.padEnd(widths[i])).join('  ');
+
+  lines.push(row(headers));
+  lines.push(widths.map(w => '-'.repeat(w)).join('  '));
+  for (const r of cols) lines.push(row(r));
+  return lines;
+}
+
+function summarizeAdso(
+  adsoName: string,
+  status: string,
+  xml: string,
+  runtimeMode?: PlanningMode,
+): string {
+  const lines: string[] = [];
+
+  // ── Attribute helpers ─────────────────────────────────────────────────────
+  const rootTagStr = xml.match(/<adso:dataStore\b[^>]*/)?.[0] ?? '';
+  const strAttr = (name: string): string => summaryAttr(rootTagStr, name);
+  const boolAttr = (name: string, def = false): boolean => {
+    const v = strAttr(name);
+    return v === 'true' ? true : v === 'false' ? false : def;
+  };
+  const flag = (name: string): string => strAttr(name) || 'false';
+
+  // ── Section 1: General ────────────────────────────────────────────────────
+  lines.push(...summaryGeneralLines(adsoName, status, xml, rootTagStr));
+
+  // ── Section 2: Flags ──────────────────────────────────────────────────────
+  lines.push(...summaryFlagLines(flag, runtimeMode));
+
+  // ── Section 3: Modelling Type ─────────────────────────────────────────────
+  lines.push(...summaryTypeLines(rootTagStr, boolAttr));
+
+  // ── Section 4: Data Tiering ───────────────────────────────────────────────
+  lines.push(...summaryTieringLines(rootTagStr, flag));
 
   // ── Section 5: Key Fields ─────────────────────────────────────────────────
   const keyElements: string[] = [];
@@ -747,100 +962,10 @@ function summarizeAdso(
   lines.push(keyElements.length > 0 ? keyElements.join(', ') : '(none)');
 
   // ── Section 5b: Partitioning ──────────────────────────────────────────────
-  const partitionField = partitionFieldOf(xml);
-  if (partitionField !== undefined) {
-    const attr = (s: string, key: string) => s.match(new RegExp(`\\b${key}="([^"]*)"`))?.[1] ?? '';
-    lines.push('');
-    lines.push('── Partitioning ──');
-    if (boolAttr('dynamicPartitions')) {
-      lines.push(`Dynamic on ${partitionField}, granularity ${strAttr('dynamicPartitionGranularity') || '(default)'}`);
-    } else {
-      lines.push(`Field: ${partitionField}`);
-      for (const m of xml.matchAll(/<partitioningCriteria\b[^>]*>/gi)) {
-        const temperature = attr(m[0], 'temperature');
-        lines.push(
-          `  P${attr(m[0], 'partitionNumber')}: ${attr(m[0], 'rangeLow').trim()} – ${attr(m[0], 'rangeHigh').trim()}` +
-          (temperature ? ` (${temperature})` : ''),
-        );
-      }
-    }
-  }
+  lines.push(...summaryPartitionLines(xml, rootTagStr, boolAttr));
 
   // ── Section 6: Fields table ───────────────────────────────────────────────
-  interface FieldRow {
-    name: string; type: string; length: string; agg: string;
-    dim: string; dimRaw: string; isKey: boolean; keyOrder: number; label: string; sid: string;
-  }
-
-  const fields: FieldRow[] = [];
-  const elemRe = /<element\b([^>]*)>([\s\S]*?)<\/element>/g;
-  let em: RegExpExecArray | null;
-
-  const getAttr = (s: string, key: string) =>
-    s.match(new RegExp(`\\b${key}="([^"]*)"`)) ?.[1] ?? '';
-
-  while ((em = elemRe.exec(xml)) !== null) {
-    const openAttrs = em[1];
-    const body      = em[2];
-    const fieldName = getAttr(openAttrs, 'name');
-    if (!fieldName) continue;
-
-    const itStr      = body.match(/<inlineType\b[^>]*/)?.[0] ?? '';
-    const fieldType  = getAttr(itStr, 'name');
-    const lengthRaw  = getAttr(itStr, 'length');
-    const precRaw    = getAttr(itStr, 'precision');
-    const scaleRaw   = getAttr(itStr, 'scale');
-    const agg        = getAttr(openAttrs, 'aggregationBehavior');
-    const dimRaw     = getAttr(openAttrs, 'dimension');
-    const dim        = dimRaw.replace(/^#\/\/\//, '').replace(/§$/, '');
-    // QUAN/CURR: XML has precision=total_digits, scale=decimal_places (no length attr)
-    // DEC: XML has length=total_digits, precision=decimal_places
-    // Others: length only
-    let lengthDisp: string;
-    if (precRaw && scaleRaw) {
-      lengthDisp = `${precRaw},${scaleRaw}`;
-    } else if (lengthRaw && precRaw) {
-      lengthDisp = `${lengthRaw},${precRaw}`;
-    } else {
-      lengthDisp = lengthRaw;
-    }
-    const isKey      = keySet.has(fieldName);
-    const keyOrder   = isKey ? keyElements.indexOf(fieldName) : -1;
-    const rawLabel   = body.match(/<endUserTexts label="([^"]*)"/)?.[1]
-                    ?? body.match(/<descriptions label="([^"]*)"/)?.[1]
-                    ?? '';
-    const label = rawLabel
-      .replace(/&quot;/g, '"').replace(/&amp;/g, '&')
-      .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&apos;/g, "'");
-
-    const sid = getAttr(openAttrs, 'infoObjectName') ? getAttr(openAttrs, 'sidDeterminationMode') : '';
-    fields.push({ name: fieldName, type: fieldType, length: lengthDisp, agg, dim, dimRaw, isKey, keyOrder, label, sid });
-  }
-
-  fields.sort((a, b) => {
-    if (a.isKey && b.isKey) return a.keyOrder - b.keyOrder;
-    if (a.isKey) return -1;
-    if (b.isKey) return 1;
-    const aKyf = a.dimRaw.includes('KEYFIGURES');
-    const bKyf = b.dimRaw.includes('KEYFIGURES');
-    if (!aKyf && bKyf) return -1;
-    if (aKyf && !bKyf) return 1;
-    return 0;
-  });
-
-  lines.push('');
-  lines.push(`── Fields (${fields.length}) ──`);
-
-  const headers = ['NAME', 'TYPE', 'LENGTH', 'AGG', 'DIM', 'KEY', 'SID', 'LABEL'];
-  const cols = fields.map(f => [f.name, f.type, f.length, f.agg, f.dim, f.isKey ? 'yes' : 'no', f.sid, f.label]);
-  const widths = headers.map((h, i) =>
-    Math.max(h.length, ...cols.map(r => r[i].length))
-  );
-  const row = (vals: string[]) => vals.map((v, i) => v.padEnd(widths[i])).join('  ');
-
-  lines.push(row(headers));
-  lines.push(widths.map(w => '-'.repeat(w)).join('  '));
-  for (const r of cols) lines.push(row(r));
+  lines.push(...summaryFieldLines(xml, keyElements, keySet));
 
   return lines.join('\n');
 }
@@ -952,6 +1077,87 @@ function injectElement(adsoXml: string, elementXml: string): string {
   return adsoXml.replace('</adso:dataStore>', elementXml + '\n</adso:dataStore>');
 }
 
+function assertKeyFieldsAllowed(xml: string, requested: string[], elements: Map<string, AdsoElementInfo>, adsoUpper: string): void {
+  if (requested.length > 0 && !canCarryKeys(xml)) {
+    const type = adsoTypeCandidates(rootTagOf(xml))[0];
+    throw new Error(
+      `aDSO ${adsoUpper} is of type "${type}" and has no key definition: ` +
+      (rootFlagOf(xml, 'cubeDeltaOnly')
+        ? 'a data mart treats every characteristic as key.'
+        : 'an aDSO without active data has no active table to key.') +
+      ' Change the type with action "update_settings" first.',
+    );
+  }
+  const missing = requested.filter((f) => !elements.has(f));
+  if (missing.length > 0) {
+    throw new Error(`aDSO ${adsoUpper} has no field ${missing.join(', ')}. Fields: ${[...elements.keys()].join(', ') || '(none)'}.`);
+  }
+  const refused = requested
+    .map((f) => [f, keyObstacle(elements.get(f)!)] as const)
+    .filter(([, why]) => why !== undefined);
+  if (refused.length > 0) {
+    throw new Error(`Not allowed as key field: ${refused.map(([f, why]) => `${f} (${why})`).join('; ')}.`);
+  }
+}
+
+/** A compounded characteristic brings its compounding parents into the key, right behind it. */
+function withCompoundParents(
+  requested: string[],
+  elements: Map<string, AdsoElementInfo>,
+): { normalized: string[]; addedParents: string[] } {
+  const normalized: string[] = [];
+  const addedParents: string[] = [];
+  for (const field of requested) {
+    if (!normalized.includes(field)) normalized.push(field);
+    for (const parent of elements.get(field)!.compoundParents) {
+      if (normalized.includes(parent) || !elements.has(parent)) continue;
+      normalized.splice(normalized.indexOf(field) + 1, 0, parent);
+      if (!requested.includes(parent)) addedParents.push(parent);
+    }
+  }
+  return { normalized, addedParents };
+}
+
+function dropValidityOutsideKey(xml: string, keyFields: string[]): { xml: string; removed: string[] } {
+  let out = xml;
+  const removed: string[] = [];
+  for (const m of [...out.matchAll(/<validityElements>([^<]*)<\/validityElements>/g)]) {
+    const field = refName(m[1]);
+    if (keyFields.includes(field)) continue;
+    out = out.replace(new RegExp(`[ \\t]*<validityElements>\\s*#\\/\\/\\/${field}\\s*<\\/validityElements>\\n?`), '');
+    removed.push(field);
+  }
+  return { xml: out, removed };
+}
+
+function insertKeyBlock(xml: string, keyFields: string[]): string {
+  if (keyFields.length === 0) return xml;
+  const keyBlock = keyFields.map((f) => `  <keyElement>#///${f}</keyElement>`).join('\n') + '\n';
+  // Insert before <tlogoProperties>; fall back to before </adso:dataStore>
+  if (xml.includes('<tlogoProperties')) {
+    return xml.replace('<tlogoProperties', keyBlock + '  <tlogoProperties');
+  }
+  return xml.replace('</adso:dataStore>', keyBlock + '</adso:dataStore>');
+}
+
+function manageKeysMessage(
+  adsoUpper: string,
+  addedParents: string[],
+  removedPartitionField: string | undefined,
+  removedValidity: string[],
+): string {
+  return (
+    `aDSO ${adsoUpper} key fields updated. Call bw_activate to activate.` +
+    (addedParents.length
+      ? ` Added ${addedParents.join(', ')} to the key: a compounded characteristic in the key needs its compounding parents there too.`
+      : '') +
+    (removedPartitionField !== undefined
+      ? ` The partitioning on ${removedPartitionField} was removed, because the field is no longer part of the key.`
+      : '') +
+    (removedValidity.length ? ` Removed ${removedValidity.join(', ')} from the validity fields.` : '')
+  );
+}
+
 /**
  * bw_update_adso action "manage_keys" — replace the complete <keyElement> list.
  *
@@ -978,37 +1184,8 @@ export async function bwUpdateAdsoManageKeys(
   // stores a key entry for a field that does not exist and reports the rest only at activation.
   const requested = [...new Set(keyFields.map((f) => f.trim().toUpperCase()).filter(Boolean))];
   const elements = new Map(adsoElements(xml).map((el) => [el.name, el]));
-  if (requested.length > 0 && !canCarryKeys(xml)) {
-    const type = adsoTypeCandidates(rootTagOf(xml))[0];
-    throw new Error(
-      `aDSO ${adsoUpper} is of type "${type}" and has no key definition: ` +
-      (rootFlagOf(xml, 'cubeDeltaOnly')
-        ? 'a data mart treats every characteristic as key.'
-        : 'an aDSO without active data has no active table to key.') +
-      ' Change the type with action "update_settings" first.',
-    );
-  }
-  const missing = requested.filter((f) => !elements.has(f));
-  if (missing.length > 0) {
-    throw new Error(`aDSO ${adsoUpper} has no field ${missing.join(', ')}. Fields: ${[...elements.keys()].join(', ') || '(none)'}.`);
-  }
-  const refused = requested
-    .map((f) => [f, keyObstacle(elements.get(f)!)] as const)
-    .filter(([, why]) => why !== undefined);
-  if (refused.length > 0) {
-    throw new Error(`Not allowed as key field: ${refused.map(([f, why]) => `${f} (${why})`).join('; ')}.`);
-  }
-  // A compounded characteristic brings its compounding parents into the key, right behind it.
-  const normalized: string[] = [];
-  const addedParents: string[] = [];
-  for (const field of requested) {
-    if (!normalized.includes(field)) normalized.push(field);
-    for (const parent of elements.get(field)!.compoundParents) {
-      if (normalized.includes(parent) || !elements.has(parent)) continue;
-      normalized.splice(normalized.indexOf(field) + 1, 0, parent);
-      if (!requested.includes(parent)) addedParents.push(parent);
-    }
-  }
+  assertKeyFieldsAllowed(xml, requested, elements, adsoUpper);
+  const { normalized, addedParents } = withCompoundParents(requested, elements);
   if (normalized.length > MAX_KEY_FIELDS) {
     throw new Error(`A key holds at most ${MAX_KEY_FIELDS} fields; ${normalized.length} were requested.`);
   }
@@ -1022,24 +1199,12 @@ export async function bwUpdateAdsoManageKeys(
     partitionField !== undefined && !rootFlagOf(xml, 'cubeDeltaOnly') && !normalized.includes(partitionField);
   if (removedPartitioning) xml = clearPartitioning(xml);
   // Validity fields of a non-cumulative aDSO are key fields.
-  const removedValidity: string[] = [];
-  for (const m of [...xml.matchAll(/<validityElements>([^<]*)<\/validityElements>/g)]) {
-    const field = refName(m[1]);
-    if (normalized.includes(field)) continue;
-    xml = xml.replace(new RegExp(`[ \\t]*<validityElements>\\s*#\\/\\/\\/${field}\\s*<\\/validityElements>\\n?`), '');
-    removedValidity.push(field);
-  }
+  const validity = dropValidityOutsideKey(xml, normalized);
+  xml = validity.xml;
+  const removedValidity = validity.removed;
 
   // 4. Build new <keyElement> block
-  if (normalized.length > 0) {
-    const keyBlock = normalized.map((f) => `  <keyElement>#///${f}</keyElement>`).join('\n') + '\n';
-    // Insert before <tlogoProperties>; fall back to before </adso:dataStore>
-    if (xml.includes('<tlogoProperties')) {
-      xml = xml.replace('<tlogoProperties', keyBlock + '  <tlogoProperties');
-    } else {
-      xml = xml.replace('</adso:dataStore>', keyBlock + '</adso:dataStore>');
-    }
-  }
+  xml = insertKeyBlock(xml, normalized);
 
   // 5. Lock → PUT
   const lockHandle = await client.lock('adso', adsoName);
@@ -1052,15 +1217,7 @@ export async function bwUpdateAdsoManageKeys(
 
   return JSON.stringify({
     success: true,
-    message:
-      `aDSO ${adsoUpper} key fields updated. Call bw_activate to activate.` +
-      (addedParents.length
-        ? ` Added ${addedParents.join(', ')} to the key: a compounded characteristic in the key needs its compounding parents there too.`
-        : '') +
-      (removedPartitioning
-        ? ` The partitioning on ${partitionField} was removed, because the field is no longer part of the key.`
-        : '') +
-      (removedValidity.length ? ` Removed ${removedValidity.join(', ')} from the validity fields.` : ''),
+    message: manageKeysMessage(adsoUpper, addedParents, removedPartitioning ? partitionField : undefined, removedValidity),
     lock_handle: lockHandle,
     adso_name: adsoUpper,
     object_type: 'adso',
@@ -1210,6 +1367,121 @@ async function convertPartitionBounds(
   }
   return external;
 }
+/** The field the partitioning goes on, checked against the rules of the partitioning dialog. */
+function partitioningFieldElement(xml: string, spec: PartitionSpec, field: string, adsoUpper: string): AdsoElementInfo {
+  const ranges = spec.ranges ?? [];
+  if (spec.dynamic && ranges.length > 0) {
+    throw new Error('Pass either ranges (static partitioning) or dynamic: true, not both.');
+  }
+  if (isWriteOptimized(xml)) {
+    throw new Error(
+      `aDSO ${adsoUpper} is of type "staging_inbound_only" and has no active table to partition. ` +
+      'Change the type with action "update_settings" first.',
+    );
+  }
+  const el = adsoElements(xml).find((e) => e.name === field);
+  if (!el) throw new Error(`aDSO ${adsoUpper} has no field ${field}.`);
+  const obstacle = keyObstacle(el);
+  if (obstacle) throw new Error(`${field} cannot carry the partitioning: ${obstacle}.`);
+  const cube = rootFlagOf(xml, 'cubeDeltaOnly');
+  if (!cube && !keyFieldsOf(xml).includes(field)) {
+    throw new Error(
+      `${field} is not a key field of aDSO ${adsoUpper}; the partitioning field must be part of the key ` +
+      `(key: ${keyFieldsOf(xml).join(', ') || 'none'}). Add it with action "manage_keys" first.`,
+    );
+  }
+  return el;
+}
+
+async function dynamicGranularity(
+  xml: string,
+  el: AdsoElementInfo,
+  field: string,
+  spec: PartitionSpec,
+  adsoName: string,
+): Promise<string> {
+  if (rootFlagOf(xml, 'directUpdate')) {
+    throw new Error('Dynamic partitioning is not available for an aDSO with direct update; pass ranges instead.');
+  }
+  if (!(await readAdsoConfiguration(adsoName))['dynamicPartitioning']) {
+    throw new Error('This system does not offer dynamic partitioning for the aDSO; pass ranges instead.');
+  }
+  const elementXml = xml.match(new RegExp(`<element\\b[^>]*\\bname="${field}"[^>]*>`))?.[0] ?? '';
+  const offered = dynamicGranularities(el, elementXml);
+  if (offered.length === 0) {
+    throw new Error(
+      `${field} cannot carry dynamic partitioning: it needs a time characteristic (calendar or fiscal) ` +
+      'or a field of type DATS. Pass ranges for static partitioning instead.',
+    );
+  }
+  const granularity = spec.granularity?.trim().toUpperCase() ?? DEFAULT_GRANULARITY[offered[0]];
+  if (!offered.includes(granularity)) {
+    throw new Error(`Granularity "${granularity}" is not offered for ${field}. Offered: ${offered.join(', ')}.`);
+  }
+  return granularity;
+}
+
+async function staticPartitionRanges(
+  client: BwClient,
+  xml: string,
+  el: AdsoElementInfo,
+  field: string,
+  ranges: Array<{ low: string; high: string }>,
+): Promise<Array<{ low: string; high: string }>> {
+  ranges.forEach((r, i) => {
+    if (r.low === undefined || r.high === undefined || String(r.low) === '' || String(r.high) === '') {
+      throw new Error(`Partition ${i + 1} needs both a lower and an upper bound.`);
+    }
+  });
+  const inline = xml.match(new RegExp(`<element\\b[^>]*\\bname="${field}"[^>]*>[\\s\\S]*?<inlineType\\b[^>]*`))?.[0]
+    .match(/<inlineType\b[^>]*$/)?.[0] ?? '';
+  return (await convertPartitionBounds(client, el, inline, ranges)) ?? ranges;
+}
+
+function writePartitioning(
+  xml: string,
+  field: string | undefined,
+  spec: PartitionSpec,
+  ranges: Array<{ low: string; high: string }>,
+  granularity: string | undefined,
+): string {
+  const criteria = spec.dynamic
+    ? [`  <partitioningCriteria field="#///${field}" partitionNumber="1" rangeLow="" rangeHigh=""/>`]
+    : ranges.map((r, i) =>
+        `  <partitioningCriteria field="#///${field}" partitionNumber="${i + 1}"` +
+        ` rangeLow="${escapeXmlAttr(String(r.low))}" rangeHigh="${escapeXmlAttr(String(r.high))}"/>`);
+  let out = xml.replace('</adso:dataStore>', `${criteria.join('\n')}\n</adso:dataStore>`);
+  if (spec.dynamic) {
+    out = setRootAttr(out, 'dynamicPartitions', 'true');
+    out = setRootAttr(out, 'dynamicPartitionGranularity', granularity!);
+  }
+  return out;
+}
+
+function partitionResult(
+  adsoUpper: string,
+  lockHandle: string,
+  remove: boolean,
+  spec: PartitionSpec,
+  field: string | undefined,
+  granularity: string | undefined,
+  partitionCount: number,
+): string {
+  return JSON.stringify({
+    success: true,
+    message: remove
+      ? `Partitioning removed from aDSO ${adsoUpper}. Call bw_activate to activate.`
+      : spec.dynamic
+        ? `aDSO ${adsoUpper} is partitioned dynamically on ${field} (granularity ${granularity}). Call bw_activate to activate.`
+        : `aDSO ${adsoUpper} has ${partitionCount} partition(s) on ${field}. Call bw_activate to activate.`,
+    lock_handle: lockHandle,
+    adso_name: adsoUpper,
+    object_type: 'adso',
+    ...(remove ? {} : { partition_field: field, partitions: spec.dynamic ? 'dynamic' : partitionCount }),
+    ...(granularity ? { granularity } : {}),
+  });
+}
+
 /**
  * bw_update_adso action "manage_partitions" — replace the partitioning of the active table.
  *
@@ -1236,54 +1508,11 @@ export async function bwUpdateAdsoPartitions(
 
   if (!remove) {
     if (!field) throw new Error('partitioning.field is required: the field the partitions are defined on.');
-    if (spec.dynamic && ranges.length > 0) {
-      throw new Error('Pass either ranges (static partitioning) or dynamic: true, not both.');
-    }
-    if (isWriteOptimized(xml)) {
-      throw new Error(
-        `aDSO ${adsoUpper} is of type "staging_inbound_only" and has no active table to partition. ` +
-        'Change the type with action "update_settings" first.',
-      );
-    }
-    const el = adsoElements(xml).find((e) => e.name === field);
-    if (!el) throw new Error(`aDSO ${adsoUpper} has no field ${field}.`);
-    const obstacle = keyObstacle(el);
-    if (obstacle) throw new Error(`${field} cannot carry the partitioning: ${obstacle}.`);
-    const cube = rootFlagOf(xml, 'cubeDeltaOnly');
-    if (!cube && !keyFieldsOf(xml).includes(field)) {
-      throw new Error(
-        `${field} is not a key field of aDSO ${adsoUpper}; the partitioning field must be part of the key ` +
-        `(key: ${keyFieldsOf(xml).join(', ') || 'none'}). Add it with action "manage_keys" first.`,
-      );
-    }
+    const el = partitioningFieldElement(xml, spec, field, adsoUpper);
     if (spec.dynamic) {
-      if (rootFlagOf(xml, 'directUpdate')) {
-        throw new Error('Dynamic partitioning is not available for an aDSO with direct update; pass ranges instead.');
-      }
-      if (!(await readAdsoConfiguration(adsoName))['dynamicPartitioning']) {
-        throw new Error('This system does not offer dynamic partitioning for the aDSO; pass ranges instead.');
-      }
-      const elementXml = xml.match(new RegExp(`<element\\b[^>]*\\bname="${field}"[^>]*>`))?.[0] ?? '';
-      const offered = dynamicGranularities(el, elementXml);
-      if (offered.length === 0) {
-        throw new Error(
-          `${field} cannot carry dynamic partitioning: it needs a time characteristic (calendar or fiscal) ` +
-          'or a field of type DATS. Pass ranges for static partitioning instead.',
-        );
-      }
-      granularity = spec.granularity?.trim().toUpperCase() ?? DEFAULT_GRANULARITY[offered[0]];
-      if (!offered.includes(granularity)) {
-        throw new Error(`Granularity "${granularity}" is not offered for ${field}. Offered: ${offered.join(', ')}.`);
-      }
+      granularity = await dynamicGranularity(xml, el, field, spec, adsoName);
     } else {
-      ranges.forEach((r, i) => {
-        if (r.low === undefined || r.high === undefined || String(r.low) === '' || String(r.high) === '') {
-          throw new Error(`Partition ${i + 1} needs both a lower and an upper bound.`);
-        }
-      });
-      const inline = xml.match(new RegExp(`<element\\b[^>]*\\bname="${field}"[^>]*>[\\s\\S]*?<inlineType\\b[^>]*`))?.[0]
-        .match(/<inlineType\b[^>]*$/)?.[0] ?? '';
-      ranges = (await convertPartitionBounds(client, el, inline, ranges)) ?? ranges;
+      ranges = await staticPartitionRanges(client, xml, el, field, ranges);
     }
   }
 
@@ -1292,18 +1521,7 @@ export async function bwUpdateAdsoPartitions(
     return JSON.stringify({ success: false, message: `aDSO ${adsoUpper} is not partitioned. No changes made.` });
   }
   xml = clearPartitioning(xml);
-  if (!remove) {
-    const criteria = spec.dynamic
-      ? [`  <partitioningCriteria field="#///${field}" partitionNumber="1" rangeLow="" rangeHigh=""/>`]
-      : ranges.map((r, i) =>
-          `  <partitioningCriteria field="#///${field}" partitionNumber="${i + 1}"` +
-          ` rangeLow="${escapeXmlAttr(String(r.low))}" rangeHigh="${escapeXmlAttr(String(r.high))}"/>`);
-    xml = xml.replace('</adso:dataStore>', `${criteria.join('\n')}\n</adso:dataStore>`);
-    if (spec.dynamic) {
-      xml = setRootAttr(xml, 'dynamicPartitions', 'true');
-      xml = setRootAttr(xml, 'dynamicPartitionGranularity', granularity!);
-    }
-  }
+  if (!remove) xml = writePartitioning(xml, field, spec, ranges, granularity);
 
   const lockHandle = await client.lock('adso', adsoName);
   try {
@@ -1313,19 +1531,7 @@ export async function bwUpdateAdsoPartitions(
     throw err;
   }
 
-  return JSON.stringify({
-    success: true,
-    message: remove
-      ? `Partitioning removed from aDSO ${adsoUpper}. Call bw_activate to activate.`
-      : spec.dynamic
-        ? `aDSO ${adsoUpper} is partitioned dynamically on ${field} (granularity ${granularity}). Call bw_activate to activate.`
-        : `aDSO ${adsoUpper} has ${partitionCount} partition(s) on ${field}. Call bw_activate to activate.`,
-    lock_handle: lockHandle,
-    adso_name: adsoUpper,
-    object_type: 'adso',
-    ...(remove ? {} : { partition_field: field, partitions: spec.dynamic ? 'dynamic' : partitionCount }),
-    ...(granularity ? { granularity } : {}),
-  });
+  return partitionResult(adsoUpper, lockHandle, remove, spec, field, granularity, partitionCount);
 }
 
 export interface FieldProperties {
@@ -1344,6 +1550,148 @@ export interface FieldProperties {
   /** Field group to move the field into; must be one the aDSO declares. */
   dimension?: string;
   transport?: string;
+}
+
+/** The field being changed by bwUpdateAdsoFieldProperties and the document it sits in. */
+interface FieldEdit {
+  fullXml: string;
+  nameUpper: string;
+  adsoUpper: string;
+  isInfoObject: boolean;
+  info?: AdsoElementInfo;
+}
+
+function replaceElementAttr(elem: string, attr: string, value: string): string {
+  if (new RegExp(`\\b${attr}="[^"]*"`).test(elem)) {
+    return elem.replace(new RegExp(`\\b${attr}="[^"]*"`), `${attr}="${value}"`);
+  }
+  // Inject before the first > of the opening tag (may span lines)
+  return elem.replace(/(<element\b(?:[^>]|\n)*?)(\s*>)/, `$1 ${attr}="${value}"$2`);
+}
+
+function replaceElementDescriptions(elem: string, desc: string): string {
+  if (/<descriptions[^>]*\/>/.test(elem)) {
+    return elem.replace(/<descriptions[^>]*\/>/, desc);
+  }
+  if (/<descriptions>/.test(elem)) {
+    return elem.replace(/<descriptions>[\s\S]*?<\/descriptions>/, desc);
+  }
+  // <localProperties> exists but has no <descriptions> yet — inject inside
+  return elem.replace(/(<localProperties[^>]*>)/, `$1\n    ${desc}`);
+}
+
+async function applySidDeterminationMode(
+  elem: string,
+  mode: NonNullable<FieldProperties['sidDeterminationMode']>,
+  field: FieldEdit,
+  notes: string[],
+): Promise<string> {
+  const { fullXml, nameUpper, adsoUpper, info } = field;
+  if (!field.isInfoObject) {
+    throw new Error(`${nameUpper} is a plain field; SID determination applies to InfoObject fields only.`);
+  }
+  // The modes offered depend on the InfoObject and on the aDSO type; a mode outside the
+  // list is accepted on save and fails the activation.
+  const facts = await readInfoObjectFacts(createClientFromEnv(), info?.infoObjectName ?? nameUpper);
+  const allowed = allowedSidModes(
+    { ...facts, objectType: info?.objectType ?? facts.objectType, compounded: (info?.compoundParents.length ?? 0) > 0 || facts.compounded },
+    sidContextOf(fullXml),
+  );
+  if (allowed.length > 0 && !allowed.includes(mode)) {
+    throw new Error(
+      `sid_determination_mode "${mode}" is not offered for ${nameUpper} ` +
+      `in aDSO ${adsoUpper}. Offered: ${allowed.join(', ')}.`,
+    );
+  }
+  const out = replaceElementAttr(elem, 'sidDeterminationMode', mode);
+  // Compounding: a child either materializes its SIDs or determines them no earlier than its parent.
+  const rank: Record<string, number> = { N: 0, R: 1, S: 2, M: 3 };
+  const others = adsoElements(fullXml);
+  const clashes = [
+    ...others.filter((el) => info?.compoundParents.includes(el.name) && mode !== 'M' && rank[mode] > rank[el.sidMode ?? 'N']),
+    ...others.filter((el) => el.compoundParents.includes(nameUpper) && el.sidMode !== 'M' && rank[el.sidMode ?? 'N'] > rank[mode]),
+  ].map((el) => `${el.name} (${el.sidMode})`);
+  if (clashes.length) {
+    notes.push(`SID determination "${mode}" does not fit the compounded fields ${clashes.join(', ')}: a compounded field needs "M" or a mode no higher than its compounding parent.`);
+  }
+  return out;
+}
+
+function applyAggregationBehavior(
+  elem: string,
+  behavior: NonNullable<FieldProperties['aggregationBehavior']>,
+  field: FieldEdit,
+  notes: string[],
+): string {
+  const { fullXml, nameUpper, adsoUpper } = field;
+  const aggregates = behavior !== 'NONE';
+  if (aggregates && keyFieldsOf(fullXml).includes(nameUpper)) {
+    throw new Error(
+      `${nameUpper} is a key field of aDSO ${adsoUpper}; a key field cannot aggregate. ` +
+      'Take it out of the key with action "manage_keys" first.',
+    );
+  }
+  if (aggregates && partitionFieldOf(fullXml) === nameUpper) {
+    throw new Error(
+      `${nameUpper} carries the partitioning of aDSO ${adsoUpper}; the partitioning field cannot aggregate. ` +
+      'Remove the partitioning with action "manage_partitions" first.',
+    );
+  }
+  let out = replaceElementAttr(elem, 'aggregationBehavior', behavior);
+  // An aggregating field has no conversion routine.
+  if (aggregates && !field.isInfoObject && /\bconversionRoutine="[^"]+"/.test(out.slice(0, out.indexOf('>')))) {
+    const routine = out.match(/\bconversionRoutine="([^"]*)"/)?.[1];
+    out = out.replace(/\s+conversionRoutine="[^"]*"/, '');
+    notes.push(`Conversion routine ${routine} removed: an aggregating field has none.`);
+  }
+  return out;
+}
+
+const FIXED_VALUE_PATTERNS: Record<'fixedCurrency' | 'fixedUnit', { line: RegExp; element: RegExp }> = {
+  fixedCurrency: { line: /[ \t]*<fixedCurrency>[^<]*<\/fixedCurrency>\n?/, element: /<fixedCurrency>[^<]*<\/fixedCurrency>/ },
+  fixedUnit: { line: /[ \t]*<fixedUnit>[^<]*<\/fixedUnit>\n?/, element: /<fixedUnit>[^<]*<\/fixedUnit>/ },
+};
+
+function applyFixedValue(elem: string, tag: 'fixedCurrency' | 'fixedUnit', value: string | null): string {
+  if (value === null) {
+    return elem.replace(FIXED_VALUE_PATTERNS[tag].line, '');
+  }
+  if (elem.includes(`<${tag}>`)) {
+    return elem.replace(FIXED_VALUE_PATTERNS[tag].element, `<${tag}>${value}</${tag}>`);
+  }
+  return elem.replace(/(<inlineType[^>]*\/>)/, `$1\n  <${tag}>${value}</${tag}>`);
+}
+
+function applyUnitCurrencyField(elem: string, unitCurrencyField: string | null): string {
+  // Always drop any existing reference and fixed value first — they are mutually exclusive.
+  let out = elem.replace(/[ \t]*<unitCurrencyElement>[^<]*<\/unitCurrencyElement>\n?/, '');
+  // Removal only — dynamic unit/currency without a field is invalid; the caller must
+  // then set a fixed value or another reference before activation.
+  if (unitCurrencyField === null) return out;
+  const refField = unitCurrencyField.trim().toUpperCase();
+  // Field reference excludes a fixed value — remove any fixedUnit/fixedCurrency.
+  out = out.replace(/[ \t]*<fixedUnit>[^<]*<\/fixedUnit>\n?/, '');
+  out = out.replace(/[ \t]*<fixedCurrency>[^<]*<\/fixedCurrency>\n?/, '');
+  // aDSO-level reference path is #///FIELD (segment-qualified only inside transformations).
+  return out.replace(/(<inlineType[^>]*\/>)/, `$1\n  <unitCurrencyElement>#///${refField}</unitCurrencyElement>`);
+}
+
+/** Descriptions, fixed unit or currency and the unit/currency field reference. */
+function applyTextAndUnitProperties(elem: string, properties: FieldProperties): string {
+  let out = elem;
+  if (properties.localDescription !== undefined) {
+    const desc = properties.localDescription === null
+      ? '<descriptions/>'
+      : `<descriptions label="${escapeXmlAttr(properties.localDescription)}"/>`;
+    out = replaceElementDescriptions(out, desc);
+  }
+  if (properties.description !== undefined) {
+    out = replaceElementDescriptions(out, `<descriptions label="${escapeXmlAttr(properties.description)}"/>`);
+  }
+  if (properties.fixedCurrency !== undefined) out = applyFixedValue(out, 'fixedCurrency', properties.fixedCurrency);
+  if (properties.fixedUnit !== undefined) out = applyFixedValue(out, 'fixedUnit', properties.fixedUnit);
+  if (properties.unitCurrencyField !== undefined) out = applyUnitCurrencyField(out, properties.unitCurrencyField);
+  return out;
 }
 
 /**
@@ -1384,135 +1732,23 @@ export async function bwUpdateAdsoFieldProperties(
   const isInfoObject = /\binfoObjectName="/.test(match[0]);
   let elem = match[0];
 
-  // ── Attribute helpers ────────────────────────────────────────────────────
-  function replaceAttr(attr: string, value: string): void {
-    if (new RegExp(`\\b${attr}="[^"]*"`).test(elem)) {
-      elem = elem.replace(new RegExp(`\\b${attr}="[^"]*"`), `${attr}="${value}"`);
-    } else {
-      // Inject before the first > of the opening tag (may span lines)
-      elem = elem.replace(/(<element\b(?:[^>]|\n)*?)(\s*>)/, `$1 ${attr}="${value}"$2`);
-    }
-  }
-
-  function replaceDescriptions(desc: string): void {
-    if (/<descriptions[^>]*\/>/.test(elem)) {
-      elem = elem.replace(/<descriptions[^>]*\/>/, desc);
-    } else if (/<descriptions>/.test(elem)) {
-      elem = elem.replace(/<descriptions>[\s\S]*?<\/descriptions>/, desc);
-    } else {
-      // <localProperties> exists but has no <descriptions> yet — inject inside
-      elem = elem.replace(/(<localProperties[^>]*>)/, `$1\n    ${desc}`);
-    }
-  }
-
   // ── Apply properties ──────────────────────────────────────────────────────
-  const info = adsoElements(fullXml).find((el) => el.name === nameUpper);
+  const field: FieldEdit = {
+    fullXml, nameUpper, adsoUpper, isInfoObject,
+    info: adsoElements(fullXml).find((el) => el.name === nameUpper),
+  };
   const notes: string[] = [];
 
   if (properties.dimension !== undefined) {
-    replaceAttr('dimension', resolveFieldGroup(fullXml, properties.dimension, adsoUpper));
+    elem = replaceElementAttr(elem, 'dimension', resolveFieldGroup(fullXml, properties.dimension, adsoUpper));
   }
-
   if (properties.sidDeterminationMode !== undefined) {
-    if (!isInfoObject) {
-      throw new Error(`${nameUpper} is a plain field; SID determination applies to InfoObject fields only.`);
-    }
-    // The modes offered depend on the InfoObject and on the aDSO type; a mode outside the
-    // list is accepted on save and fails the activation.
-    const facts = await readInfoObjectFacts(createClientFromEnv(), info?.infoObjectName ?? nameUpper);
-    const allowed = allowedSidModes(
-      { ...facts, objectType: info?.objectType ?? facts.objectType, compounded: (info?.compoundParents.length ?? 0) > 0 || facts.compounded },
-      sidContextOf(fullXml),
-    );
-    if (allowed.length > 0 && !allowed.includes(properties.sidDeterminationMode)) {
-      throw new Error(
-        `sid_determination_mode "${properties.sidDeterminationMode}" is not offered for ${nameUpper} ` +
-        `in aDSO ${adsoUpper}. Offered: ${allowed.join(', ')}.`,
-      );
-    }
-    replaceAttr('sidDeterminationMode', properties.sidDeterminationMode);
-    // Compounding: a child either materializes its SIDs or determines them no earlier than its parent.
-    const rank: Record<string, number> = { N: 0, R: 1, S: 2, M: 3 };
-    const others = adsoElements(fullXml);
-    const mode = properties.sidDeterminationMode;
-    const clashes = [
-      ...others.filter((el) => info?.compoundParents.includes(el.name) && mode !== 'M' && rank[mode] > rank[el.sidMode ?? 'N']),
-      ...others.filter((el) => el.compoundParents.includes(nameUpper) && el.sidMode !== 'M' && rank[el.sidMode ?? 'N'] > rank[mode]),
-    ].map((el) => `${el.name} (${el.sidMode})`);
-    if (clashes.length) {
-      notes.push(`SID determination "${mode}" does not fit the compounded fields ${clashes.join(', ')}: a compounded field needs "M" or a mode no higher than its compounding parent.`);
-    }
+    elem = await applySidDeterminationMode(elem, properties.sidDeterminationMode, field, notes);
   }
-
   if (properties.aggregationBehavior !== undefined) {
-    const aggregates = properties.aggregationBehavior !== 'NONE';
-    if (aggregates && keyFieldsOf(fullXml).includes(nameUpper)) {
-      throw new Error(
-        `${nameUpper} is a key field of aDSO ${adsoUpper}; a key field cannot aggregate. ` +
-        'Take it out of the key with action "manage_keys" first.',
-      );
-    }
-    if (aggregates && partitionFieldOf(fullXml) === nameUpper) {
-      throw new Error(
-        `${nameUpper} carries the partitioning of aDSO ${adsoUpper}; the partitioning field cannot aggregate. ` +
-        'Remove the partitioning with action "manage_partitions" first.',
-      );
-    }
-    replaceAttr('aggregationBehavior', properties.aggregationBehavior);
-    // An aggregating field has no conversion routine.
-    if (aggregates && !isInfoObject && /\bconversionRoutine="[^"]+"/.test(elem.slice(0, elem.indexOf('>')))) {
-      const routine = elem.match(/\bconversionRoutine="([^"]*)"/)?.[1];
-      elem = elem.replace(/\s+conversionRoutine="[^"]*"/, '');
-      notes.push(`Conversion routine ${routine} removed: an aggregating field has none.`);
-    }
+    elem = applyAggregationBehavior(elem, properties.aggregationBehavior, field, notes);
   }
-
-  if (properties.localDescription !== undefined) {
-    const desc = properties.localDescription === null
-      ? '<descriptions/>'
-      : `<descriptions label="${escapeXmlAttr(properties.localDescription)}"/>`;
-    replaceDescriptions(desc);
-  }
-
-  if (properties.description !== undefined) {
-    replaceDescriptions(`<descriptions label="${escapeXmlAttr(properties.description)}"/>`);
-  }
-
-  if (properties.fixedCurrency !== undefined) {
-    if (properties.fixedCurrency === null) {
-      elem = elem.replace(/[ \t]*<fixedCurrency>[^<]*<\/fixedCurrency>\n?/, '');
-    } else if (/<fixedCurrency>/.test(elem)) {
-      elem = elem.replace(/<fixedCurrency>[^<]*<\/fixedCurrency>/, `<fixedCurrency>${properties.fixedCurrency}</fixedCurrency>`);
-    } else {
-      elem = elem.replace(/(<inlineType[^>]*\/>)/, `$1\n  <fixedCurrency>${properties.fixedCurrency}</fixedCurrency>`);
-    }
-  }
-
-  if (properties.fixedUnit !== undefined) {
-    if (properties.fixedUnit === null) {
-      elem = elem.replace(/[ \t]*<fixedUnit>[^<]*<\/fixedUnit>\n?/, '');
-    } else if (/<fixedUnit>/.test(elem)) {
-      elem = elem.replace(/<fixedUnit>[^<]*<\/fixedUnit>/, `<fixedUnit>${properties.fixedUnit}</fixedUnit>`);
-    } else {
-      elem = elem.replace(/(<inlineType[^>]*\/>)/, `$1\n  <fixedUnit>${properties.fixedUnit}</fixedUnit>`);
-    }
-  }
-
-  if (properties.unitCurrencyField !== undefined) {
-    // Always drop any existing reference and fixed value first — they are mutually exclusive.
-    elem = elem.replace(/[ \t]*<unitCurrencyElement>[^<]*<\/unitCurrencyElement>\n?/, '');
-    if (properties.unitCurrencyField === null) {
-      // Removal only — dynamic unit/currency without a field is invalid; the caller must
-      // then set a fixed value or another reference before activation.
-    } else {
-      const refField = properties.unitCurrencyField.trim().toUpperCase();
-      // Field reference excludes a fixed value — remove any fixedUnit/fixedCurrency.
-      elem = elem.replace(/[ \t]*<fixedUnit>[^<]*<\/fixedUnit>\n?/, '');
-      elem = elem.replace(/[ \t]*<fixedCurrency>[^<]*<\/fixedCurrency>\n?/, '');
-      // aDSO-level reference path is #///FIELD (segment-qualified only inside transformations).
-      elem = elem.replace(/(<inlineType[^>]*\/>)/, `$1\n  <unitCurrencyElement>#///${refField}</unitCurrencyElement>`);
-    }
-  }
+  elem = applyTextAndUnitProperties(elem, properties);
 
   // 4. Splice modified element back into full XML
   const updatedXml =
@@ -1610,46 +1846,67 @@ const SEMANTIC_TYPE: Record<string, string> = {
   'QUAN': 'quantity',
 };
 
+function fixedLengthDimensions(fixedDims: [number, number, number]): string[] {
+  // Fixed-length types: always use lookup values, ignore user input
+  const attrs = [`length="${fixedDims[0]}"`];
+  if (fixedDims[1] !== 0) attrs.push(`precision="${fixedDims[1]}"`);
+  // scale omitted (always 0)
+  return attrs;
+}
+
+function amountDimensions(field: FieldDef): string[] {
+  // CURR/QUAN: XML precision = total digits, XML scale = decimal places (length always 0).
+  // Users pass `scale` = decimal places (required, > 0 — BW rejects a currency/quantity with
+  // scale 0). `precision` (with scale) = total digits, default 17 (BW standard amount/quantity
+  // length). For backward compatibility a lone `precision` is still read as the decimal count.
+  const decimalPlaces = field.scale ?? field.precision ?? 0;
+  const totalDigits = field.scale !== undefined ? (field.precision ?? 17) : 17;
+  return ['length="0"', `precision="${totalDigits}"`, `scale="${decimalPlaces}"`];
+}
+
+function decimalDimensions(field: FieldDef): string[] {
+  // DEC: XML length = total digits (precision param), XML precision = decimal places (scale param)
+  const attrs: string[] = [];
+  const totalDigits = field.precision ?? field.length;
+  if (totalDigits !== undefined) attrs.push(`length="${totalDigits}"`);
+  if (field.scale !== undefined) attrs.push(`precision="${field.scale}"`);
+  return attrs;
+}
+
+function decimalFloatDimensions(field: FieldDef): string[] {
+  // Decimal float: length=0, user-defined precision
+  const attrs = ['length="0"'];
+  if (field.precision !== undefined) attrs.push(`precision="${field.precision}"`);
+  return attrs;
+}
+
+function userDimensions(field: FieldDef): string[] {
+  // User-defined: CHAR, NUMC, SSTR, RAW etc.
+  const attrs: string[] = [];
+  if (field.length !== undefined) attrs.push(`length="${field.length}"`);
+  if (field.precision !== undefined) attrs.push(`precision="${field.precision}"`);
+  return attrs;
+}
+
+/** The length, precision and scale attributes of the <inlineType> of a pure field. */
+function pureFieldDimensions(apiType: string, field: FieldDef): string[] {
+  const fixedDims = FIXED_LENGTH_TYPES[apiType];
+  if (fixedDims) return fixedLengthDimensions(fixedDims);
+  if (apiType === 'CURR' || apiType === 'QUAN') return amountDimensions(field);
+  if (apiType === 'DEC') return decimalDimensions(field);
+  if (apiType === 'D16D' || apiType === 'D34D') return decimalFloatDimensions(field);
+  // No length attribute for RSTR/STRG
+  if (apiType === 'RSTR' || apiType === 'STRG') return [];
+  return userDimensions(field);
+}
+
 function buildPureFieldElement(field: FieldDef, dimension = '#///GROUP1§'): string {
   const name = field.name.trim().toUpperCase();
   const apiType = TYPE_NAME_MAP[field.dataType] ?? field.dataType;
   const isKeyfigure = KEYFIGURE_TYPES.has(apiType);
-  const fixedDims = FIXED_LENGTH_TYPES[apiType];
 
   // Build <inlineType> attributes
-  const inlineAttrs: string[] = [`name="${apiType}"`];
-
-  if (fixedDims) {
-    // Fixed-length types: always use lookup values, ignore user input
-    inlineAttrs.push(`length="${fixedDims[0]}"`);
-    if (fixedDims[1] !== 0) inlineAttrs.push(`precision="${fixedDims[1]}"`);
-    // scale omitted (always 0)
-  } else if (apiType === 'CURR' || apiType === 'QUAN') {
-    // CURR/QUAN: XML precision = total digits, XML scale = decimal places (length always 0).
-    // Users pass `scale` = decimal places (required, > 0 — BW rejects a currency/quantity with
-    // scale 0). `precision` (with scale) = total digits, default 17 (BW standard amount/quantity
-    // length). For backward compatibility a lone `precision` is still read as the decimal count.
-    const decimalPlaces = field.scale ?? field.precision ?? 0;
-    const totalDigits = field.scale !== undefined ? (field.precision ?? 17) : 17;
-    inlineAttrs.push('length="0"');
-    inlineAttrs.push(`precision="${totalDigits}"`);
-    inlineAttrs.push(`scale="${decimalPlaces}"`);
-  } else if (apiType === 'DEC') {
-    // DEC: XML length = total digits (precision param), XML precision = decimal places (scale param)
-    const totalDigits = field.precision ?? field.length;
-    if (totalDigits !== undefined) inlineAttrs.push(`length="${totalDigits}"`);
-    if (field.scale !== undefined) inlineAttrs.push(`precision="${field.scale}"`);
-  } else if (apiType === 'D16D' || apiType === 'D34D') {
-    // Decimal float: length=0, user-defined precision
-    inlineAttrs.push('length="0"');
-    if (field.precision !== undefined) inlineAttrs.push(`precision="${field.precision}"`);
-  } else if (apiType === 'RSTR' || apiType === 'STRG') {
-    // No length attribute for RSTR/STRG
-  } else {
-    // User-defined: CHAR, NUMC, SSTR, RAW etc.
-    if (field.length !== undefined) inlineAttrs.push(`length="${field.length}"`);
-    if (field.precision !== undefined) inlineAttrs.push(`precision="${field.precision}"`);
-  }
+  const inlineAttrs: string[] = [`name="${apiType}"`, ...pureFieldDimensions(apiType, field)];
 
   const semanticType = SEMANTIC_TYPE[apiType] ?? 'empty';
   inlineAttrs.push(`semanticType="${semanticType}"`);
@@ -1677,6 +1934,68 @@ function buildPureFieldElement(field: FieldDef, dimension = '#///GROUP1§'): str
     `      <descriptions label="${escapeXmlAttr(field.label)}"/>\n` +
     `    </localProperties>${semanticsLine}\n` +
     `  </element>`
+  );
+}
+
+interface AdsoShellHeader {
+  nameUpper: string;
+  label: string;
+  infoAreaUpper: string;
+  language: string;
+  writeInterface: boolean;
+}
+
+function emptyAdsoBody(h: AdsoShellHeader, adsoType: string): string {
+  const pushModeAttr = h.writeInterface ? ' pushMode="true"' : '';
+  const preset = typePresets[adsoType] ?? typePresets['standard'];
+  const typeAttrStr = Object.entries(preset).map(([k, v]) => `${k}="${v}"`).join(' ');
+  return (
+    `<?xml version="1.0" encoding="UTF-8"?>\n` +
+    `<adso:dataStore xmlns:adso="http://www.sap.com/bw/modeling/adso.ecore"` +
+    ` xmlns:adtcore="http://www.sap.com/adt/core"` +
+    ` schemaVersion="1.0" name="${h.nameUpper}" readOnly="false" ${typeAttrStr}${pushModeAttr}>\n` +
+    `  <endUserTexts label="${escapeXmlAttr(h.label)}"/>\n` +
+    `  <tlogoProperties adtcore:language="${h.language}" adtcore:name="${h.nameUpper}"` +
+    ` adtcore:type="ADSO" adtcore:masterLanguage="${h.language}">\n` +
+    `    <infoArea>${h.infoAreaUpper}</infoArea>\n` +
+    `  </tlogoProperties>\n` +
+    `  <dimension name="GROUP1">\n` +
+    `    <descriptions/>\n` +
+    `  </dimension>\n` +
+    `</adso:dataStore>`
+  );
+}
+
+function templateElementXml(templateName: string | undefined, templateType: 'ADSO' | 'RSDS', sourceSystem = ''): string {
+  if (!templateName) return '';
+  if (templateType === 'RSDS') {
+    // RSDS compound key: DataSource name + Source System name, each left-justified
+    // in a fixed 30-char field (total length 60).
+    const compoundKey =
+      templateName.toUpperCase().padEnd(30, ' ') +
+      sourceSystem.toUpperCase().padEnd(30, ' ');
+    return `\n  <template objectName="${compoundKey}" tlogo="RSDS"/>`;
+  }
+  return `\n  <template objectName="${templateName.toUpperCase()}" tlogo="ADSO"/>`;
+}
+
+function templateAdsoBody(h: AdsoShellHeader, templateElement: string): string {
+  const pushModeAttr = h.writeInterface ? ' pushMode="true"' : '';
+  return (
+    `<?xml version="1.0" encoding="UTF-8"?>\n` +
+    `<adso:dataStore xmlns:adso="http://www.sap.com/bw/modeling/adso.ecore"` +
+    ` xmlns:adtcore="http://www.sap.com/adt/core"` +
+    ` schemaVersion="1.0" name="${h.nameUpper}" readOnly="false"` +
+    ` activateData="true" writeChangelog="true"${pushModeAttr}>\n` +
+    `  <endUserTexts label="${escapeXmlAttr(h.label)}"/>\n` +
+    `  <tlogoProperties adtcore:language="${h.language}" adtcore:name="${h.nameUpper}"` +
+    ` adtcore:type="ADSO" adtcore:masterLanguage="${h.language}">\n` +
+    `    <infoArea>${h.infoAreaUpper}</infoArea>\n` +
+    `  </tlogoProperties>\n` +
+    `  <dimension name="GROUP1">\n` +
+    `    <descriptions/>\n` +
+    `  </dimension>${templateElement}\n` +
+    `</adso:dataStore>`
   );
 }
 
@@ -1725,55 +2044,10 @@ export async function bwCreateAdso(
     'parent_type': 'AREA',
   });
 
-  let body: string;
-  const pushModeAttr = writeInterface ? ' pushMode="true"' : '';
-  if (action === 'empty') {
-    const preset = typePresets[adsoType] ?? typePresets['standard'];
-    const typeAttrStr = Object.entries(preset).map(([k, v]) => `${k}="${v}"`).join(' ');
-    body =
-      `<?xml version="1.0" encoding="UTF-8"?>\n` +
-      `<adso:dataStore xmlns:adso="http://www.sap.com/bw/modeling/adso.ecore"` +
-      ` xmlns:adtcore="http://www.sap.com/adt/core"` +
-      ` schemaVersion="1.0" name="${nameUpper}" readOnly="false" ${typeAttrStr}${pushModeAttr}>\n` +
-      `  <endUserTexts label="${escapeXmlAttr(label)}"/>\n` +
-      `  <tlogoProperties adtcore:language="${language}" adtcore:name="${nameUpper}"` +
-      ` adtcore:type="ADSO" adtcore:masterLanguage="${language}">\n` +
-      `    <infoArea>${infoAreaUpper}</infoArea>\n` +
-      `  </tlogoProperties>\n` +
-      `  <dimension name="GROUP1">\n` +
-      `    <descriptions/>\n` +
-      `  </dimension>\n` +
-      `</adso:dataStore>`;
-  } else {
-    let templateElement = '';
-    if (templateName) {
-      if (templateType === 'RSDS') {
-        // RSDS compound key: DataSource name + Source System name, each left-justified
-        // in a fixed 30-char field (total length 60).
-        const compoundKey =
-          templateName.toUpperCase().padEnd(30, ' ') +
-          (sourceSystem ?? '').toUpperCase().padEnd(30, ' ');
-        templateElement = `\n  <template objectName="${compoundKey}" tlogo="RSDS"/>`;
-      } else {
-        templateElement = `\n  <template objectName="${templateName.toUpperCase()}" tlogo="ADSO"/>`;
-      }
-    }
-    body =
-      `<?xml version="1.0" encoding="UTF-8"?>\n` +
-      `<adso:dataStore xmlns:adso="http://www.sap.com/bw/modeling/adso.ecore"` +
-      ` xmlns:adtcore="http://www.sap.com/adt/core"` +
-      ` schemaVersion="1.0" name="${nameUpper}" readOnly="false"` +
-      ` activateData="true" writeChangelog="true"${pushModeAttr}>\n` +
-      `  <endUserTexts label="${escapeXmlAttr(label)}"/>\n` +
-      `  <tlogoProperties adtcore:language="${language}" adtcore:name="${nameUpper}"` +
-      ` adtcore:type="ADSO" adtcore:masterLanguage="${language}">\n` +
-      `    <infoArea>${infoAreaUpper}</infoArea>\n` +
-      `  </tlogoProperties>\n` +
-      `  <dimension name="GROUP1">\n` +
-      `    <descriptions/>\n` +
-      `  </dimension>${templateElement}\n` +
-      `</adso:dataStore>`;
-  }
+  const header = { nameUpper, label, infoAreaUpper, language, writeInterface };
+  const body = action === 'empty'
+    ? emptyAdsoBody(header, adsoType)
+    : templateAdsoBody(header, templateElementXml(templateName, templateType, sourceSystem));
 
   try {
     await client.create('adso', adsoName, lockHandle, body, {
@@ -1807,6 +2081,60 @@ export async function bwCreateAdso(
     adso_type: candidates[0],
     ...(candidates.length > 1 ? { adso_type_alternatives: candidates.slice(1) } : {}),
   });
+}
+
+function assertPureKeyField(field: FieldDef, name: string, apiType: string): void {
+  if (TYPES_INVALID_IN_KEY.has(apiType)) {
+    throw new Error(`Field ${name}: data type ${field.dataType} is not allowed in a key.`);
+  }
+  if (apiType === 'NUMC' && (field.length ?? 0) > 69) {
+    throw new Error(`Field ${name}: NUMC fields longer than 69 are not allowed in a key.`);
+  }
+  if (field.aggregationBehavior !== undefined && field.aggregationBehavior !== 'NONE') {
+    throw new Error(`Field ${name}: a key field cannot aggregate (${field.aggregationBehavior}); pass aggregation_behavior "NONE" or leave is_key out.`);
+  }
+}
+
+/** The field definition as it is written, after the checks a pure field has to pass. */
+function checkedPureField(original: FieldDef, name: string): FieldDef {
+  const apiType = TYPE_NAME_MAP[original.dataType] ?? original.dataType;
+  let field = original;
+  if (field.isKey) {
+    assertPureKeyField(field, name, apiType);
+    // A numeric type aggregates by default; in the key it must not.
+    if (KEYFIGURE_TYPES.has(apiType)) field = { ...field, aggregationBehavior: 'NONE' };
+  }
+  if (apiType === 'CURR' || apiType === 'QUAN') {
+    const decimalPlaces = field.scale ?? field.precision;
+    if (decimalPlaces === undefined || decimalPlaces <= 0) {
+      throw new Error(
+        `Field ${name}: data type ${field.dataType} requires scale > 0 (decimal places). ` +
+        `Pass e.g. scale: 2 for currency or scale: 3 for quantity.`
+      );
+    }
+  }
+  return field;
+}
+
+function insertPureFieldElements(xml: string, elementBlocks: string[]): string {
+  const insertBlock = elementBlocks.join('\n') + '\n';
+  if (xml.includes('</tlogoProperties>')) {
+    return xml.replace('</tlogoProperties>', '</tlogoProperties>\n' + insertBlock);
+  }
+  return xml.replace('</adso:dataStore>', insertBlock + '</adso:dataStore>');
+}
+
+function appendKeyElements(xml: string, keyElements: string[]): string {
+  const keyBlock = keyElements.join('\n') + '\n';
+  const existing = [...xml.matchAll(/<keyElement>[^<]*<\/keyElement>\n?/g)].pop();
+  if (existing) {
+    const at = existing.index! + existing[0].length;
+    return xml.slice(0, at) + keyBlock + xml.slice(at);
+  }
+  if (xml.includes('<tlogoProperties')) {
+    return xml.replace('<tlogoProperties', keyBlock + '  <tlogoProperties');
+  }
+  return xml.replace('</adso:dataStore>', keyBlock + '</adso:dataStore>');
 }
 
 /**
@@ -1854,30 +2182,7 @@ export async function bwUpdateAdsoAddPureField(
       skipped.push(name);
       continue;
     }
-    const apiType = TYPE_NAME_MAP[original.dataType] ?? original.dataType;
-    let field = original;
-    if (field.isKey) {
-      if (TYPES_INVALID_IN_KEY.has(apiType)) {
-        throw new Error(`Field ${name}: data type ${field.dataType} is not allowed in a key.`);
-      }
-      if (apiType === 'NUMC' && (field.length ?? 0) > 69) {
-        throw new Error(`Field ${name}: NUMC fields longer than 69 are not allowed in a key.`);
-      }
-      if (field.aggregationBehavior !== undefined && field.aggregationBehavior !== 'NONE') {
-        throw new Error(`Field ${name}: a key field cannot aggregate (${field.aggregationBehavior}); pass aggregation_behavior "NONE" or leave is_key out.`);
-      }
-      // A numeric type aggregates by default; in the key it must not.
-      if (KEYFIGURE_TYPES.has(apiType)) field = { ...field, aggregationBehavior: 'NONE' };
-    }
-    if (apiType === 'CURR' || apiType === 'QUAN') {
-      const decimalPlaces = field.scale ?? field.precision;
-      if (decimalPlaces === undefined || decimalPlaces <= 0) {
-        throw new Error(
-          `Field ${name}: data type ${field.dataType} requires scale > 0 (decimal places). ` +
-          `Pass e.g. scale: 2 for currency or scale: 3 for quantity.`
-        );
-      }
-    }
+    const field = checkedPureField(original, name);
     elementBlocks.push(buildPureFieldElement(field, groups.get(field.name)));
     if (field.isKey) {
       keyElements.push(`  <keyElement>#///${name}</keyElement>`);
@@ -1893,26 +2198,10 @@ export async function bwUpdateAdsoAddPureField(
     });
   }
 
-  const insertBlock = elementBlocks.join('\n') + '\n';
-  if (xml.includes('</tlogoProperties>')) {
-    xml = xml.replace('</tlogoProperties>', '</tlogoProperties>\n' + insertBlock);
-  } else {
-    xml = xml.replace('</adso:dataStore>', insertBlock + '</adso:dataStore>');
-  }
+  xml = insertPureFieldElements(xml, elementBlocks);
   // Key entries go behind the existing ones, never between the field elements: the server
   // refuses a document whose field elements are interrupted by another element.
-  if (keyElements.length > 0) {
-    const keyBlock = keyElements.join('\n') + '\n';
-    const existing = [...xml.matchAll(/<keyElement>[^<]*<\/keyElement>\n?/g)].pop();
-    if (existing) {
-      const at = existing.index! + existing[0].length;
-      xml = xml.slice(0, at) + keyBlock + xml.slice(at);
-    } else if (xml.includes('<tlogoProperties')) {
-      xml = xml.replace('<tlogoProperties', keyBlock + '  <tlogoProperties');
-    } else {
-      xml = xml.replace('</adso:dataStore>', keyBlock + '</adso:dataStore>');
-    }
-  }
+  if (keyElements.length > 0) xml = appendKeyElements(xml, keyElements);
 
   const lockHandle = await client.lock('adso', adsoName);
   try {
@@ -1932,6 +2221,137 @@ export async function bwUpdateAdsoAddPureField(
   };
   if (skipped.length > 0) result['skipped'] = skipped;
   return JSON.stringify(result);
+}
+
+/** The document bwUpdateAdso changes and what it reports. */
+interface AdsoFieldUpdate {
+  xml: string;
+  processed: string[];
+  skipped: string[];
+  notes: string[];
+  extra: Record<string, unknown>;
+}
+
+/**
+ * A field other fields depend on stays until they are gone: the server answers such a save
+ * with an error that names no reason.
+ */
+function removalBlockers(remaining: AdsoElementInfo[], toRemove: string[]): string[] {
+  const blockers: string[] = [];
+  for (const name of toRemove) {
+    const children = remaining.filter((el) => el.compoundParents.includes(name)).map((el) => el.name);
+    if (children.length) blockers.push(`${name} is the compounding parent of ${children.join(', ')}`);
+    const keyFigures = remaining.filter((el) => el.unitCurrencyElement === name).map((el) => el.name);
+    if (keyFigures.length) blockers.push(`${name} supplies the unit or currency of ${keyFigures.join(', ')}`);
+  }
+  return blockers;
+}
+
+/** Remove the fields and what points at them; the answer when none of them is there. */
+function removeInfoObjectFields(update: AdsoFieldUpdate, names: string[], adsoUpper: string): string | undefined {
+  const present = new Set(adsoElements(update.xml).map((el) => el.name));
+  const toRemove = names.filter((n) => present.has(n));
+  update.skipped.push(...names.filter((n) => !present.has(n)));
+
+  if (toRemove.length === 0) {
+    return JSON.stringify({
+      success: false,
+      message: `None of the fields (${names.join(', ')}) found in aDSO ${adsoUpper}. No changes made.`,
+    });
+  }
+
+  const remaining = adsoElements(update.xml).filter((el) => !toRemove.includes(el.name));
+  const blockers = removalBlockers(remaining, toRemove);
+  if (blockers.length) {
+    throw new Error(
+      `Cannot remove from aDSO ${adsoUpper}: ${blockers.join('; ')}. ` +
+      'Remove the dependent fields in the same call, or first.',
+    );
+  }
+
+  const cleaned: Record<string, string[]> = {};
+  for (const name of toRemove) {
+    update.xml = removeElement(update.xml, name);
+    const refs = removeFieldReferences(update.xml, name);
+    update.xml = refs.xml;
+    if (refs.removed.length) cleaned[name] = refs.removed;
+    update.processed.push(name);
+  }
+  if (Object.keys(cleaned).length) {
+    update.extra['removed_references'] = cleaned;
+    update.notes.push(
+      'Also removed: ' +
+      Object.entries(cleaned).map(([field, where]) => `${field} from the ${where.join(', ')}`).join('; ') + '.',
+    );
+  }
+  return undefined;
+}
+
+interface InfoObjectAdd extends AdsoFieldUpdate {
+  group?: string;
+  reader: BwClient;
+  ctx: SidContext;
+  dependencies: Array<{ field: string; needed_by: string; as: string }>;
+}
+
+/**
+ * The modeling tools bring along what an InfoObject cannot stand without: the compounding
+ * parents of a characteristic and the unit InfoObject of a key figure. The server does
+ * not — it refuses the save of a compounded characteristic without its parents.
+ */
+async function addInfoObjectField(add: InfoObjectAdd, name: string, neededBy?: { field: string; as: string }): Promise<void> {
+  if (new RegExp(`<element\\b[^>]*\\bname="${name}"`).test(add.xml)) {
+    if (!neededBy) add.skipped.push(name);
+    return;
+  }
+  const facts = await readInfoObjectFacts(add.reader, name);
+  for (const parent of facts.compoundParents) {
+    await addInfoObjectField(add, parent, { field: name, as: 'compounding parent' });
+  }
+  const unit = facts.objectType === 'KYF' ? facts.unitInfoObject : undefined;
+  if (unit) await addInfoObjectField(add, unit, { field: name, as: 'unit or currency' });
+  add.xml = injectElement(
+    add.xml,
+    buildAdsoElement(name, parseInfoObjectProps(facts.xml), add.group, defaultSidMode(facts, add.ctx), unit),
+  );
+  if (neededBy) add.dependencies.push({ field: name, needed_by: neededBy.field, as: neededBy.as });
+  else add.processed.push(name);
+}
+
+/** Add the InfoObjects with what they depend on; the answer when all of them are there. */
+async function addInfoObjectFields(
+  update: AdsoFieldUpdate,
+  names: string[],
+  adsoUpper: string,
+  dimension: string | undefined,
+): Promise<string | undefined> {
+  // add_field — read each InfoObject and inject. One fresh reader session for the
+  // whole call: an InfoObject created/edited earlier through the shared client
+  // could otherwise be served from a stale session buffer.
+  // Resolved once against the document as read: a group is a property of the aDSO, and
+  // an unknown name must stop the call before any field is injected.
+  const group =
+    dimension !== undefined ? resolveFieldGroup(update.xml, dimension, adsoUpper) : undefined;
+  const add: InfoObjectAdd = {
+    ...update, group, reader: createClientFromEnv(), ctx: sidContextOf(update.xml), dependencies: [],
+  };
+  for (const name of names) await addInfoObjectField(add, name);
+  update.xml = add.xml;
+
+  if (update.processed.length === 0) {
+    return JSON.stringify({
+      success: false,
+      message: `All fields (${names.join(', ')}) are already present in aDSO ${adsoUpper}. No changes made.`,
+    });
+  }
+  if (add.dependencies.length) {
+    update.extra['added_dependencies'] = add.dependencies;
+    update.notes.push(
+      'Also added: ' +
+      add.dependencies.map((d) => `${d.field} (${d.as} of ${d.needed_by})`).join(', ') + '.',
+    );
+  }
+  return undefined;
 }
 
 /**
@@ -1965,106 +2385,13 @@ export async function bwUpdateAdso(
   const adsoResult = await freshRead(adsoPath, adsoAccept());
   const timestamp = adsoResult.headers['timestamp'] ?? adsoResult.headers['TIMESTAMP'];
 
-  let updatedXml = adsoResult.body;
-  const processed: string[] = [];
-  const skipped: string[] = [];
-  const notes: string[] = [];
-  const extra: Record<string, unknown> = {};
-
-  if (action === 'remove_field') {
-    const present = new Set(adsoElements(updatedXml).map((el) => el.name));
-    const toRemove = names.filter((n) => present.has(n));
-    skipped.push(...names.filter((n) => !present.has(n)));
-
-    if (toRemove.length === 0) {
-      return JSON.stringify({
-        success: false,
-        message: `None of the fields (${names.join(', ')}) found in aDSO ${adsoUpper}. No changes made.`,
-      });
-    }
-
-    // A field other fields depend on stays until they are gone: the server answers such a save
-    // with an error that names no reason.
-    const remaining = adsoElements(updatedXml).filter((el) => !toRemove.includes(el.name));
-    const blockers: string[] = [];
-    for (const name of toRemove) {
-      const children = remaining.filter((el) => el.compoundParents.includes(name)).map((el) => el.name);
-      if (children.length) blockers.push(`${name} is the compounding parent of ${children.join(', ')}`);
-      const keyFigures = remaining.filter((el) => el.unitCurrencyElement === name).map((el) => el.name);
-      if (keyFigures.length) blockers.push(`${name} supplies the unit or currency of ${keyFigures.join(', ')}`);
-    }
-    if (blockers.length) {
-      throw new Error(
-        `Cannot remove from aDSO ${adsoUpper}: ${blockers.join('; ')}. ` +
-        'Remove the dependent fields in the same call, or first.',
-      );
-    }
-
-    const cleaned: Record<string, string[]> = {};
-    for (const name of toRemove) {
-      updatedXml = removeElement(updatedXml, name);
-      const refs = removeFieldReferences(updatedXml, name);
-      updatedXml = refs.xml;
-      if (refs.removed.length) cleaned[name] = refs.removed;
-      processed.push(name);
-    }
-    if (Object.keys(cleaned).length) {
-      extra['removed_references'] = cleaned;
-      notes.push(
-        'Also removed: ' +
-        Object.entries(cleaned).map(([field, where]) => `${field} from the ${where.join(', ')}`).join('; ') + '.',
-      );
-    }
-  } else {
-    // add_field — read each InfoObject and inject. One fresh reader session for the
-    // whole call: an InfoObject created/edited earlier through the shared client
-    // could otherwise be served from a stale session buffer.
-    // Resolved once against the document as read: a group is a property of the aDSO, and
-    // an unknown name must stop the call before any field is injected.
-    const group =
-      dimension !== undefined ? resolveFieldGroup(updatedXml, dimension, adsoUpper) : undefined;
-    const iobjReader = createClientFromEnv();
-    const ctx = sidContextOf(updatedXml);
-    const inAdso = (name: string) => new RegExp(`<element\\b[^>]*\\bname="${name}"`).test(updatedXml);
-    const dependencies: Array<{ field: string; needed_by: string; as: string }> = [];
-
-    // The modeling tools bring along what an InfoObject cannot stand without: the compounding
-    // parents of a characteristic and the unit InfoObject of a key figure. The server does
-    // not — it refuses the save of a compounded characteristic without its parents.
-    const addInfoObject = async (name: string, neededBy?: { field: string; as: string }): Promise<void> => {
-      if (inAdso(name)) {
-        if (!neededBy) skipped.push(name);
-        return;
-      }
-      const facts = await readInfoObjectFacts(iobjReader, name);
-      for (const parent of facts.compoundParents) {
-        await addInfoObject(parent, { field: name, as: 'compounding parent' });
-      }
-      const unit = facts.objectType === 'KYF' ? facts.unitInfoObject : undefined;
-      if (unit) await addInfoObject(unit, { field: name, as: 'unit or currency' });
-      updatedXml = injectElement(
-        updatedXml,
-        buildAdsoElement(name, parseInfoObjectProps(facts.xml), group, defaultSidMode(facts, ctx), unit),
-      );
-      if (neededBy) dependencies.push({ field: name, needed_by: neededBy.field, as: neededBy.as });
-      else processed.push(name);
-    };
-    for (const name of names) await addInfoObject(name);
-
-    if (processed.length === 0) {
-      return JSON.stringify({
-        success: false,
-        message: `All fields (${names.join(', ')}) are already present in aDSO ${adsoUpper}. No changes made.`,
-      });
-    }
-    if (dependencies.length) {
-      extra['added_dependencies'] = dependencies;
-      notes.push(
-        'Also added: ' +
-        dependencies.map((d) => `${d.field} (${d.as} of ${d.needed_by})`).join(', ') + '.',
-      );
-    }
-  }
+  const update: AdsoFieldUpdate = { xml: adsoResult.body, processed: [], skipped: [], notes: [], extra: {} };
+  const unchanged = action === 'remove_field'
+    ? removeInfoObjectFields(update, names, adsoUpper)
+    : await addInfoObjectFields(update, names, adsoUpper, dimension);
+  if (unchanged !== undefined) return unchanged;
+  const { processed, skipped, notes, extra } = update;
+  let updatedXml = update.xml;
 
   // Add snapShotScenario attribute if missing (BWMT includes it in PUT requests)
   if (!updatedXml.includes('snapShotScenario')) {
@@ -2115,6 +2442,84 @@ export interface AdsoStructureArgs {
 }
 
 /**
+ * BW fills only fields that are new since the last activation; its check refuses a rule for a
+ * field the active version already has.
+ */
+async function initializationRefusal(adsoName: string, adsoUpper: string, args: AdsoStructureArgs): Promise<string | undefined> {
+  const filling = (args.initialize_fields ?? []).filter((rule) => !rule.remove);
+  if (filling.length === 0) return undefined;
+  let activeFields: string[] | undefined;
+  try {
+    const active = (await freshRead(`/sap/bw/modeling/adso/${bwSeg(adsoName)}/a`, adsoAccept())).body;
+    activeFields = [...active.matchAll(/<element\b[^>]*\bname="([^"]+)"/g)].map((m) => m[1].toUpperCase());
+  } catch {
+    activeFields = undefined;
+  }
+  const notNew = filling.map((rule) => rule.field.trim().toUpperCase()).filter((field) => activeFields?.includes(field));
+  if (notNew.length === 0) return undefined;
+  return JSON.stringify({
+    success: false,
+    message:
+      `${notNew.join(', ')} ${notNew.length === 1 ? 'is' : 'are'} already part of the active aDSO ${adsoUpper}: BW fills only fields ` +
+      `that are new since the last activation. Add the field and its initialization before activating. aDSO ${adsoUpper} was not changed.`,
+  });
+}
+
+/**
+ * The hash key partitions an aDSO that has no key; where a key can be maintained the modeling
+ * tools do not offer it and the server drops it without a message.
+ */
+function hashKeyRefusal(xml: string, adsoUpper: string, args: AdsoStructureArgs): string | undefined {
+  if (!args.hash_fields?.length) return undefined;
+  const root = xml.match(/<adso:dataStore\b[^>]*>/)?.[0] ?? '';
+  const flag = (name: string) => new RegExp(`\\s${name}="true"`).test(root);
+  if (flag('cubeDeltaOnly') || !(flag('activateData') || flag('directUpdate'))) return undefined;
+  return JSON.stringify({
+    success: false,
+    message:
+      `aDSO ${adsoUpper} has a key, and hash partitioning is for an aDSO without one (a data mart, or a staging aDSO with ` +
+      `the inbound queue only). Its partitioning goes through action "manage_partitions". aDSO ${adsoUpper} was not changed.`,
+  });
+}
+
+function applyStructureChanges(xml: string, args: AdsoStructureArgs): { xml: string; changes: string[] } {
+  let out = xml;
+  const changes: string[] = [];
+  const apply = (step: { xml: string; changes: string[] }) => {
+    out = step.xml;
+    changes.push(...step.changes);
+  };
+  // Fields first, so that indexes and the hash key can name a field by its new name.
+  for (const change of args.change_fields ?? []) apply(changeField(out, change));
+  if (args.field_groups) apply(changeFieldGroups(out, args.field_groups));
+  if (args.indexes !== undefined) apply(setIndexes(out, args.indexes));
+  if (args.hash_fields !== undefined) apply(setHashKey(out, args.hash_fields));
+  if (args.criteria !== undefined) apply(setCriteria(out, args.criteria));
+  if (args.initialize_fields?.length) apply(initializeFields(out, args.initialize_fields));
+  return { xml: out, changes };
+}
+
+function unchangedStructureResult(args: AdsoStructureArgs, adsoUpper: string, state: Record<string, unknown>): string {
+  const asked = [args.indexes, args.hash_fields, args.criteria, args.field_groups, args.change_fields, args.initialize_fields].some((v) => v !== undefined);
+  return JSON.stringify({
+    success: asked,
+    changed: false,
+    message: asked
+      ? `aDSO ${adsoUpper} already has this structure. Nothing was saved.`
+      : 'Nothing to change: pass indexes, hash_fields, criteria, field_groups, change_fields or initialize_fields.',
+    ...state,
+  });
+}
+
+function structurePartsNotKept(saved: string, args: AdsoStructureArgs): string[] {
+  const dropped: string[] = [];
+  if (args.hash_fields?.length && !/<hashElements>/.test(saved)) dropped.push('the hash key');
+  if (args.indexes?.length && readIndexes(saved).length !== args.indexes.length) dropped.push('the secondary indexes');
+  if (args.criteria?.length && readCriteria(saved).length !== args.criteria.length) dropped.push('the criteria');
+  return dropped;
+}
+
+/**
  * bw_update_adso action "update_structure" — secondary indexes, the hash key, field groups,
  * changes to fields that are not based on an InfoObject, and the rules that fill fields from
  * existing data. Everything given is applied to one document and saved once.
@@ -2124,69 +2529,16 @@ export async function bwUpdateAdsoStructure(client: BwClient, adsoName: string, 
   const adsoResult = await freshRead(`/sap/bw/modeling/adso/${bwSeg(adsoName)}/m`, adsoAccept());
   const timestamp = adsoResult.headers['timestamp'] ?? adsoResult.headers['TIMESTAMP'];
   let xml = adsoResult.body;
-  const changes: string[] = [];
-  const apply = (step: { xml: string; changes: string[] }) => {
-    xml = step.xml;
-    changes.push(...step.changes);
-  };
-  // BW fills only fields that are new since the last activation; its check refuses a rule for a
-  // field the active version already has.
-  const filling = (args.initialize_fields ?? []).filter((rule) => !rule.remove);
-  if (filling.length > 0) {
-    let activeFields: string[] | undefined;
-    try {
-      const active = (await freshRead(`/sap/bw/modeling/adso/${bwSeg(adsoName)}/a`, adsoAccept())).body;
-      activeFields = [...active.matchAll(/<element\b[^>]*\bname="([^"]+)"/g)].map((m) => m[1].toUpperCase());
-    } catch {
-      activeFields = undefined;
-    }
-    const notNew = filling.map((rule) => rule.field.trim().toUpperCase()).filter((field) => activeFields?.includes(field));
-    if (notNew.length > 0) {
-      return JSON.stringify({
-        success: false,
-        message:
-          `${notNew.join(', ')} ${notNew.length === 1 ? 'is' : 'are'} already part of the active aDSO ${adsoUpper}: BW fills only fields ` +
-          `that are new since the last activation. Add the field and its initialization before activating. aDSO ${adsoUpper} was not changed.`,
-      });
-    }
-  }
-  // The hash key partitions an aDSO that has no key; where a key can be maintained the modeling
-  // tools do not offer it and the server drops it without a message.
-  if (args.hash_fields?.length) {
-    const root = xml.match(/<adso:dataStore\b[^>]*>/)?.[0] ?? '';
-    const flag = (name: string) => new RegExp(`\\s${name}="true"`).test(root);
-    if (!flag('cubeDeltaOnly') && (flag('activateData') || flag('directUpdate'))) {
-      return JSON.stringify({
-        success: false,
-        message:
-          `aDSO ${adsoUpper} has a key, and hash partitioning is for an aDSO without one (a data mart, or a staging aDSO with ` +
-          `the inbound queue only). Its partitioning goes through action "manage_partitions". aDSO ${adsoUpper} was not changed.`,
-      });
-    }
-  }
+  const refusal = (await initializationRefusal(adsoName, adsoUpper, args)) ?? hashKeyRefusal(xml, adsoUpper, args);
+  if (refusal !== undefined) return refusal;
+  let changes: string[];
   try {
-    // Fields first, so that indexes and the hash key can name a field by its new name.
-    for (const change of args.change_fields ?? []) apply(changeField(xml, change));
-    if (args.field_groups) apply(changeFieldGroups(xml, args.field_groups));
-    if (args.indexes !== undefined) apply(setIndexes(xml, args.indexes));
-    if (args.hash_fields !== undefined) apply(setHashKey(xml, args.hash_fields));
-    if (args.criteria !== undefined) apply(setCriteria(xml, args.criteria));
-    if (args.initialize_fields?.length) apply(initializeFields(xml, args.initialize_fields));
+    ({ xml, changes } = applyStructureChanges(xml, args));
   } catch (err) {
     return JSON.stringify({ success: false, message: `${(err as Error).message} aDSO ${adsoUpper} was not changed.` });
   }
   const state = { indexes: readIndexes(xml), field_groups: readFieldGroups(xml).map((g) => ({ name: g.name, description: g.description, fields: g.fields.length })) };
-  if (changes.length === 0) {
-    const asked = [args.indexes, args.hash_fields, args.criteria, args.field_groups, args.change_fields, args.initialize_fields].some((v) => v !== undefined);
-    return JSON.stringify({
-      success: asked,
-      changed: false,
-      message: asked
-        ? `aDSO ${adsoUpper} already has this structure. Nothing was saved.`
-        : 'Nothing to change: pass indexes, hash_fields, criteria, field_groups, change_fields or initialize_fields.',
-      ...state,
-    });
-  }
+  if (changes.length === 0) return unchangedStructureResult(args, adsoUpper, state);
   const lockHandle = await client.lock('adso', adsoName);
   try {
     await client.put('adso', adsoName, lockHandle, xml, timestamp, args.transport);
@@ -2197,10 +2549,7 @@ export async function bwUpdateAdsoStructure(client: BwClient, adsoName: string, 
   // The server accepts a document and can still leave out a part it does not take, so the hash
   // key and the indexes are read back before they are reported.
   const saved = (await freshRead(`/sap/bw/modeling/adso/${bwSeg(adsoName)}/m`, adsoAccept())).body;
-  const dropped: string[] = [];
-  if (args.hash_fields?.length && !/<hashElements>/.test(saved)) dropped.push('the hash key');
-  if (args.indexes?.length && readIndexes(saved).length !== args.indexes.length) dropped.push('the secondary indexes');
-  if (args.criteria?.length && readCriteria(saved).length !== args.criteria.length) dropped.push('the criteria');
+  const dropped = structurePartsNotKept(saved, args);
   if (dropped.length > 0) {
     return JSON.stringify({
       success: false,

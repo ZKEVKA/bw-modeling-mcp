@@ -76,6 +76,84 @@ function attr(tag: string, attrName: string): string {
   return m ? decodeXmlEntities(m[1]) : '';
 }
 
+function parseOpenHubField(elAttrs: string, elBody: string, keyNames: Set<string>): OpenHubField {
+  const fieldName = attr(elAttrs, 'name');
+  const infoObjectName = attr(elAttrs, 'infoObjectName') || undefined;
+  const conversionRoutine = attr(elAttrs, 'conversionRoutine') || undefined;
+
+  const labelMatch = elBody.match(/<endUserTexts\b[^>]*\blabel="([^"]*)"/);
+  const label = labelMatch ? decodeXmlEntities(labelMatch[1]) : '';
+
+  const inlineMatch = elBody.match(/<inlineType\b([^>]*)\/?>/);
+  const inlineAttrs = inlineMatch?.[1] ?? '';
+  const typeName = attr(inlineAttrs, 'name');
+  const length = attr(inlineAttrs, 'length') || undefined;
+  const precision = attr(inlineAttrs, 'precision') || undefined;
+  const scale = attr(inlineAttrs, 'scale') || undefined;
+
+  const cvpMatch = elBody.match(/<consumptionViewProperties\b([^>]*)/);
+  const cvpFieldName = cvpMatch ? (attr(cvpMatch[1], 'fieldName') || undefined) : undefined;
+
+  const compoundInfoObjects: string[] = [];
+  const compRegex = /<compoundInfoObject>([^<]+)<\/compoundInfoObject>/g;
+  let cm: RegExpExecArray | null;
+  while ((cm = compRegex.exec(elBody)) !== null) {
+    const compValue = cm[1].trim();
+    compoundInfoObjects.push(compValue.startsWith('#///') ? compValue.slice(4) : compValue);
+  }
+
+  return {
+    name: fieldName,
+    label,
+    infoObjectName,
+    typeName,
+    length,
+    precision,
+    scale,
+    conversionRoutine,
+    compoundInfoObjects,
+    fieldName: cvpFieldName,
+    key: keyNames.has(fieldName),
+    externalFormat: attr(elAttrs, 'externalFormat') === 'true',
+    outputLength: attr(elAttrs, 'outputLength') || undefined,
+    outputDataType: attr(elAttrs, 'outputDataType') || undefined,
+  };
+}
+
+function parseFileProperties(xml: string): FileProperties | undefined {
+  const fpMatch = xml.match(/<fileProperties\b([^>]*)\/?>/);
+  if (!fpMatch) return undefined;
+  const fp = fpMatch[1];
+  return {
+    fileName: attr(fp, 'fileName'),
+    separator: attr(fp, 'separator'),
+    fileType: attr(fp, 'fileType'),
+    isFileOnAppserver: attr(fp, 'isFileOnAppserver') === 'true',
+    serverName: attr(fp, 'serverName'),
+    isLogicalFileNameSet: attr(fp, 'isLogicalFileNameSet') === 'true',
+    logicalFileName: attr(fp, 'logicalFileName'),
+    path: attr(fp, 'path'),
+    isHdfsFile: attr(fp, 'isHdfsFile') === 'true',
+    httpConnection: attr(fp, 'httpConnection'),
+    isSapStandardXml: attr(fp, 'isSapStandardXml') === 'true',
+    isStandardBinaryXml: attr(fp, 'isStandardBinaryXml') === 'true',
+    targetCodePage: attr(fp, 'targetCodePage'),
+    targetCodePageDescr: attr(fp, 'targetCodePageDescr'),
+  };
+}
+
+function parseDatabaseProperties(xml: string): DatabaseProperties | undefined {
+  const dbMatch = xml.match(/<databaseProperties\b([^>]*)\/?>/);
+  if (!dbMatch) return undefined;
+  const db = dbMatch[1];
+  return {
+    writeMode: attr(db, 'writeMode'),
+    useTechnicalKey: attr(db, 'useTechnicalKey') === 'true',
+    connectionType: attr(db, 'connectionType'),
+    dbConnectionName: attr(db, 'dbConnectionName'),
+  };
+}
+
 function parseOpenHubXml(xml: string, status: string): OpenHubInfo {
   const rootMatch = xml.match(/<dest:destination([^>]*)>/);
   if (!rootMatch) {
@@ -113,85 +191,11 @@ function parseOpenHubXml(xml: string, status: string): OpenHubInfo {
   const elementRegex = /<element\b([^>]*)>([\s\S]*?)<\/element>/g;
   let em: RegExpExecArray | null;
   while ((em = elementRegex.exec(xml)) !== null) {
-    const elAttrs = em[1];
-    const elBody = em[2];
-
-    const fieldName = attr(elAttrs, 'name');
-    const infoObjectName = attr(elAttrs, 'infoObjectName') || undefined;
-    const conversionRoutine = attr(elAttrs, 'conversionRoutine') || undefined;
-
-    const labelMatch = elBody.match(/<endUserTexts\b[^>]*\blabel="([^"]*)"/);
-    const label = labelMatch ? decodeXmlEntities(labelMatch[1]) : '';
-
-    const inlineMatch = elBody.match(/<inlineType\b([^>]*)\/?>/);
-    const inlineAttrs = inlineMatch?.[1] ?? '';
-    const typeName = attr(inlineAttrs, 'name');
-    const length = attr(inlineAttrs, 'length') || undefined;
-    const precision = attr(inlineAttrs, 'precision') || undefined;
-    const scale = attr(inlineAttrs, 'scale') || undefined;
-
-    const cvpMatch = elBody.match(/<consumptionViewProperties\b([^>]*)/);
-    const cvpFieldName = cvpMatch ? (attr(cvpMatch[1], 'fieldName') || undefined) : undefined;
-
-    const compoundInfoObjects: string[] = [];
-    const compRegex = /<compoundInfoObject>([^<]+)<\/compoundInfoObject>/g;
-    let cm: RegExpExecArray | null;
-    while ((cm = compRegex.exec(elBody)) !== null) {
-      const compValue = cm[1].trim();
-      compoundInfoObjects.push(compValue.startsWith('#///') ? compValue.slice(4) : compValue);
-    }
-
-    fields.push({
-      name: fieldName,
-      label,
-      infoObjectName,
-      typeName,
-      length,
-      precision,
-      scale,
-      conversionRoutine,
-      compoundInfoObjects,
-      fieldName: cvpFieldName,
-      key: keyNames.has(fieldName),
-      externalFormat: attr(elAttrs, 'externalFormat') === 'true',
-      outputLength: attr(elAttrs, 'outputLength') || undefined,
-      outputDataType: attr(elAttrs, 'outputDataType') || undefined,
-    });
+    fields.push(parseOpenHubField(em[1], em[2], keyNames));
   }
 
-  let fileProperties: FileProperties | undefined;
-  const fpMatch = xml.match(/<fileProperties\b([^>]*)\/?>/);
-  if (fpMatch) {
-    const fp = fpMatch[1];
-    fileProperties = {
-      fileName: attr(fp, 'fileName'),
-      separator: attr(fp, 'separator'),
-      fileType: attr(fp, 'fileType'),
-      isFileOnAppserver: attr(fp, 'isFileOnAppserver') === 'true',
-      serverName: attr(fp, 'serverName'),
-      isLogicalFileNameSet: attr(fp, 'isLogicalFileNameSet') === 'true',
-      logicalFileName: attr(fp, 'logicalFileName'),
-      path: attr(fp, 'path'),
-      isHdfsFile: attr(fp, 'isHdfsFile') === 'true',
-      httpConnection: attr(fp, 'httpConnection'),
-      isSapStandardXml: attr(fp, 'isSapStandardXml') === 'true',
-      isStandardBinaryXml: attr(fp, 'isStandardBinaryXml') === 'true',
-      targetCodePage: attr(fp, 'targetCodePage'),
-      targetCodePageDescr: attr(fp, 'targetCodePageDescr'),
-    };
-  }
-
-  let databaseProperties: DatabaseProperties | undefined;
-  const dbMatch = xml.match(/<databaseProperties\b([^>]*)\/?>/);
-  if (dbMatch) {
-    const db = dbMatch[1];
-    databaseProperties = {
-      writeMode: attr(db, 'writeMode'),
-      useTechnicalKey: attr(db, 'useTechnicalKey') === 'true',
-      connectionType: attr(db, 'connectionType'),
-      dbConnectionName: attr(db, 'dbConnectionName'),
-    };
-  }
+  const fileProperties = parseFileProperties(xml);
+  const databaseProperties = parseDatabaseProperties(xml);
 
   const thirdPartyProperties: Array<{ name: string; value: string }> = [];
   for (const tp of xml.matchAll(/<thirdPartyProperties\b([^>]*)\/?>/g)) {
@@ -231,12 +235,73 @@ const FILE_TYPE_LABELS: Record<string, string> = {
   FILE_XML: 'XML',
 };
 
+/** A code followed by its readable label in parentheses, where one is known. */
+function withLabel(code: string, labels: Record<string, string>): string {
+  return `${code}${labels[code] ? ` (${labels[code]})` : ''}`;
+}
+
+function formatDatabaseProperties(db: DatabaseProperties): string[] {
+  return [
+    '',
+    `── Database Properties ──`,
+    `  Write mode:      ${db.writeMode}`,
+    `  Technical key:   ${db.useTechnicalKey ? 'yes' : 'no (semantic key from the key fields)'}`,
+    `  Connection type: ${db.connectionType}${db.dbConnectionName ? ` (${db.dbConnectionName})` : ''}`,
+  ];
+}
+
+function fileLocation(fp: FileProperties): string {
+  if (fp.isHdfsFile) return `HDFS (${fp.httpConnection || 'no HTTP connection'})`;
+  if (fp.isFileOnAppserver) return `application server${fp.serverName ? ` ${fp.serverName}` : ''}`;
+  return 'local workstation';
+}
+
+function xmlFlavour(fp: FileProperties): string {
+  if (fp.isSapStandardXml) return 'SAP standard XML';
+  return fp.isStandardBinaryXml ? 'SAP binary protocol XML' : 'plain';
+}
+
+function formatFileProperties(fp: FileProperties): string[] {
+  const lines: string[] = [
+    '',
+    `── File Properties ──`,
+    `  File type:      ${withLabel(fp.fileType, FILE_TYPE_LABELS)}`,
+    `  File name:      ${fp.isLogicalFileNameSet ? `${fp.logicalFileName} (logical file name)` : fp.fileName}`,
+    `  Location:       ${fileLocation(fp)}`,
+  ];
+  if (fp.path) lines.push(`  Directory:      ${fp.path}`);
+  if (fp.fileType === 'FILE') lines.push(`  Separator:      ${fp.separator}`);
+  if (fp.fileType === 'FILE_XML') lines.push(`  XML flavour:    ${xmlFlavour(fp)}`);
+  if (fp.targetCodePage) lines.push(`  Target code page: ${fp.targetCodePage} ${fp.targetCodePageDescr}`.trimEnd());
+  return lines;
+}
+
+function fieldTypeInfo(f: OpenHubField): string {
+  if (f.precision !== undefined && f.scale !== undefined) return `${f.typeName}(${f.precision},${f.scale})`;
+  if (f.precision !== undefined) return `${f.typeName}(${f.precision})`;
+  if (f.length !== undefined) return `${f.typeName}(${f.length})`;
+  return f.typeName;
+}
+
+function formatOpenHubField(f: OpenHubField): string[] {
+  const keyMark = f.key ? '[KEY] ' : '      ';
+  let line = `  ${keyMark}${f.name}  ${fieldTypeInfo(f)}`;
+  if (f.label) line += `  "${f.label}"`;
+  if (f.infoObjectName) line += `  [IOBJ: ${f.infoObjectName}]`;
+  if (f.conversionRoutine) line += `  [conv: ${f.conversionRoutine}]`;
+  if (f.fieldName && f.fieldName !== f.name) line += `  [col: ${f.fieldName}]`;
+  if (f.externalFormat) line += `  [external: ${f.outputDataType ?? 'CHAR'}(${f.outputLength ?? '?'})]`;
+  return f.compoundInfoObjects.length > 0
+    ? [line, `           Compounding: ${f.compoundInfoObjects.join(', ')}`]
+    : [line];
+}
+
 function formatOpenHub(info: OpenHubInfo, rawXml: string): string {
   const lines: string[] = [
     `Open Hub Destination: ${info.name}`,
     `Status:              ${info.status}`,
     `Description:         ${info.description}`,
-    `Destination Type:    ${info.destinationType}${DESTINATION_TYPE_LABELS[info.destinationType] ? ` (${DESTINATION_TYPE_LABELS[info.destinationType]})` : ''}`,
+    `Destination Type:    ${withLabel(info.destinationType, DESTINATION_TYPE_LABELS)}`,
     '',
     `InfoArea: ${info.infoArea || '(none)'}`,
     `Package:  ${info.package}`,
@@ -247,38 +312,8 @@ function formatOpenHub(info: OpenHubInfo, rawXml: string): string {
   if (info.sendNotificationRFC) lines.push(`RFC notification after load: yes (${info.sendNotificationRFCDest || 'no destination'})`);
   if (info.dtpExternalProgram) lines.push(`DTP started by external program: yes`);
 
-  if (info.databaseProperties) {
-    const db = info.databaseProperties;
-    lines.push(
-      '',
-      `── Database Properties ──`,
-      `  Write mode:      ${db.writeMode}`,
-      `  Technical key:   ${db.useTechnicalKey ? 'yes' : 'no (semantic key from the key fields)'}`,
-      `  Connection type: ${db.connectionType}${db.dbConnectionName ? ` (${db.dbConnectionName})` : ''}`,
-    );
-  }
-
-  if (info.fileProperties) {
-    const fp = info.fileProperties;
-    const location = fp.isHdfsFile
-      ? `HDFS (${fp.httpConnection || 'no HTTP connection'})`
-      : fp.isFileOnAppserver
-        ? `application server${fp.serverName ? ` ${fp.serverName}` : ''}`
-        : 'local workstation';
-    lines.push(
-      '',
-      `── File Properties ──`,
-      `  File type:      ${fp.fileType}${FILE_TYPE_LABELS[fp.fileType] ? ` (${FILE_TYPE_LABELS[fp.fileType]})` : ''}`,
-      `  File name:      ${fp.isLogicalFileNameSet ? `${fp.logicalFileName} (logical file name)` : fp.fileName}`,
-      `  Location:       ${location}`,
-    );
-    if (fp.path) lines.push(`  Directory:      ${fp.path}`);
-    if (fp.fileType === 'FILE') lines.push(`  Separator:      ${fp.separator}`);
-    if (fp.fileType === 'FILE_XML') {
-      lines.push(`  XML flavour:    ${fp.isSapStandardXml ? 'SAP standard XML' : fp.isStandardBinaryXml ? 'SAP binary protocol XML' : 'plain'}`);
-    }
-    if (fp.targetCodePage) lines.push(`  Target code page: ${fp.targetCodePage} ${fp.targetCodePageDescr}`.trimEnd());
-  }
+  if (info.databaseProperties) lines.push(...formatDatabaseProperties(info.databaseProperties));
+  if (info.fileProperties) lines.push(...formatFileProperties(info.fileProperties));
 
   if (info.thirdPartyProperties.length > 0) {
     lines.push('', `── Third-Party Properties ──`);
@@ -286,27 +321,7 @@ function formatOpenHub(info: OpenHubInfo, rawXml: string): string {
   }
 
   lines.push('', `── Fields (${info.fields.length}) ──`);
-  for (const f of info.fields) {
-    const keyMark = f.key ? '[KEY] ' : '      ';
-    let typeInfo = f.typeName;
-    if (f.precision !== undefined && f.scale !== undefined) {
-      typeInfo += `(${f.precision},${f.scale})`;
-    } else if (f.precision !== undefined) {
-      typeInfo += `(${f.precision})`;
-    } else if (f.length !== undefined) {
-      typeInfo += `(${f.length})`;
-    }
-    let line = `  ${keyMark}${f.name}  ${typeInfo}`;
-    if (f.label) line += `  "${f.label}"`;
-    if (f.infoObjectName) line += `  [IOBJ: ${f.infoObjectName}]`;
-    if (f.conversionRoutine) line += `  [conv: ${f.conversionRoutine}]`;
-    if (f.fieldName && f.fieldName !== f.name) line += `  [col: ${f.fieldName}]`;
-    if (f.externalFormat) line += `  [external: ${f.outputDataType ?? 'CHAR'}(${f.outputLength ?? '?'})]`;
-    lines.push(line);
-    if (f.compoundInfoObjects.length > 0) {
-      lines.push(`           Compounding: ${f.compoundInfoObjects.join(', ')}`);
-    }
-  }
+  for (const f of info.fields) lines.push(...formatOpenHubField(f));
 
   lines.push('', `── Raw XML ──`, rawXml);
   return lines.join('\n');
@@ -463,6 +478,288 @@ function buildDestElement(field: OpenHubFieldInput): string {
   );
 }
 
+/** The destination document being changed, with one line per applied change. */
+interface DestEdit {
+  xml: string;
+  name: string;
+  applied: string[];
+}
+
+function rootTag(xml: string): string {
+  return xml.match(/<dest:destination\b[^>]*>/)?.[0] ?? '';
+}
+
+function databaseTag(xml: string): string {
+  return xml.match(/<databaseProperties\b[^>]*>/)?.[0] ?? '';
+}
+
+function filePropertiesTag(xml: string): string {
+  return xml.match(/<fileProperties\b[^>]*>/)?.[0] ?? '';
+}
+
+function applyDescription(e: DestEdit, o: OpenHubUpdateOptions): void {
+  if (o.description === undefined) return;
+  const at = e.xml.indexOf('<element');
+  const head = at >= 0 ? e.xml.slice(0, at) : e.xml;
+  const tag = `<endUserTexts label="${escapeXmlAttr(o.description)}"/>`;
+  e.xml = /<endUserTexts\b[^>]*\/>/.test(head)
+    ? head.replace(/<endUserTexts\b[^>]*\/>/, tag) + (at >= 0 ? e.xml.slice(at) : '')
+    : e.xml.replace(/(<dest:destination\b[^>]*>)/, `$1${tag}`);
+  e.applied.push('description');
+}
+
+function assertOptionsFitType(o: OpenHubUpdateOptions, name: string, destType: string): void {
+  const dbOptions = o.writeMode !== undefined || o.useTechnicalKey !== undefined || o.connectionType !== undefined || o.dbConnectionName !== undefined;
+  if (dbOptions && destType !== 'TAB') throw new Error(`Open Hub Destination ${name} is a ${destType} destination; the database options apply to a table destination only.`);
+  const fileOptions = o.fileType !== undefined || o.fileName !== undefined || o.separator !== undefined || o.fileOnAppServer !== undefined || o.serverName !== undefined || o.logicalFileName !== undefined || o.directory !== undefined;
+  if (fileOptions && destType !== 'FILE') throw new Error(`Open Hub Destination ${name} is a ${destType} destination; the file options apply to a file destination only.`);
+}
+
+function applyTechnicalKey(e: DestEdit, o: OpenHubUpdateOptions, writeMode: string): void {
+  if (o.useTechnicalKey === undefined) return;
+  e.xml = setElementAttr(e.xml, 'databaseProperties', 'useTechnicalKey', String(o.useTechnicalKey), e.name);
+  e.applied.push(`technical key ${o.useTechnicalKey}`);
+  if (!o.useTechnicalKey) return;
+  // The editor clears the semantic key and turns overwrite into delete-and-insert.
+  if (/<keyElement>/.test(e.xml)) {
+    e.xml = e.xml.replace(/<keyElement>[^<]*<\/keyElement>/g, '');
+    e.applied.push('semantic key removed (technical key)');
+  }
+  if (writeMode === 'OVERWRITE' && o.writeMode === undefined) {
+    e.xml = setElementAttr(e.xml, 'databaseProperties', 'writeMode', 'DEL_INSERT', e.name);
+    e.applied.push('write mode DEL_INSERT (overwrite needs a semantic key)');
+  }
+}
+
+function applyWriteMode(e: DestEdit, o: OpenHubUpdateOptions, technicalKey: boolean): void {
+  if (o.writeMode === undefined) return;
+  if (technicalKey && o.writeMode === 'OVERWRITE') {
+    throw new Error('write_mode "OVERWRITE" needs a semantic key; with a technical key only "INSERT" or "DEL_INSERT" are possible.');
+  }
+  e.xml = setElementAttr(e.xml, 'databaseProperties', 'writeMode', o.writeMode, e.name);
+  e.applied.push(`write mode ${o.writeMode}`);
+}
+
+function applyConnection(e: DestEdit, o: OpenHubUpdateOptions): void {
+  if (o.connectionType !== undefined) {
+    const connectionName = o.dbConnectionName ?? attr(databaseTag(e.xml), 'dbConnectionName');
+    if (o.connectionType !== 'LOCAL' && !connectionName) throw new Error(`connection_type "${o.connectionType}" requires db_connection_name.`);
+    e.xml = setElementAttr(e.xml, 'databaseProperties', 'connectionType', o.connectionType, e.name);
+    if (o.connectionType === 'LOCAL' && o.dbConnectionName === undefined) e.xml = setElementAttr(e.xml, 'databaseProperties', 'dbConnectionName', '', e.name);
+    e.applied.push(`connection type ${o.connectionType}`);
+  }
+  if (o.dbConnectionName !== undefined) {
+    e.xml = setElementAttr(e.xml, 'databaseProperties', 'dbConnectionName', escapeXmlAttr(o.dbConnectionName), e.name);
+    e.applied.push(`connection name ${o.dbConnectionName || '(none)'}`);
+  }
+}
+
+function applyKeyFields(e: DestEdit, o: OpenHubUpdateOptions, technicalKey: boolean): void {
+  if (o.keyFields === undefined) return;
+  if (technicalKey) throw new Error('key_fields cannot be set while the technical key is used; set use_technical_key false first.');
+  const names = o.keyFields.map((f) => f.trim()).filter(Boolean);
+  for (const f of names) {
+    if (!elementBlock(e.xml, f) && !(o.fields ?? []).some((n) => n.name.toUpperCase() === f.toUpperCase())) {
+      throw new Error(`key field ${f} is not a field of Open Hub Destination ${e.name}. bw_get_open_hub lists the field names, including any $BIC$ prefix.`);
+    }
+  }
+  e.xml = e.xml.replace(/<keyElement>[^<]*<\/keyElement>/g, '');
+  const keyXml = names.map((f) => `<keyElement>#///${f}</keyElement>`).join('');
+  e.xml = e.xml.replace(/<tlogoProperties\b/, `${keyXml}<tlogoProperties`);
+  e.applied.push(`key fields ${names.join(', ') || '(none)'}`);
+}
+
+function applyTableOptions(e: DestEdit, o: OpenHubUpdateOptions): void {
+  const technicalKey = o.useTechnicalKey ?? attr(databaseTag(e.xml), 'useTechnicalKey') === 'true';
+  const writeMode = o.writeMode ?? attr(databaseTag(e.xml), 'writeMode');
+  applyTechnicalKey(e, o, writeMode);
+  applyWriteMode(e, o, technicalKey);
+  applyConnection(e, o);
+  applyKeyFields(e, o, technicalKey);
+}
+
+function applyFileType(e: DestEdit, o: OpenHubUpdateOptions): void {
+  if (o.fileType === undefined) return;
+  const lit = FILE_TYPE_LITERALS[o.fileType];
+  e.xml = setElementAttr(e.xml, 'fileProperties', 'fileType', lit.literal, e.name);
+  const current = attr(filePropertiesTag(e.xml), 'fileName');
+  if (o.fileName === undefined && current.includes('.')) {
+    e.xml = setElementAttr(e.xml, 'fileProperties', 'fileName', current.replace(/\.[^.]*$/, '') + lit.extension, e.name);
+  }
+  if (o.fileType === 'XML' && attr(filePropertiesTag(e.xml), 'isSapStandardXml') !== 'true' && attr(filePropertiesTag(e.xml), 'isStandardBinaryXml') !== 'true') {
+    e.xml = setElementAttr(e.xml, 'fileProperties', 'isSapStandardXml', 'true', e.name);
+  }
+  e.applied.push(`file type ${o.fileType}`);
+}
+
+function applyFileNameAndSeparator(e: DestEdit, o: OpenHubUpdateOptions): void {
+  if (o.fileName !== undefined) {
+    e.xml = setElementAttr(e.xml, 'fileProperties', 'fileName', escapeXmlAttr(o.fileName), e.name);
+    e.applied.push(`file name ${o.fileName}`);
+  }
+  if (o.separator !== undefined) {
+    if (attr(filePropertiesTag(e.xml), 'fileType') !== 'FILE') throw new Error('separator applies to a CSV file only.');
+    if (o.separator.length !== 1) throw new Error('separator must be exactly one character.');
+    e.xml = setElementAttr(e.xml, 'fileProperties', 'separator', escapeXmlAttr(o.separator), e.name);
+    e.applied.push(`separator ${o.separator}`);
+  }
+}
+
+function applyFileOnAppServer(e: DestEdit, o: OpenHubUpdateOptions): void {
+  if (o.fileOnAppServer === undefined) return;
+  e.xml = setElementAttr(e.xml, 'fileProperties', 'isFileOnAppserver', String(o.fileOnAppServer), e.name);
+  if (!o.fileOnAppServer) {
+    // The editor drops the logical file name and the directory when the file leaves the server.
+    e.xml = setElementAttr(e.xml, 'fileProperties', 'isLogicalFileNameSet', 'false', e.name);
+    e.xml = setElementAttr(e.xml, 'fileProperties', 'path', o.directory !== undefined ? escapeXmlAttr(o.directory) : '', e.name);
+  }
+  e.applied.push(`file on application server ${o.fileOnAppServer}`);
+}
+
+function applyFileLocation(e: DestEdit, o: OpenHubUpdateOptions): void {
+  const onServer = attr(filePropertiesTag(e.xml), 'isFileOnAppserver') === 'true';
+  if (o.serverName !== undefined) {
+    if (!onServer) throw new Error('server_name applies to a file on the application server.');
+    e.xml = setElementAttr(e.xml, 'fileProperties', 'serverName', escapeXmlAttr(o.serverName), e.name);
+    e.applied.push(`server ${o.serverName}`);
+  }
+  if (o.logicalFileName !== undefined) {
+    if (!onServer) throw new Error('logical_file_name applies to a file on the application server.');
+    e.xml = setElementAttr(e.xml, 'fileProperties', 'isLogicalFileNameSet', String(o.logicalFileName !== ''), e.name);
+    e.xml = setElementAttr(e.xml, 'fileProperties', 'logicalFileName', escapeXmlAttr(o.logicalFileName), e.name);
+    e.applied.push(o.logicalFileName ? `logical file name ${o.logicalFileName}` : 'logical file name removed');
+  }
+  if (o.directory !== undefined && o.fileOnAppServer !== false) {
+    // The server keeps its work directory for a file on the application server, whatever is sent.
+    if (onServer) throw new Error('directory applies to a file on the local workstation; on the application server the server always uses its work directory.');
+    e.xml = setElementAttr(e.xml, 'fileProperties', 'path', escapeXmlAttr(o.directory), e.name);
+    e.applied.push(`directory ${o.directory || '(none)'}`);
+  }
+}
+
+function applyFileOptions(e: DestEdit, o: OpenHubUpdateOptions): void {
+  applyFileType(e, o);
+  applyFileNameAndSeparator(e, o);
+  applyFileOnAppServer(e, o);
+  applyFileLocation(e, o);
+}
+
+function applyNotification(e: DestEdit, o: OpenHubUpdateOptions): void {
+  if (o.sendNotificationRfc !== undefined || o.rfcDestination !== undefined) {
+    const send = o.sendNotificationRfc ?? attr(rootTag(e.xml), 'sendNotificationRFC') === 'true';
+    if (send && !(o.rfcDestination ?? attr(rootTag(e.xml), 'sendNotificationRFCDest'))) {
+      throw new Error('send_notification_rfc needs rfc_destination, the RFC destination that is notified after a load.');
+    }
+    e.xml = setElementAttr(e.xml, 'dest:destination', 'sendNotificationRFC', String(send), e.name);
+    e.xml = setElementAttr(e.xml, 'dest:destination', 'sendNotificationRFCDest', send ? escapeXmlAttr(o.rfcDestination ?? '') : '', e.name);
+    e.applied.push(send ? `RFC notification to ${o.rfcDestination}` : 'RFC notification off');
+  }
+  if (o.dtpExternalProgram !== undefined) {
+    e.xml = setElementAttr(e.xml, 'dest:destination', 'dtpExternalProgram', String(o.dtpExternalProgram), e.name);
+    e.applied.push(`DTP started by external program ${o.dtpExternalProgram}`);
+  }
+}
+
+function applyRenamesAndRemovals(e: DestEdit, o: OpenHubUpdateOptions): void {
+  const renames = Object.entries(o.renameFields ?? {});
+  if (renames.length) {
+    for (const [from, toRaw] of renames) {
+      const to = toRaw.trim().toUpperCase();
+      assertValidFieldName(to);
+      e.xml = renameField(e.xml, from, to, e.name);
+    }
+    e.applied.push(`fields renamed ${renames.map(([from, to]) => `${from} to ${to.trim().toUpperCase()}`).join(', ')}`);
+  }
+
+  if (o.removeFields?.length) {
+    for (const raw of o.removeFields) {
+      const block = elementBlock(e.xml, raw);
+      if (!block) throw new Error(`field ${raw} is not a field of Open Hub Destination ${e.name}.`);
+      e.xml = e.xml.replace(block[0], '');
+      e.xml = e.xml.replace(new RegExp(`<keyElement>#///${raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}</keyElement>`), '');
+    }
+    e.applied.push(`fields removed ${o.removeFields.join(', ')}`);
+  }
+}
+
+function applyNewFields(e: DestEdit, o: OpenHubUpdateOptions, isTable: boolean): void {
+  if (!o.fields?.length) return;
+  const added: string[] = [];
+  const keys: string[] = [];
+  for (const f of o.fields) {
+    if (elementBlock(e.xml, f.name.toUpperCase())) continue;
+    e.xml = e.xml.replace(/<keyElement>|<tlogoProperties\b/, (m) => buildDestElement(f) + m);
+    added.push(f.name.toUpperCase());
+    if (f.isKey) keys.push(f.name.toUpperCase());
+  }
+  if (keys.length) {
+    if (!isTable || attr(databaseTag(e.xml), 'useTechnicalKey') === 'true') {
+      throw new Error('is_key needs a table destination with a semantic key.');
+    }
+    e.xml = e.xml.replace(/<tlogoProperties\b/, keys.map((k) => `<keyElement>#///${k}</keyElement>`).join('') + '<tlogoProperties');
+  }
+  e.applied.push(added.length ? `fields added ${added.join(', ')}` : 'no new fields (all exist)');
+}
+
+function setExternalFormat(e: DestEdit, raw: string, on: boolean): void {
+  const block = elementBlock(e.xml, raw);
+  if (!block) throw new Error(`field ${raw} is not a field of Open Hub Destination ${e.name}.`);
+  let el = block[0];
+  const openTag = el.match(/<element\b[^>]*>/)![0];
+  let newTag = setTagAttr(openTag, 'externalFormat', String(on));
+  if (on) {
+    const inlineTag = el.match(/<inlineType\b[^>]*>/)?.[0] ?? '';
+    newTag = setTagAttr(newTag, 'outputLength', String(externalOutputLength(inlineTag)));
+    newTag = setTagAttr(newTag, 'outputDataType', /name="(STRG|SSTR|RSTR)"/.test(inlineTag) ? 'STRG' : 'CHAR');
+  } else {
+    newTag = newTag.replace(/\soutputDataType="[^"]*"/, '');
+  }
+  el = el.replace(openTag, newTag);
+  e.xml = e.xml.replace(block[0], () => el);
+}
+
+function applyExternalFormats(e: DestEdit, o: OpenHubUpdateOptions): void {
+  const formatChanges: Array<[string[] | undefined, boolean]> = [[o.externalFormatOn, true], [o.externalFormatOff, false]];
+  for (const [list, on] of formatChanges) {
+    for (const raw of list ?? []) setExternalFormat(e, raw, on);
+    if (list?.length) e.applied.push(`external format ${on ? 'on' : 'off'} for ${list.join(', ')}`);
+  }
+}
+
+/** The editor refuses a key whose external output lengths exceed 449 characters. */
+function assertKeyOutputLength(xml: string): void {
+  const keyNames = [...xml.matchAll(/<keyElement>#\/\/\/([^<]+)<\/keyElement>/g)].map((m) => m[1]);
+  let sum = 0;
+  for (const k of keyNames) {
+    const tag = elementBlock(xml, k)?.[0].match(/<element\b[^>]*>/)?.[0] ?? '';
+    if (attr(tag, 'externalFormat') === 'true') sum += Number(attr(tag, 'outputLength') || 0);
+  }
+  if (sum > 449) throw new Error(`The external output lengths of the key fields add up to ${sum}, more than the 449 characters the modeling tools allow.`);
+}
+
+/** Apply every requested change to the document, in the order the editor applies them. */
+function applyUpdateOptions(e: DestEdit, o: OpenHubUpdateOptions): void {
+  const destType = attr(rootTag(e.xml), 'destinationType');
+  const isTable = destType === 'TAB';
+  const isFile = destType === 'FILE';
+
+  applyDescription(e, o);
+  assertOptionsFitType(o, e.name, destType);
+
+  if (isTable) {
+    applyTableOptions(e, o);
+  } else if (o.keyFields !== undefined) {
+    throw new Error(`key_fields apply to a table destination only; ${e.name} is a ${destType} destination.`);
+  }
+  if (isFile) applyFileOptions(e, o);
+
+  applyNotification(e, o);
+  applyRenamesAndRemovals(e, o);
+  applyNewFields(e, o, isTable);
+  applyExternalFormats(e, o);
+  if (isTable && o.externalFormatOn?.length) assertKeyOutputLength(e.xml);
+}
+
 /**
  * Change an Open Hub Destination as the modeling tools' editor does: the document is read,
  * changed in place and written back. The destination type itself is not switched here, since
@@ -478,214 +775,9 @@ export async function bwUpdateOpenHub(client: BwClient, openHubName: string, o: 
   try {
     const got = await client.get(`${path}?forceCacheUpdate=true`, destMedia);
     const timestamp = got.headers['timestamp'] ?? got.headers['TIMESTAMP'];
-    let xml = got.body;
-    const destType = attr(xml.match(/<dest:destination\b[^>]*>/)?.[0] ?? '', 'destinationType');
-    const isTable = destType === 'TAB';
-    const isFile = destType === 'FILE';
-
-    if (o.description !== undefined) {
-      const at = xml.indexOf('<element');
-      const head = at >= 0 ? xml.slice(0, at) : xml;
-      const tag = `<endUserTexts label="${escapeXmlAttr(o.description)}"/>`;
-      xml = /<endUserTexts\b[^>]*\/>/.test(head)
-        ? head.replace(/<endUserTexts\b[^>]*\/>/, tag) + (at >= 0 ? xml.slice(at) : '')
-        : xml.replace(/(<dest:destination\b[^>]*>)/, `$1${tag}`);
-      applied.push('description');
-    }
-
-    const dbOptions = o.writeMode !== undefined || o.useTechnicalKey !== undefined || o.connectionType !== undefined || o.dbConnectionName !== undefined;
-    if (dbOptions && !isTable) throw new Error(`Open Hub Destination ${name} is a ${destType} destination; the database options apply to a table destination only.`);
-    const fileOptions = o.fileType !== undefined || o.fileName !== undefined || o.separator !== undefined || o.fileOnAppServer !== undefined || o.serverName !== undefined || o.logicalFileName !== undefined || o.directory !== undefined;
-    if (fileOptions && !isFile) throw new Error(`Open Hub Destination ${name} is a ${destType} destination; the file options apply to a file destination only.`);
-
-    if (isTable) {
-      const dbTag = () => xml.match(/<databaseProperties\b[^>]*>/)?.[0] ?? '';
-      const technicalKey = o.useTechnicalKey ?? attr(dbTag(), 'useTechnicalKey') === 'true';
-      const writeMode = o.writeMode ?? attr(dbTag(), 'writeMode');
-      if (o.useTechnicalKey !== undefined) {
-        xml = setElementAttr(xml, 'databaseProperties', 'useTechnicalKey', String(o.useTechnicalKey), name);
-        applied.push(`technical key ${o.useTechnicalKey}`);
-        if (o.useTechnicalKey) {
-          // The editor clears the semantic key and turns overwrite into delete-and-insert.
-          if (/<keyElement>/.test(xml)) {
-            xml = xml.replace(/<keyElement>[^<]*<\/keyElement>/g, '');
-            applied.push('semantic key removed (technical key)');
-          }
-          if (writeMode === 'OVERWRITE' && o.writeMode === undefined) {
-            xml = setElementAttr(xml, 'databaseProperties', 'writeMode', 'DEL_INSERT', name);
-            applied.push('write mode DEL_INSERT (overwrite needs a semantic key)');
-          }
-        }
-      }
-      if (o.writeMode !== undefined) {
-        if (technicalKey && o.writeMode === 'OVERWRITE') {
-          throw new Error('write_mode "OVERWRITE" needs a semantic key; with a technical key only "INSERT" or "DEL_INSERT" are possible.');
-        }
-        xml = setElementAttr(xml, 'databaseProperties', 'writeMode', o.writeMode, name);
-        applied.push(`write mode ${o.writeMode}`);
-      }
-      if (o.connectionType !== undefined) {
-        const connectionName = o.dbConnectionName ?? attr(dbTag(), 'dbConnectionName');
-        if (o.connectionType !== 'LOCAL' && !connectionName) throw new Error(`connection_type "${o.connectionType}" requires db_connection_name.`);
-        xml = setElementAttr(xml, 'databaseProperties', 'connectionType', o.connectionType, name);
-        if (o.connectionType === 'LOCAL' && o.dbConnectionName === undefined) xml = setElementAttr(xml, 'databaseProperties', 'dbConnectionName', '', name);
-        applied.push(`connection type ${o.connectionType}`);
-      }
-      if (o.dbConnectionName !== undefined) {
-        xml = setElementAttr(xml, 'databaseProperties', 'dbConnectionName', escapeXmlAttr(o.dbConnectionName), name);
-        applied.push(`connection name ${o.dbConnectionName || '(none)'}`);
-      }
-      if (o.keyFields !== undefined) {
-        if (technicalKey) throw new Error('key_fields cannot be set while the technical key is used; set use_technical_key false first.');
-        const names = o.keyFields.map((f) => f.trim()).filter(Boolean);
-        for (const f of names) {
-          if (!elementBlock(xml, f) && !(o.fields ?? []).some((n) => n.name.toUpperCase() === f.toUpperCase())) {
-            throw new Error(`key field ${f} is not a field of Open Hub Destination ${name}. bw_get_open_hub lists the field names, including any $BIC$ prefix.`);
-          }
-        }
-        xml = xml.replace(/<keyElement>[^<]*<\/keyElement>/g, '');
-        const keyXml = names.map((f) => `<keyElement>#///${f}</keyElement>`).join('');
-        xml = xml.replace(/<tlogoProperties\b/, `${keyXml}<tlogoProperties`);
-        applied.push(`key fields ${names.join(', ') || '(none)'}`);
-      }
-    } else if (o.keyFields !== undefined) {
-      throw new Error(`key_fields apply to a table destination only; ${name} is a ${destType} destination.`);
-    }
-
-    if (isFile) {
-      const fpTag = () => xml.match(/<fileProperties\b[^>]*>/)?.[0] ?? '';
-      if (o.fileType !== undefined) {
-        const lit = FILE_TYPE_LITERALS[o.fileType];
-        xml = setElementAttr(xml, 'fileProperties', 'fileType', lit.literal, name);
-        const current = attr(fpTag(), 'fileName');
-        if (o.fileName === undefined && current.includes('.')) {
-          xml = setElementAttr(xml, 'fileProperties', 'fileName', current.replace(/\.[^.]*$/, '') + lit.extension, name);
-        }
-        if (o.fileType === 'XML' && attr(fpTag(), 'isSapStandardXml') !== 'true' && attr(fpTag(), 'isStandardBinaryXml') !== 'true') {
-          xml = setElementAttr(xml, 'fileProperties', 'isSapStandardXml', 'true', name);
-        }
-        applied.push(`file type ${o.fileType}`);
-      }
-      if (o.fileName !== undefined) {
-        xml = setElementAttr(xml, 'fileProperties', 'fileName', escapeXmlAttr(o.fileName), name);
-        applied.push(`file name ${o.fileName}`);
-      }
-      if (o.separator !== undefined) {
-        if (attr(fpTag(), 'fileType') !== 'FILE') throw new Error('separator applies to a CSV file only.');
-        if (o.separator.length !== 1) throw new Error('separator must be exactly one character.');
-        xml = setElementAttr(xml, 'fileProperties', 'separator', escapeXmlAttr(o.separator), name);
-        applied.push(`separator ${o.separator}`);
-      }
-      if (o.fileOnAppServer !== undefined) {
-        xml = setElementAttr(xml, 'fileProperties', 'isFileOnAppserver', String(o.fileOnAppServer), name);
-        if (!o.fileOnAppServer) {
-          // The editor drops the logical file name and the directory when the file leaves the server.
-          xml = setElementAttr(xml, 'fileProperties', 'isLogicalFileNameSet', 'false', name);
-          xml = setElementAttr(xml, 'fileProperties', 'path', o.directory !== undefined ? escapeXmlAttr(o.directory) : '', name);
-        }
-        applied.push(`file on application server ${o.fileOnAppServer}`);
-      }
-      const onServer = attr(fpTag(), 'isFileOnAppserver') === 'true';
-      if (o.serverName !== undefined) {
-        if (!onServer) throw new Error('server_name applies to a file on the application server.');
-        xml = setElementAttr(xml, 'fileProperties', 'serverName', escapeXmlAttr(o.serverName), name);
-        applied.push(`server ${o.serverName}`);
-      }
-      if (o.logicalFileName !== undefined) {
-        if (!onServer) throw new Error('logical_file_name applies to a file on the application server.');
-        xml = setElementAttr(xml, 'fileProperties', 'isLogicalFileNameSet', String(o.logicalFileName !== ''), name);
-        xml = setElementAttr(xml, 'fileProperties', 'logicalFileName', escapeXmlAttr(o.logicalFileName), name);
-        applied.push(o.logicalFileName ? `logical file name ${o.logicalFileName}` : 'logical file name removed');
-      }
-      if (o.directory !== undefined && o.fileOnAppServer !== false) {
-        // The server keeps its work directory for a file on the application server, whatever is sent.
-        if (onServer) throw new Error('directory applies to a file on the local workstation; on the application server the server always uses its work directory.');
-        xml = setElementAttr(xml, 'fileProperties', 'path', escapeXmlAttr(o.directory), name);
-        applied.push(`directory ${o.directory || '(none)'}`);
-      }
-    }
-
-    if (o.sendNotificationRfc !== undefined || o.rfcDestination !== undefined) {
-      const send = o.sendNotificationRfc ?? attr(xml.match(/<dest:destination\b[^>]*>/)?.[0] ?? '', 'sendNotificationRFC') === 'true';
-      if (send && !(o.rfcDestination ?? attr(xml.match(/<dest:destination\b[^>]*>/)?.[0] ?? '', 'sendNotificationRFCDest'))) {
-        throw new Error('send_notification_rfc needs rfc_destination, the RFC destination that is notified after a load.');
-      }
-      xml = setElementAttr(xml, 'dest:destination', 'sendNotificationRFC', String(send), name);
-      xml = setElementAttr(xml, 'dest:destination', 'sendNotificationRFCDest', send ? escapeXmlAttr(o.rfcDestination ?? '') : '', name);
-      applied.push(send ? `RFC notification to ${o.rfcDestination}` : 'RFC notification off');
-    }
-    if (o.dtpExternalProgram !== undefined) {
-      xml = setElementAttr(xml, 'dest:destination', 'dtpExternalProgram', String(o.dtpExternalProgram), name);
-      applied.push(`DTP started by external program ${o.dtpExternalProgram}`);
-    }
-
-    const renames = Object.entries(o.renameFields ?? {});
-    if (renames.length) {
-      for (const [from, toRaw] of renames) {
-        const to = toRaw.trim().toUpperCase();
-        assertValidFieldName(to);
-        xml = renameField(xml, from, to, name);
-      }
-      applied.push(`fields renamed ${renames.map(([from, to]) => `${from} to ${to.trim().toUpperCase()}`).join(', ')}`);
-    }
-
-    if (o.removeFields?.length) {
-      for (const raw of o.removeFields) {
-        const block = elementBlock(xml, raw);
-        if (!block) throw new Error(`field ${raw} is not a field of Open Hub Destination ${name}.`);
-        xml = xml.replace(block[0], '');
-        xml = xml.replace(new RegExp(`<keyElement>#///${raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}</keyElement>`), '');
-      }
-      applied.push(`fields removed ${o.removeFields.join(', ')}`);
-    }
-    if (o.fields?.length) {
-      const added: string[] = [];
-      const keys: string[] = [];
-      for (const f of o.fields) {
-        if (elementBlock(xml, f.name.toUpperCase())) continue;
-        xml = xml.replace(/<keyElement>|<tlogoProperties\b/, (m) => buildDestElement(f) + m);
-        added.push(f.name.toUpperCase());
-        if (f.isKey) keys.push(f.name.toUpperCase());
-      }
-      if (keys.length) {
-        if (!isTable || attr(xml.match(/<databaseProperties\b[^>]*>/)?.[0] ?? '', 'useTechnicalKey') === 'true') {
-          throw new Error('is_key needs a table destination with a semantic key.');
-        }
-        xml = xml.replace(/<tlogoProperties\b/, keys.map((k) => `<keyElement>#///${k}</keyElement>`).join('') + '<tlogoProperties');
-      }
-      applied.push(added.length ? `fields added ${added.join(', ')}` : 'no new fields (all exist)');
-    }
-
-    const formatChanges: Array<[string[] | undefined, boolean]> = [[o.externalFormatOn, true], [o.externalFormatOff, false]];
-    for (const [list, on] of formatChanges) {
-      for (const raw of list ?? []) {
-        const block = elementBlock(xml, raw);
-        if (!block) throw new Error(`field ${raw} is not a field of Open Hub Destination ${name}.`);
-        let el = block[0];
-        const openTag = el.match(/<element\b[^>]*>/)![0];
-        let newTag = setTagAttr(openTag, 'externalFormat', String(on));
-        if (on) {
-          const inlineTag = el.match(/<inlineType\b[^>]*>/)?.[0] ?? '';
-          newTag = setTagAttr(newTag, 'outputLength', String(externalOutputLength(inlineTag)));
-          newTag = setTagAttr(newTag, 'outputDataType', /name="(STRG|SSTR|RSTR)"/.test(inlineTag) ? 'STRG' : 'CHAR');
-        } else {
-          newTag = newTag.replace(/\soutputDataType="[^"]*"/, '');
-        }
-        el = el.replace(openTag, newTag);
-        xml = xml.replace(block[0], () => el);
-      }
-      if (list?.length) applied.push(`external format ${on ? 'on' : 'off'} for ${list.join(', ')}`);
-    }
-    if (isTable && o.externalFormatOn?.length) {
-      // The editor refuses a key whose external output lengths exceed 449 characters.
-      const keyNames = [...xml.matchAll(/<keyElement>#\/\/\/([^<]+)<\/keyElement>/g)].map((m) => m[1]);
-      let sum = 0;
-      for (const k of keyNames) {
-        const tag = elementBlock(xml, k)?.[0].match(/<element\b[^>]*>/)?.[0] ?? '';
-        if (attr(tag, 'externalFormat') === 'true') sum += Number(attr(tag, 'outputLength') || 0);
-      }
-      if (sum > 449) throw new Error(`The external output lengths of the key fields add up to ${sum}, more than the 449 characters the modeling tools allow.`);
-    }
+    const edit: DestEdit = { xml: got.body, name, applied };
+    applyUpdateOptions(edit, o);
+    let xml = edit.xml;
 
     if (applied.length === 0) {
       return JSON.stringify({ success: true, open_hub_name: name, message: 'Nothing to change.' });
@@ -764,57 +856,58 @@ function escapeXmlAttr(value: string): string {
     .replace(/"/g, '&quot;');
 }
 
-function validateCreateOptions(o: OpenHubCreateOptions): void {
-  if (o.destinationType === 'TAB') {
-    if (o.useTechnicalKey && o.writeMode === 'OVERWRITE') {
-      throw new Error('write_mode "OVERWRITE" needs a semantic key: with use_technical_key the modeling tools only allow "INSERT" or "DEL_INSERT".');
-    }
-    if (o.connectionType && o.connectionType !== 'LOCAL' && !o.dbConnectionName) {
-      throw new Error(`connection_type "${o.connectionType}" requires db_connection_name.`);
-    }
-    if (o.fileType || o.fileName || o.separator || o.fileOnAppServer !== undefined || o.serverName || o.logicalFileName || o.directory) {
-      throw new Error('File options are only valid for destination_type "FILE".');
-    }
-  } else {
-    if (o.writeMode || o.useTechnicalKey !== undefined || o.connectionType || o.dbConnectionName) {
-      throw new Error('Database options are only valid for destination_type "TAB".');
-    }
-    if (o.logicalFileName && !o.fileOnAppServer) {
-      throw new Error('logical_file_name is only available for a file on the application server (file_on_app_server: true).');
-    }
-    if (o.directory && o.fileOnAppServer) {
-      throw new Error('directory applies to a file on the local workstation only: on the application server the server always uses its work directory on create.');
-    }
-    if (!o.fileOnAppServer && !o.directory) {
-      throw new Error('A file on the local workstation needs directory (the activation check refuses an empty path).');
-    }
-    if (o.separator !== undefined && o.fileType && o.fileType !== 'CSV') {
-      throw new Error('separator applies to file_type "CSV" only.');
-    }
-    if (o.separator !== undefined && o.separator.length !== 1) {
-      throw new Error('separator must be exactly one character.');
-    }
+function validateTableCreateOptions(o: OpenHubCreateOptions): void {
+  if (o.useTechnicalKey && o.writeMode === 'OVERWRITE') {
+    throw new Error('write_mode "OVERWRITE" needs a semantic key: with use_technical_key the modeling tools only allow "INSERT" or "DEL_INSERT".');
+  }
+  if (o.connectionType && o.connectionType !== 'LOCAL' && !o.dbConnectionName) {
+    throw new Error(`connection_type "${o.connectionType}" requires db_connection_name.`);
+  }
+  if (o.fileType || o.fileName || o.separator || o.fileOnAppServer !== undefined || o.serverName || o.logicalFileName || o.directory) {
+    throw new Error('File options are only valid for destination_type "FILE".');
   }
 }
 
-function buildPropertiesXml(name: string, o: OpenHubCreateOptions): string {
-  if (o.destinationType === 'TAB') {
-    const attrs: string[] = [];
-    if (o.writeMode) attrs.push(`writeMode="${o.writeMode}"`);
-    if (o.useTechnicalKey !== undefined) attrs.push(`useTechnicalKey="${o.useTechnicalKey}"`);
-    if (o.connectionType) attrs.push(`connectionType="${o.connectionType}"`);
-    if (o.dbConnectionName) attrs.push(`dbConnectionName="${escapeXmlAttr(o.dbConnectionName)}"`);
-    return `  <databaseProperties${attrs.length ? ' ' + attrs.join(' ') : ''}/>\n`;
+function validateFileCreateOptions(o: OpenHubCreateOptions): void {
+  if (o.writeMode || o.useTechnicalKey !== undefined || o.connectionType || o.dbConnectionName) {
+    throw new Error('Database options are only valid for destination_type "TAB".');
   }
+  if (o.logicalFileName && !o.fileOnAppServer) {
+    throw new Error('logical_file_name is only available for a file on the application server (file_on_app_server: true).');
+  }
+  if (o.directory && o.fileOnAppServer) {
+    throw new Error('directory applies to a file on the local workstation only: on the application server the server always uses its work directory on create.');
+  }
+  if (!o.fileOnAppServer && !o.directory) {
+    throw new Error('A file on the local workstation needs directory (the activation check refuses an empty path).');
+  }
+  if (o.separator !== undefined && o.fileType && o.fileType !== 'CSV') {
+    throw new Error('separator applies to file_type "CSV" only.');
+  }
+  if (o.separator !== undefined && o.separator.length !== 1) {
+    throw new Error('separator must be exactly one character.');
+  }
+}
+
+function validateCreateOptions(o: OpenHubCreateOptions): void {
+  if (o.destinationType === 'TAB') {
+    validateTableCreateOptions(o);
+  } else {
+    validateFileCreateOptions(o);
+  }
+}
+
+function buildDatabasePropertiesXml(o: OpenHubCreateOptions): string {
   const attrs: string[] = [];
-  const fileType = o.fileType ?? 'CSV';
-  const lit = FILE_TYPE_LITERALS[fileType];
-  attrs.push(`fileType="${lit.literal}"`);
-  // The modeling tools name the file after the destination and swap the extension with the type.
-  const baseName = (o.fileName ?? name).replace(/\.[^.]*$/, '');
-  attrs.push(`fileName="${escapeXmlAttr(o.fileName && /\.[^.]+$/.test(o.fileName) ? o.fileName : baseName + lit.extension)}"`);
-  if (fileType === 'CSV') attrs.push(`separator="${escapeXmlAttr(o.separator ?? ';')}"`);
-  if (fileType === 'XML') attrs.push(`isSapStandardXml="true" isStandardBinaryXml="false"`);
+  if (o.writeMode) attrs.push(`writeMode="${o.writeMode}"`);
+  if (o.useTechnicalKey !== undefined) attrs.push(`useTechnicalKey="${o.useTechnicalKey}"`);
+  if (o.connectionType) attrs.push(`connectionType="${o.connectionType}"`);
+  if (o.dbConnectionName) attrs.push(`dbConnectionName="${escapeXmlAttr(o.dbConnectionName)}"`);
+  return `  <databaseProperties${attrs.length ? ' ' + attrs.join(' ') : ''}/>\n`;
+}
+
+function fileLocationAttrs(o: OpenHubCreateOptions): string[] {
+  const attrs: string[] = [];
   if (o.fileOnAppServer) {
     attrs.push(`isFileOnAppserver="true"`);
     if (o.serverName) attrs.push(`serverName="${escapeXmlAttr(o.serverName)}"`);
@@ -824,6 +917,21 @@ function buildPropertiesXml(name: string, o: OpenHubCreateOptions): string {
   } else if (o.directory) {
     attrs.push(`path="${escapeXmlAttr(o.directory)}"`);
   }
+  return attrs;
+}
+
+function buildPropertiesXml(name: string, o: OpenHubCreateOptions): string {
+  if (o.destinationType === 'TAB') return buildDatabasePropertiesXml(o);
+  const attrs: string[] = [];
+  const fileType = o.fileType ?? 'CSV';
+  const lit = FILE_TYPE_LITERALS[fileType];
+  attrs.push(`fileType="${lit.literal}"`);
+  // The modeling tools name the file after the destination and swap the extension with the type.
+  const baseName = (o.fileName ?? name).replace(/\.[^.]*$/, '');
+  attrs.push(`fileName="${escapeXmlAttr(o.fileName && /\.[^.]+$/.test(o.fileName) ? o.fileName : baseName + lit.extension)}"`);
+  if (fileType === 'CSV') attrs.push(`separator="${escapeXmlAttr(o.separator ?? ';')}"`);
+  if (fileType === 'XML') attrs.push(`isSapStandardXml="true" isStandardBinaryXml="false"`);
+  attrs.push(...fileLocationAttrs(o));
   return `  <fileProperties ${attrs.join(' ')}/>\n`;
 }
 

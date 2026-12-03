@@ -149,6 +149,63 @@ interface FilterRange {
   keyfl?: string;
 }
 
+/** The datastore field a condition names, checked for selective deletion. */
+function findDeletionField(
+  cond: SelectiveDeletionCondition,
+  fields: DatastoreField[],
+  isAllowed: (f: DatastoreField) => boolean,
+  allowed: string[],
+  adsoName: string,
+): DatastoreField {
+  const wanted = (cond.field ?? '').toUpperCase();
+  const field = fields.find(
+    (f) => f.fieldname.toUpperCase() === wanted || f.fieldnameInTable.toUpperCase() === wanted,
+  );
+  if (!field) {
+    throw new Error(
+      `Field "${cond.field}" does not exist in ${adsoName.toUpperCase()}. ` +
+      `Allowed: ${allowed.join(', ')}.`,
+    );
+  }
+  if (!isAllowed(field)) {
+    throw new Error(
+      `Field "${field.fieldname}" is not available for selective deletion. ` +
+      `Allowed: ${allowed.join(', ')}.`,
+    );
+  }
+  return field;
+}
+
+/** The validated select-option row of one condition. */
+function buildFilterRange(cond: SelectiveDeletionCondition, field: DatastoreField): FilterRange {
+  const sign = (cond.sign ?? 'I').toUpperCase();
+  if (sign !== 'I' && sign !== 'E') {
+    throw new Error(`sign must be "I" or "E", got "${cond.sign}".`);
+  }
+  const option = (cond.option ?? 'EQ').toUpperCase();
+  if (!RANGE_OPTIONS.has(option)) {
+    throw new Error(`option must be one of ${[...RANGE_OPTIONS].join(', ')}, got "${cond.option}".`);
+  }
+  const noCp = Boolean(field.conversionExit) || field.datatype === 'DATS' || field.datatype === 'TIMS';
+  if (option === 'CP' && noCp) {
+    throw new Error(
+      `Field "${field.fieldname}" has a conversion exit or is a date/time field; BW does not ` +
+      `accept the pattern option CP there. Use EQ or BT.`,
+    );
+  }
+  if (option === 'BT' && (cond.high === undefined || cond.high === '')) {
+    throw new Error(`option BT on field "${field.fieldname}" needs high.`);
+  }
+  if (cond.low === undefined || cond.low === null) {
+    throw new Error(`Condition on field "${field.fieldname}" needs low.`);
+  }
+
+  const range: FilterRange = { sign, option, low: String(cond.low) };
+  if (option === 'BT') range.high = String(cond.high);
+  if (range.low || range.high) range.keyfl = 'X';
+  return range;
+}
+
 /**
  * bw_delete_adso_data_selective — delete the rows of an aDSO that match a set of conditions, or
  * simulate it. BW picks the tables by aDSO type and reports a count per table; the returned
@@ -187,49 +244,8 @@ export async function bwDeleteAdsoDataSelective(
 
   const grouped = new Map<string, { field: DatastoreField; ranges: FilterRange[] }>();
   for (const cond of conditions) {
-    const wanted = (cond.field ?? '').toUpperCase();
-    const field = fields.find(
-      (f) => f.fieldname.toUpperCase() === wanted || f.fieldnameInTable.toUpperCase() === wanted,
-    );
-    if (!field) {
-      throw new Error(
-        `Field "${cond.field}" does not exist in ${adsoName.toUpperCase()}. ` +
-        `Allowed: ${allowed.join(', ')}.`,
-      );
-    }
-    if (!isAllowed(field)) {
-      throw new Error(
-        `Field "${field.fieldname}" is not available for selective deletion. ` +
-        `Allowed: ${allowed.join(', ')}.`,
-      );
-    }
-
-    const sign = (cond.sign ?? 'I').toUpperCase();
-    if (sign !== 'I' && sign !== 'E') {
-      throw new Error(`sign must be "I" or "E", got "${cond.sign}".`);
-    }
-    const option = (cond.option ?? 'EQ').toUpperCase();
-    if (!RANGE_OPTIONS.has(option)) {
-      throw new Error(`option must be one of ${[...RANGE_OPTIONS].join(', ')}, got "${cond.option}".`);
-    }
-    const noCp = Boolean(field.conversionExit) || field.datatype === 'DATS' || field.datatype === 'TIMS';
-    if (option === 'CP' && noCp) {
-      throw new Error(
-        `Field "${field.fieldname}" has a conversion exit or is a date/time field; BW does not ` +
-        `accept the pattern option CP there. Use EQ or BT.`,
-      );
-    }
-    if (option === 'BT' && (cond.high === undefined || cond.high === '')) {
-      throw new Error(`option BT on field "${field.fieldname}" needs high.`);
-    }
-    if (cond.low === undefined || cond.low === null) {
-      throw new Error(`Condition on field "${field.fieldname}" needs low.`);
-    }
-
-    const range: FilterRange = { sign, option, low: String(cond.low) };
-    if (option === 'BT') range.high = String(cond.high);
-    if (range.low || range.high) range.keyfl = 'X';
-
+    const field = findDeletionField(cond, fields, isAllowed, allowed, adsoName);
+    const range = buildFilterRange(cond, field);
     const entry = grouped.get(field.fieldname) ?? { field, ranges: [] };
     entry.ranges.push(range);
     grouped.set(field.fieldname, entry);
