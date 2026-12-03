@@ -150,3 +150,6 @@ CLAUDE.md
 # Local test plans and temporary files
 TESTING_BTP_PLAN.md
 json
+
+# SonarQube regulatory reports
+bw-modeling-mcp - main - regulatory report/
