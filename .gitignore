@@ -153,3 +153,7 @@ json
 
 # SonarQube regulatory reports
 bw-modeling-mcp - main - regulatory report/
+
+# DLP (Data Loss Prevention) temporary and configuration files
+.sec.endpointdlp
+*.endpointdlp

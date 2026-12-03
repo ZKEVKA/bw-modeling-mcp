@@ -45,7 +45,7 @@
     "axios": "^1.7.0",
     "express": "^5.2.1",
     "express-rate-limit": "^8.7.4",
-    "fast-xml-parser": "^4.3.0"
+    "fast-xml-parser": "^5.12.1"
   },
   "devDependencies": {
     "@anthropic-ai/sdk": "^1.8.0",
@@ -62,5 +62,8 @@
     "url": "git+https://github.com/dnic-dev/bw-modeling-mcp.git"
   },
   "author": "David Nicolay",
-  "license": "MIT"
+  "license": "MIT",
+  "overrides": {
+    "uri-js": "npm:uri-js-replace@^1.0.3"
+  }
 }
