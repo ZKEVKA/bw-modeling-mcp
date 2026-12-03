@@ -123,6 +123,51 @@ export interface CreateTransformationArgs {
   activate?: boolean;
 }
 
+/** The minimal create document (manually constructed — see payloads/trfn_create.md). */
+function transformationCreateBody(p: {
+  trfnName: string;
+  trfnLower: string;
+  language: string;
+  masterSystem: string;
+  responsible: string;
+  srcType: string;
+  srcName: string;
+  tgtType: string;
+  tgtName: string;
+  args: CreateTransformationArgs;
+}): string {
+  const { trfnName, trfnLower, language, masterSystem, responsible, srcType, srcName, tgtType, tgtName, args } = p;
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<trfn:transformation
+  xmlns:adtcore="http://www.sap.com/adt/core"
+  xmlns:atom="http://www.w3.org/2005/Atom"
+  xmlns:trfn="http://www.sap.com/bw/modeling/Trfn.ecore"
+  description=""
+  endRoutine=""
+  expertRoutine=""
+  name="${trfnName}"
+  startRoutine="">
+  <tlogoProperties
+    adtcore:language="${language}"
+    adtcore:name="${trfnName}"
+    adtcore:type="TRFN"
+    adtcore:version="inactive"
+    adtcore:masterLanguage="${language}"
+    adtcore:masterSystem="${masterSystem}"
+    adtcore:responsible="${responsible}">
+    <atom:link
+      href="/sap/bw/modeling/trfn/${bwSeg(trfnLower)}/m"
+      rel="self"
+      type="application/vnd.sap-bw-modeling.trfn+xml"/>
+    <objectVersion>M</objectVersion>
+    <objectStatus>inactive</objectStatus>
+    <contentState>NEW</contentState>
+  </tlogoProperties>
+  <source description="" id="0" name="${srcType === 'RSDS' ? srcName.padEnd(30) + (args.source_system ?? '').toUpperCase().padEnd(10) : srcName}"${args.source_object_subtype ? ` subType="${args.source_object_subtype.toUpperCase()}"` : ''} type="${srcType}"/>
+  <target description="" id="0" name="${tgtName}"${args.target_object_subtype ? ` subType="${args.target_object_subtype.toUpperCase()}"` : ''} type="${tgtType}"/>
+</trfn:transformation>`;
+}
+
 /**
  * bw_create_transformation — create a new Transformation (inactive).
  *
@@ -187,35 +232,9 @@ export async function bwCreateTransformation(
   const lockHandle = lockHandleMatch[1];
 
   // Step 3: POST minimal XML (manually constructed — see payloads/trfn_create.md)
-  const postBody = `<?xml version="1.0" encoding="UTF-8"?>
-<trfn:transformation
-  xmlns:adtcore="http://www.sap.com/adt/core"
-  xmlns:atom="http://www.w3.org/2005/Atom"
-  xmlns:trfn="http://www.sap.com/bw/modeling/Trfn.ecore"
-  description=""
-  endRoutine=""
-  expertRoutine=""
-  name="${trfnName}"
-  startRoutine="">
-  <tlogoProperties
-    adtcore:language="${language}"
-    adtcore:name="${trfnName}"
-    adtcore:type="TRFN"
-    adtcore:version="inactive"
-    adtcore:masterLanguage="${language}"
-    adtcore:masterSystem="${masterSystem}"
-    adtcore:responsible="${responsible}">
-    <atom:link
-      href="/sap/bw/modeling/trfn/${bwSeg(trfnLower)}/m"
-      rel="self"
-      type="application/vnd.sap-bw-modeling.trfn+xml"/>
-    <objectVersion>M</objectVersion>
-    <objectStatus>inactive</objectStatus>
-    <contentState>NEW</contentState>
-  </tlogoProperties>
-  <source description="" id="0" name="${srcType === 'RSDS' ? srcName.padEnd(30) + (args.source_system ?? '').toUpperCase().padEnd(10) : srcName}"${args.source_object_subtype ? ` subType="${args.source_object_subtype.toUpperCase()}"` : ''} type="${srcType}"/>
-  <target description="" id="0" name="${tgtName}"${args.target_object_subtype ? ` subType="${args.target_object_subtype.toUpperCase()}"` : ''} type="${tgtType}"/>
-</trfn:transformation>`;
+  const postBody = transformationCreateBody({
+    trfnName, trfnLower, language, masterSystem, responsible, srcType, srcName, tgtType, tgtName, args,
+  });
 
   const copyParams = args.copy_from_transformation
     ? `&copyFromObjectName=${args.copy_from_transformation.toUpperCase()}&copyFromObjectType=TRFN`
@@ -356,11 +375,35 @@ function summarizeTransformation(
   // ── Header attributes ─────────────────────────────────────────────────────
   const attr = (key: string) =>
     xml.match(new RegExp(`\\b${key}="([^"]*)"`))?.[1] ?? '';
+  lines.push(...summarizeHeader(xml, attr));
 
+  // ── Routines ──────────────────────────────────────────────────────────────
+  // Also scan rule groups for routinetype=START/END/EXPERT (modern BW/4 style)
+  const ruleMatches = [...xml.matchAll(/<rule\b([^>]*)>([\s\S]*?)<\/rule>/g)];
+  lines.push(...summarizeRoutines(attr, ruleMatches));
+
+  const aggregations = targetAggregations(xml);
+  const groups = summarizeRuleGroups(xml);
+  lines.push(...groups.lines);
+
+  if (ruleMatches.length > 0) {
+    lines.push('');
+    lines.push('── Field Mappings ──');
+    for (const rm of ruleMatches) {
+      lines.push(...summarizeRule(rm, xml, groups.groupOfRule.get(rm[0]), aggregations));
+    }
+  }
+
+  lines.push(...summarizeSegmentFields(xml, 'source'));
+  lines.push(...summarizeSegmentFields(xml, 'target'));
+
+  return lines.join('\n');
+}
+
+/** Description, program, switches, grouping, source and target of the summary header. */
+function summarizeHeader(xml: string, attr: (key: string) => string): string[] {
+  const lines: string[] = [];
   const description      = attr('description');
-  const startRoutine     = attr('startRoutine');
-  const endRoutine       = attr('endRoutine');
-  const expertRoutine    = attr('expertRoutine');
   const abapProgram      = attr('abapProgram');
   const hanaExec         = attr('sapHANAExecutionPossible');
 
@@ -382,29 +425,34 @@ function summarizeTransformation(
   // ── Source / Target ───────────────────────────────────────────────────────
   const srcMatch = xml.match(/<source\b[^>]*id="0"[^>]*name="([^"]+)"[^>]*(?:description="([^"]*)")?[^>]*type="([^"]+)"/);
   const tgtMatch = xml.match(/<target\b[^>]*id="0"[^>]*name="([^"]+)"[^>]*(?:description="([^"]*)")?[^>]*type="([^"]+)"/);
-  if (srcMatch) lines.push(`Source: ${srcMatch[3]} ${srcMatch[1]}${srcMatch[2] ? ' (' + srcMatch[2] + ')' : ''}`);
-  if (tgtMatch) lines.push(`Target: ${tgtMatch[3]} ${tgtMatch[1]}${tgtMatch[2] ? ' (' + tgtMatch[2] + ')' : ''}`);
+  const endText = (m: RegExpMatchArray) => {
+    const described = m[2] ? ` (${m[2]})` : '';
+    return `${m[3]} ${m[1]}${described}`;
+  };
+  if (srcMatch) lines.push(`Source: ${endText(srcMatch)}`);
+  if (tgtMatch) lines.push(`Target: ${endText(tgtMatch)}`);
+  return lines;
+}
 
-  // ── Routines ──────────────────────────────────────────────────────────────
-  // Also scan rule groups for routinetype=START/END/EXPERT (modern BW/4 style)
-  const ruleMatches = [...xml.matchAll(/<rule\b([^>]*)>([\s\S]*?)<\/rule>/g)];
-
-  function findGroupRoutine(type: string): string {
-    for (const rm of ruleMatches) {
-      const rt = rm[1].match(/routinetype="([^"]*)"/)?.[1] ?? '';
-      if (rt.toUpperCase() !== type) continue;
-      const sAttrs = rm[2].match(/<step\b([^>]*)/)?.[1] ?? '';
-      const cls    = sAttrs.match(/classNameM="([^"]*)"/)?.[1] ?? '';
-      const mth    = sAttrs.match(/methodNameM="([^"]*)"/)?.[1] ?? '';
-      if (cls) return `${cls}.${mth}`;
-    }
-    return '';
+/** "Class.Method" of the global routine rule of the given type, or '' when there is none. */
+function findGroupRoutine(ruleMatches: RegExpMatchArray[], type: string): string {
+  for (const rm of ruleMatches) {
+    const rt = rm[1].match(/routinetype="([^"]*)"/)?.[1] ?? '';
+    if (rt.toUpperCase() !== type) continue;
+    const sAttrs = rm[2].match(/<step\b([^>]*)/)?.[1] ?? '';
+    const cls    = sAttrs.match(/classNameM="([^"]*)"/)?.[1] ?? '';
+    const mth    = sAttrs.match(/methodNameM="([^"]*)"/)?.[1] ?? '';
+    if (cls) return `${cls}.${mth}`;
   }
+  return '';
+}
 
-  const startRef  = startRoutine  || findGroupRoutine('START');
-  const endRef    = endRoutine    || findGroupRoutine('END');
-  const expertRef = expertRoutine || findGroupRoutine('EXPERT');
+function summarizeRoutines(attr: (key: string) => string, ruleMatches: RegExpMatchArray[]): string[] {
+  const startRef  = attr('startRoutine')  || findGroupRoutine(ruleMatches, 'START');
+  const endRef    = attr('endRoutine')    || findGroupRoutine(ruleMatches, 'END');
+  const expertRef = attr('expertRoutine') || findGroupRoutine(ruleMatches, 'EXPERT');
 
+  const lines: string[] = [];
   lines.push('');
   lines.push('── Routines ──');
   lines.push(`  startRoutine:  ${startRef  || '(none)'}`);
@@ -421,167 +469,180 @@ function summarizeTransformation(
     lines.push(`        The routines' global declarations are not in the method: they sit in the`);
     lines.push(`        class definition between "begin of global area" and "end of global area".`);
   }
+  return lines;
+}
 
-  const aggregations = targetAggregations(xml);
-
-  // A rule group of its own is named at each of its rules; standard and technical rules are not.
+/** A rule group of its own is named at each of its rules; standard and technical rules are not. */
+function summarizeRuleGroups(xml: string): { lines: string[]; groupOfRule: Map<string, string> } {
   const ownGroups = listRuleGroups(xml).filter((g) => g.type !== 'S' && g.type !== 'T' && g.type !== 'G');
   const groupOfRule = new Map<string, string>();
   for (const g of ownGroups) {
     const body = xml.match(new RegExp(`<group\\s+id="${g.id}"[^>]*>([\\s\\S]*?)<\\/group>`))?.[1] ?? '';
     for (const r of body.matchAll(/<rule\b[^>]*>[\s\S]*?<\/rule>/g)) groupOfRule.set(r[0], g.description);
   }
+  const lines: string[] = [];
   if (ownGroups.length > 0) {
     lines.push('');
     lines.push(`── Rule Groups ──`);
     lines.push(`  ${ownGroups.map((g) => `${g.description} (${g.rules} rules)`).join(', ')}, besides the standard group`);
   }
+  return { lines, groupOfRule };
+}
 
-  if (ruleMatches.length > 0) {
-    lines.push('');
-    lines.push('── Field Mappings ──');
-    for (const rm of ruleMatches) {
-      const ruleAttrs   = rm[1];
-      const ruleBody    = rm[2];
-      const ownGroup    = groupOfRule.get(rm[0]);
-      const followed    = ruleBody.match(/<refRule>#\/\/\/group(\d+)\/rule(\d+)<\/refRule>/);
-      if (followed) {
-        const original = xml.match(new RegExp(`<rule\\b[^>]*\\bid="${followed[2]}"[^>]*>[\\s\\S]*?<\\/rule>`))?.[0] ?? '';
-        const fields = [...original.matchAll(/elementRef>#\/\/\/target\/[^/]+\/([^<]+)<\/elementRef>/g)].map((m) => m[1]).join(', ');
-        lines.push(`  [${ownGroup ?? 'group'}: follows the standard group]  →  ${fields || '?'}`);
-        continue;
-      }
-      const routinetype = ruleAttrs.match(/routinetype="([^"]*)"/)?.[1] ?? '';
+/** The attributes of a rule's (first) step the summary shows. */
+function parseSummaryStep(ruleBody: string, routinetype: string) {
+  // Step attributes — use [^>]* so slashes in classNameM paths don't break capture
+  const stepMatch   = ruleBody.match(/<step\b([^>]*)/);
+  const stepAttrs   = stepMatch?.[1] ?? '';
+  const xsiType     = stepAttrs.match(/xsi:type="trfn:Step([^"]+)"/)?.[1] ?? '';
+  const stepType    = (stepAttrs.match(/\btype="([^"]*)"/)?.[1] ?? routinetype) || xsiType;
+  const classNameM  = stepAttrs.match(/classNameM="([^"]*)"/)?.[1] ?? '';
+  const methodNameM = stepAttrs.match(/methodNameM="([^"]*)"/)?.[1] ?? '';
+  const constant    = stepAttrs.match(/\bconstant="([^"]*)"/)?.[1] ?? '';
+  return { stepAttrs, xsiType, stepType, classNameM, methodNameM, constant };
+}
 
-      // Step attributes — use [^>]* so slashes in classNameM paths don't break capture
-      const stepMatch   = ruleBody.match(/<step\b([^>]*)/);
-      const stepAttrs   = stepMatch?.[1] ?? '';
-      const xsiType     = stepAttrs.match(/xsi:type="trfn:Step([^"]+)"/)?.[1] ?? '';
-      const stepType    = (stepAttrs.match(/\btype="([^"]*)"/)?.[1] ?? routinetype) || xsiType;
-      const classNameM  = stepAttrs.match(/classNameM="([^"]*)"/)?.[1] ?? '';
-      const methodNameM = stepAttrs.match(/methodNameM="([^"]*)"/)?.[1] ?? '';
-      const constant    = stepAttrs.match(/\bconstant="([^"]*)"/)?.[1] ?? '';
-
-      // Extract source fields from <elementRef>#///source/segment1/FIELD
-      const srcFields = [...ruleBody.matchAll(/elementRef>#\/\/\/source\/[^/]+\/([^<]+)<\/elementRef>/g)]
-        .map(m => m[1]);
-      // Extract target fields from <elementRef>#///target/segment1/FIELD
-      const tgtFields = [...ruleBody.matchAll(/elementRef>#\/\/\/target\/[^/]+\/([^<]+)<\/elementRef>/g)]
-        .map(m => m[1]);
-
-      const src = srcFields.length > 0 ? srcFields.join(', ') : '(none)';
-      const tgt = tgtFields.length > 0 ? tgtFields.join(', ') : '(none)';
-
-      let label = stepType || xsiType || '?';
-      if (ownGroup) label = `${ownGroup}: ${label}`;
-      // Show routinetype when it adds info not already in the label
-      if (routinetype && !label.toUpperCase().includes(routinetype.toUpperCase())) {
-        label += ` [${routinetype}]`;
-      }
-      if (classNameM)  label += ` | ${classNameM}.${methodNameM}`;
-      const lookupObject = stepAttrs.match(/\bobjectName="([^"]*)"/)?.[1] ?? '';
-      if (lookupObject) {
-        label += ` | from ${stepAttrs.match(/\bobjectType="([^"]*)"/)?.[1] ?? ''} ${lookupObject}`;
-        const keyDate = stepAttrs.match(/\btimeDependencyType="([^"]*)"/)?.[1];
-        const keyDateValue = stepAttrs.match(/\btimeDependencyValue="([^"]*)"/)?.[1]?.trim();
-        if (keyDate) label += `, key date ${keyDate}${keyDateValue ? ` ${keyDateValue}` : ''}`;
-        const onMiss = stepAttrs.match(/\berrorHandling="([^"]*)"/)?.[1];
-        if (onMiss) label += `, nothing found: ${onMiss === 'CONSTANT' ? `constant "${constant}"` : 'error message'}`;
-      } else if (constant) {
-        label += ` = "${constant}"`;
-      }
-      const ruleTargetTags = (ruleBody.match(/<target\b[^>]*>/g) ?? []).join('');
-      if (/\bperformConversionExit="YES"/.test(ruleTargetTags)) label += ' | conversion exit';
-
-      // Extract filter conditions on this rule
-      const filterParts: string[] = [];
-      for (const fm of ruleBody.matchAll(/<filter\b([^>]*?)(?:\/>|>)/g)) {
-        const fa   = fm[1];
-        const sign = fa.match(/\bsign="([^"]+)"/)?.[1] ?? '';
-        const opt  = fa.match(/\boption="([^"]+)"/)?.[1] ?? '';
-        const low  = fa.match(/\blow="([^"]+)"/)?.[1] ?? '';
-        const high = fa.match(/\bhigh="([^"]+)"/)?.[1] ?? '';
-        const part = high ? `${sign}${opt}[${low},${high}]` : `${sign}${opt}${low}`;
-        if (part.trim()) filterParts.push(part);
-      }
-      const filterSuffix = filterParts.length > 0 ? `  {FILTER: ${filterParts.join('; ')}}` : '';
-
-      const aggr = tgtFields.map((f) => aggregations.get(f)).find(Boolean);
-      const aggrSuffix = aggr ? `  {AGGREGATION: ${aggr}}` : '';
-      lines.push(`  [${label}]  ${src}  →  ${tgt}${aggrSuffix}${filterSuffix}`);
-
-      // Show formula code inline (StepFormula)
-      // Formula can be an attribute on <step formula="..."> or a child <formula> element
-      const formulaCode = stepAttrs.match(/\bformula="([^"]*)"/)?.[1]?.trim()
-        ?? ruleBody.match(/<formula\b[^>]*>([\s\S]*?)<\/formula>/)?.[1]?.trim()
-        ?? ruleBody.match(/<code\b[^>]*>([\s\S]*?)<\/code>/)?.[1]?.trim()
-        ?? '';
-      if (formulaCode) {
-        // Shown decoded so the text can be handed straight back to bw_update_transformation.
-        for (const codeLine of decodeXmlEntities(formulaCode).split('\n')) {
-          lines.push(`      ${codeLine}`);
-        }
-      }
-
-      // For StepRoutine: show class/method prominently if not already in label
-      if (!classNameM && (xsiType === 'Routine' || routinetype === 'ROUTINE')) {
-        const routineRef = ruleBody.match(/routineName="([^"]+)"/)?.[1]
-          ?? ruleBody.match(/className="([^"]+)"/)?.[1]
-          ?? '';
-        if (routineRef) lines.push(`      → Routine: ${routineRef}`);
-      }
-    }
+/** The summary lines of one rule: its mapping line, then formula code or routine reference. */
+function summarizeRule(
+  rm: RegExpMatchArray,
+  xml: string,
+  ownGroup: string | undefined,
+  aggregations: Map<string, string>,
+): string[] {
+  const ruleAttrs   = rm[1];
+  const ruleBody    = rm[2];
+  const followed    = ruleBody.match(/<refRule>#\/\/\/group(\d+)\/rule(\d+)<\/refRule>/);
+  if (followed) {
+    const original = xml.match(new RegExp(`<rule\\b[^>]*\\bid="${followed[2]}"[^>]*>[\\s\\S]*?<\\/rule>`))?.[0] ?? '';
+    const fields = [...original.matchAll(/elementRef>#\/\/\/target\/[^/]+\/([^<]+)<\/elementRef>/g)].map((m) => m[1]).join(', ');
+    return [`  [${ownGroup ?? 'group'}: follows the standard group]  →  ${fields || '?'}`];
   }
+  const routinetype = ruleAttrs.match(/routinetype="([^"]*)"/)?.[1] ?? '';
+  const step = parseSummaryStep(ruleBody, routinetype);
 
-  // ── Source fields ─────────────────────────────────────────────────────────
-  // Drill into the first <segment> inside <source> to get all available source fields
-  const srcSegContent = xml.match(/<source\b[^>]*>[\s\S]*?<segment\b[^>]*>([\s\S]*?)<\/segment>/)?.[1] ?? '';
-  if (srcSegContent) {
-    const srcElems = [...srcSegContent.matchAll(/<element\b([^>]*?)(?:\/>|>([\s\S]*?)<\/element>)/g)];
-    if (srcElems.length > 0) {
-      lines.push('');
-      lines.push(`── Source Fields (${srcElems.length}) ──`);
-      const keys: string[] = [];
-      const vals: string[] = [];
-      for (const m of srcElems) {
-        const attrs  = m[1];
-        const body   = m[2] ?? '';
-        const name   = attrs.match(/\bname="([^"]+)"/)?.[1] ?? '';
-        const isKey  = attrs.match(/\bkey="([^"]+)"/)?.[1] === 'true';
-        const dt     = body.match(/<inlineType\b[^>]*name="([^"]+)"/)?.[1] ?? '';
-        const entry  = dt ? `${name}(${dt})` : name;
-        if (isKey) keys.push(entry); else vals.push(entry);
-      }
-      if (keys.length) lines.push(`  Key fields (${keys.length}): ${keys.join(', ')}`);
-      if (vals.length) lines.push(`  Value fields (${vals.length}): ${vals.join(', ')}`);
-    }
+  // Extract source fields from <elementRef>#///source/segment1/FIELD
+  const srcFields = [...ruleBody.matchAll(/elementRef>#\/\/\/source\/[^/]+\/([^<]+)<\/elementRef>/g)]
+    .map(m => m[1]);
+  // Extract target fields from <elementRef>#///target/segment1/FIELD
+  const tgtFields = [...ruleBody.matchAll(/elementRef>#\/\/\/target\/[^/]+\/([^<]+)<\/elementRef>/g)]
+    .map(m => m[1]);
+
+  const src = srcFields.length > 0 ? srcFields.join(', ') : '(none)';
+  const tgt = tgtFields.length > 0 ? tgtFields.join(', ') : '(none)';
+
+  const label = summaryRuleLabel(step, ruleBody, ownGroup, routinetype);
+  const filterSuffix = summaryFilterSuffix(ruleBody);
+
+  const aggr = tgtFields.map((f) => aggregations.get(f)).find(Boolean);
+  const aggrSuffix = aggr ? `  {AGGREGATION: ${aggr}}` : '';
+  const lines = [`  [${label}]  ${src}  →  ${tgt}${aggrSuffix}${filterSuffix}`];
+
+  lines.push(...summaryFormulaLines(step.stepAttrs, ruleBody));
+
+  // For StepRoutine: show class/method prominently if not already in label
+  if (!step.classNameM && (step.xsiType === 'Routine' || routinetype === 'ROUTINE')) {
+    const routineRef = ruleBody.match(/routineName="([^"]+)"/)?.[1]
+      ?? ruleBody.match(/className="([^"]+)"/)?.[1]
+      ?? '';
+    if (routineRef) lines.push(`      → Routine: ${routineRef}`);
   }
+  return lines;
+}
 
-  // ── Target fields ─────────────────────────────────────────────────────────
-  const tgtSegContent = xml.match(/<target\b[^>]*>[\s\S]*?<segment\b[^>]*>([\s\S]*?)<\/segment>/)?.[1] ?? '';
-  if (tgtSegContent) {
-    const tgtElems = [...tgtSegContent.matchAll(/<element\b([^>]*?)(?:\/>|>([\s\S]*?)<\/element>)/g)];
-    if (tgtElems.length > 0) {
-      lines.push('');
-      lines.push(`── Target Fields (${tgtElems.length}) ──`);
-      const keys: string[] = [];
-      const vals: string[] = [];
-      for (const m of tgtElems) {
-        const attrs  = m[1];
-        const body   = m[2] ?? '';
-        const name   = attrs.match(/\bname="([^"]+)"/)?.[1] ?? '';
-        const isKey  = attrs.match(/\bkey="([^"]+)"/)?.[1] === 'true';
-        const dt     = body.match(/<inlineType\b[^>]*name="([^"]+)"/)?.[1] ?? '';
-        const conv   = attrs.match(/\bconversionRoutine="([^"]+)"/)?.[1] ?? '';
-        const entry  = [name, dt ? `(${dt})` : '', conv ? `[${conv}]` : ''].filter(Boolean).join('');
-        if (isKey) keys.push(entry); else vals.push(entry);
-      }
-      if (keys.length) lines.push(`  Key fields (${keys.length}): ${keys.join(', ')}`);
-      if (vals.length) lines.push(`  Value fields (${vals.length}): ${vals.join(', ')}`);
-    }
+function summaryRuleLabel(
+  step: ReturnType<typeof parseSummaryStep>,
+  ruleBody: string,
+  ownGroup: string | undefined,
+  routinetype: string,
+): string {
+  let label = step.stepType || step.xsiType || '?';
+  if (ownGroup) label = `${ownGroup}: ${label}`;
+  // Show routinetype when it adds info not already in the label
+  if (routinetype && !label.toUpperCase().includes(routinetype.toUpperCase())) {
+    label += ` [${routinetype}]`;
   }
+  if (step.classNameM)  label += ` | ${step.classNameM}.${step.methodNameM}`;
+  label += summaryValueSource(step.stepAttrs, step.constant);
+  const ruleTargetTags = (ruleBody.match(/<target\b[^>]*>/g) ?? []).join('');
+  if (/\bperformConversionExit="YES"/.test(ruleTargetTags)) label += ' | conversion exit';
+  return label;
+}
 
-  return lines.join('\n');
+/** The lookup a read step does, or the constant a constant step sets, as a label suffix. */
+function summaryValueSource(stepAttrs: string, constant: string): string {
+  const lookupObject = stepAttrs.match(/\bobjectName="([^"]*)"/)?.[1] ?? '';
+  if (!lookupObject) return constant ? ` = "${constant}"` : '';
+  let text = ` | from ${stepAttrs.match(/\bobjectType="([^"]*)"/)?.[1] ?? ''} ${lookupObject}`;
+  const keyDate = stepAttrs.match(/\btimeDependencyType="([^"]*)"/)?.[1];
+  const keyDateValue = stepAttrs.match(/\btimeDependencyValue="([^"]*)"/)?.[1]?.trim();
+  if (keyDate) text += `, key date ${keyDate}${keyDateValue ? ` ${keyDateValue}` : ''}`;
+  const onMiss = stepAttrs.match(/\berrorHandling="([^"]*)"/)?.[1];
+  if (onMiss) text += `, nothing found: ${onMiss === 'CONSTANT' ? `constant "${constant}"` : 'error message'}`;
+  return text;
+}
+
+/** Filter conditions on a rule, as a suffix of its mapping line. */
+function summaryFilterSuffix(ruleBody: string): string {
+  const filterParts: string[] = [];
+  for (const fm of ruleBody.matchAll(/<filter\b([^>]*?)(?:\/>|>)/g)) {
+    const fa   = fm[1];
+    const sign = fa.match(/\bsign="([^"]+)"/)?.[1] ?? '';
+    const opt  = fa.match(/\boption="([^"]+)"/)?.[1] ?? '';
+    const low  = fa.match(/\blow="([^"]+)"/)?.[1] ?? '';
+    const high = fa.match(/\bhigh="([^"]+)"/)?.[1] ?? '';
+    const part = high ? `${sign}${opt}[${low},${high}]` : `${sign}${opt}${low}`;
+    if (part.trim()) filterParts.push(part);
+  }
+  return filterParts.length > 0 ? `  {FILTER: ${filterParts.join('; ')}}` : '';
+}
+
+/**
+ * Formula code inline (StepFormula). Formula can be an attribute on <step formula="..."> or a
+ * child <formula> element.
+ */
+function summaryFormulaLines(stepAttrs: string, ruleBody: string): string[] {
+  const formulaCode = stepAttrs.match(/\bformula="([^"]*)"/)?.[1]?.trim()
+    ?? ruleBody.match(/<formula\b[^>]*>([\s\S]*?)<\/formula>/)?.[1]?.trim()
+    ?? ruleBody.match(/<code\b[^>]*>([\s\S]*?)<\/code>/)?.[1]?.trim()
+    ?? '';
+  if (!formulaCode) return [];
+  // Shown decoded so the text can be handed straight back to bw_update_transformation.
+  return decodeXmlEntities(formulaCode).split('\n').map((codeLine) => `      ${codeLine}`);
+}
+
+/**
+ * The fields of the source or target structure, keys first. Drills into the first <segment>
+ * inside <source> / <target>; a target field also shows its conversion routine.
+ */
+function summarizeSegmentFields(xml: string, side: 'source' | 'target'): string[] {
+  const segMatch = side === 'source'
+    ? xml.match(/<source\b[^>]*>[\s\S]*?<segment\b[^>]*>([\s\S]*?)<\/segment>/)
+    : xml.match(/<target\b[^>]*>[\s\S]*?<segment\b[^>]*>([\s\S]*?)<\/segment>/);
+  const segContent = segMatch?.[1] ?? '';
+  if (!segContent) return [];
+  const elems = [...segContent.matchAll(/<element\b([^>]*?)(?:\/>|>([\s\S]*?)<\/element>)/g)];
+  if (elems.length === 0) return [];
+  const keys: string[] = [];
+  const vals: string[] = [];
+  for (const m of elems) {
+    const attrs  = m[1];
+    const body   = m[2] ?? '';
+    const isKey  = attrs.match(/\bkey="([^"]+)"/)?.[1] === 'true';
+    const entry  = segmentFieldEntry(attrs, body, side === 'target');
+    if (isKey) keys.push(entry); else vals.push(entry);
+  }
+  const lines = ['', `── ${side === 'source' ? 'Source' : 'Target'} Fields (${elems.length}) ──`];
+  if (keys.length) lines.push(`  Key fields (${keys.length}): ${keys.join(', ')}`);
+  if (vals.length) lines.push(`  Value fields (${vals.length}): ${vals.join(', ')}`);
+  return lines;
+}
+
+function segmentFieldEntry(attrs: string, body: string, withConversion: boolean): string {
+  const name   = attrs.match(/\bname="([^"]+)"/)?.[1] ?? '';
+  const dt     = body.match(/<inlineType\b[^>]*name="([^"]+)"/)?.[1] ?? '';
+  if (!withConversion) return dt ? `${name}(${dt})` : name;
+  const conv   = attrs.match(/\bconversionRoutine="([^"]+)"/)?.[1] ?? '';
+  return [name, dt ? `(${dt})` : '', conv ? `[${conv}]` : ''].filter(Boolean).join('');
 }
 
 // ── XML helpers ──────────────────────────────────────────────────────────────
@@ -687,48 +748,73 @@ function findRuleForTarget(
   // global routine group (type="G") FIRST; its single rule (routinetype="START"/"END") references
   // every target field and would otherwise shadow the field's own rule, which lives in the
   // standard group (type="S"). Skip those global routine rules so the field's own rule is selected.
+  return findRuleInGroups(xml, onlyGroupId, (body) => body.includes(`/target/segment1/${target}</elementRef>`));
+}
+
+/** The step types by the class name of their step, in the order a rule body is checked for them. */
+const STEP_TYPE_CLASSES: ReadonlyArray<[StepType, string]> = [
+  ['NO_UPDATE', 'StepNoUpdate'],
+  ['INITIAL', 'StepInitial'],
+  ['DIRECT', 'StepDirect'],
+  ['ROUTINE', 'StepRoutine'],
+  ['FORMULA', 'StepFormula'],
+  ['CONSTANT', 'StepConstant'],
+  ['READ', 'StepRead'],
+  ['TIME', 'StepTime'],
+  ['ODQ_MODE', 'StepODQMode'],
+];
+
+/** The step type of a rule body, or null when it has none of the known ones. */
+function ruleStepType(body: string): StepType | null {
+  const hit = STEP_TYPE_CLASSES.find(([type, cls]) => body.includes(cls) || body.includes(`type="${type}"`));
+  return hit ? hit[0] : null;
+}
+
+/**
+ * The first rule of a known step type, in any group (or only in onlyGroupId), whose body the
+ * predicate accepts. Global start/end routine rules are skipped.
+ */
+function findRuleInGroups(
+  xml: string,
+  onlyGroupId: string | undefined,
+  accepts: (body: string) => boolean,
+): { ruleId: string; groupId: string; oldRuleXml: string; stepType: StepType } | null {
   const groupRegex = /<group\s+id="(\d+)"[^>]*>([\s\S]*?)<\/group>/g;
   let groupMatch: RegExpExecArray | null;
 
   while ((groupMatch = groupRegex.exec(xml)) !== null) {
     const groupId = groupMatch[1];
     if (onlyGroupId && groupId !== onlyGroupId) continue;
-    const groupContent = groupMatch[0];
+    const found = findRuleInGroup(groupMatch[0], groupId, accepts);
+    if (found) return found;
+  }
+  return null;
+}
 
-    const ruleRegex = /<rule(\s[^>]*)>([\s\S]*?)<\/rule>/g;
-    let match: RegExpExecArray | null;
+function findRuleInGroup(
+  groupContent: string,
+  groupId: string,
+  accepts: (body: string) => boolean,
+): { ruleId: string; groupId: string; oldRuleXml: string; stepType: StepType } | null {
+  const ruleRegex = /<rule(\s[^>]*)>([\s\S]*?)<\/rule>/g;
+  let match: RegExpExecArray | null;
 
-    while ((match = ruleRegex.exec(groupContent)) !== null) {
-      const attrStr = match[1];
-      const body = match[2];
+  while ((match = ruleRegex.exec(groupContent)) !== null) {
+    const attrStr = match[1];
+    const body = match[2];
 
-      // Skip global start/end routine rules — they reference all target fields.
-      if (/\broutinetype="(?:START|END)"/.test(attrStr)) continue;
+    // Skip global start/end routine rules — they reference all target fields.
+    if (/\broutinetype="(?:START|END)"/.test(attrStr)) continue;
+    if (!accepts(body)) continue;
 
-      const targetsIObj = body.includes(`/target/segment1/${target}</elementRef>`);
-      if (!targetsIObj) continue;
-
-      const ruleIdMatch = attrStr.match(/id="(\d+)"/);
-
-      let stepType: StepType | null = null;
-      if (body.includes('StepNoUpdate') || body.includes('type="NO_UPDATE"')) stepType = 'NO_UPDATE';
-      else if (body.includes('StepInitial') || body.includes('type="INITIAL"')) stepType = 'INITIAL';
-      else if (body.includes('StepDirect') || body.includes('type="DIRECT"')) stepType = 'DIRECT';
-      else if (body.includes('StepRoutine') || body.includes('type="ROUTINE"')) stepType = 'ROUTINE';
-      else if (body.includes('StepFormula') || body.includes('type="FORMULA"')) stepType = 'FORMULA';
-      else if (body.includes('StepConstant') || body.includes('type="CONSTANT"')) stepType = 'CONSTANT';
-      else if (body.includes('StepRead') || body.includes('type="READ"')) stepType = 'READ';
-      else if (body.includes('StepTime') || body.includes('type="TIME"')) stepType = 'TIME';
-      else if (body.includes('StepODQMode') || body.includes('type="ODQ_MODE"')) stepType = 'ODQ_MODE';
-
-      if (stepType) {
-        return {
-          ruleId: ruleIdMatch?.[1] ?? '',
-          groupId,
-          oldRuleXml: match[0],
-          stepType,
-        };
-      }
+    const stepType = ruleStepType(body);
+    if (stepType) {
+      return {
+        ruleId: attrStr.match(/id="(\d+)"/)?.[1] ?? '',
+        groupId,
+        oldRuleXml: match[0],
+        stepType,
+      };
     }
   }
   return null;
@@ -975,41 +1061,10 @@ function findStandaloneRuleForTarget(
   onlyGroupId?: string,
 ): { ruleId: string; groupId: string; oldRuleXml: string; stepType: StepType } | null {
   const target = targetInfoObject.toUpperCase();
-  const groupRegex = /<group\s+id="(\d+)"[^>]*>([\s\S]*?)<\/group>/g;
-  let groupMatch: RegExpExecArray | null;
-
-  while ((groupMatch = groupRegex.exec(xml)) !== null) {
-    const groupId = groupMatch[1];
-    if (onlyGroupId && groupId !== onlyGroupId) continue;
-    const ruleRegex = /<rule(\s[^>]*)>([\s\S]*?)<\/rule>/g;
-    let match: RegExpExecArray | null;
-
-    while ((match = ruleRegex.exec(groupMatch[0])) !== null) {
-      const attrStr = match[1];
-      const body = match[2];
-      if (/\broutinetype="(?:START|END)"/.test(attrStr)) continue;
-
-      const targetRefs = body.match(/#\/\/\/target\/segment1\/([^<]+)<\/elementRef>/g) ?? [];
-      if (targetRefs.length !== 1) continue;
-      if (!targetRefs[0].includes(`/target/segment1/${target}</elementRef>`)) continue;
-
-      const ruleIdMatch = attrStr.match(/id="(\d+)"/);
-      let stepType: StepType | null = null;
-      if (body.includes('StepNoUpdate') || body.includes('type="NO_UPDATE"')) stepType = 'NO_UPDATE';
-      else if (body.includes('StepInitial') || body.includes('type="INITIAL"')) stepType = 'INITIAL';
-      else if (body.includes('StepDirect') || body.includes('type="DIRECT"')) stepType = 'DIRECT';
-      else if (body.includes('StepRoutine') || body.includes('type="ROUTINE"')) stepType = 'ROUTINE';
-      else if (body.includes('StepFormula') || body.includes('type="FORMULA"')) stepType = 'FORMULA';
-      else if (body.includes('StepConstant') || body.includes('type="CONSTANT"')) stepType = 'CONSTANT';
-      else if (body.includes('StepRead') || body.includes('type="READ"')) stepType = 'READ';
-      else if (body.includes('StepTime') || body.includes('type="TIME"')) stepType = 'TIME';
-      else if (body.includes('StepODQMode') || body.includes('type="ODQ_MODE"')) stepType = 'ODQ_MODE';
-      if (!stepType) continue;
-
-      return { ruleId: ruleIdMatch?.[1] ?? '', groupId, oldRuleXml: match[0], stepType };
-    }
-  }
-  return null;
+  return findRuleInGroups(xml, onlyGroupId, (body) => {
+    const targetRefs = body.match(/#\/\/\/target\/segment1\/([^<]+)<\/elementRef>/g) ?? [];
+    return targetRefs.length === 1 && targetRefs[0].includes(`/target/segment1/${target}</elementRef>`);
+  });
 }
 
 function extractUnitCurrencyField(elementXml: string): string {
@@ -1569,65 +1624,95 @@ export function lookupStepOptions(
 ): { attributes: string; dateField?: string; described: Record<string, string> } | { error: string } {
   const o = options ?? {};
   const described: Record<string, string> = {};
-  let attributes = '';
-  let dateField: string | undefined;
 
   if (o.time_value && !o.time_dependency) {
     return { error: 'lookup_time_value needs lookup_time_dependency ("constant_date", "start" or "end").' };
   }
-  const dependency = o.time_dependency ?? (lookup.timeDependent ? 'current_date' : undefined);
-  if (dependency) {
-    if (!(dependency in LOOKUP_TIME_DEPENDENCY)) {
-      return { error: `Unknown lookup_time_dependency "${dependency}". Valid values: ${Object.keys(LOOKUP_TIME_DEPENDENCY).join(', ')}.` };
-    }
-    if (!lookup.timeDependent) {
-      return {
-        error:
-          `${lookup.type} ${lookup.name} has no time-dependent attributes, so a lookup into it has no key date ` +
-          `and lookup_time_dependency does not apply.`,
-      };
-    }
-    attributes += ` timeDependencyType="${LOOKUP_TIME_DEPENDENCY[dependency]}"`;
-    described.time_dependency = dependency;
-    const value = o.time_value?.trim() ?? '';
-    if (dependency === 'constant_date') {
-      if (!/^\d{8}$/.test(value)) return { error: 'lookup_time_dependency "constant_date" needs lookup_time_value as a date in the form YYYYMMDD.' };
-      attributes += ` timeDependencyValue="${value}"`;
-      described.time_value = value;
-    } else if (dependency === 'start' || dependency === 'end') {
-      const field = value.toUpperCase();
-      if (!field) return { error: `lookup_time_dependency "${dependency}" needs lookup_time_value: the source field that holds the date.` };
-      if (!segmentFields.includes(field)) return { error: `Source field ${field} (lookup_time_value) is not in the source segment.` };
-      attributes += ` timeDependencyValue="${escapeXmlAttr(field)}"`;
-      dateField = field;
-      described.time_value = field;
-    } else if (value) {
-      return { error: 'lookup_time_dependency "current_date" takes no lookup_time_value.' };
-    }
-  }
+  const time = lookupTimeOptions(o, lookup, segmentFields, described);
+  if ('error' in time) return time;
+  const onMiss = lookupErrorOptions(o, lookup, described);
+  if ('error' in onMiss) return onMiss;
+  return { attributes: time.attributes + onMiss.attributes, dateField: time.dateField, described };
+}
 
+/** The key date of a lookup: its attributes, and the source field holding it when the record has it. */
+function lookupTimeOptions(
+  o: LookupOptions,
+  lookup: { type: string; name: string; timeDependent: boolean },
+  segmentFields: string[],
+  described: Record<string, string>,
+): { attributes: string; dateField?: string } | { error: string } {
+  const dependency = o.time_dependency ?? (lookup.timeDependent ? 'current_date' : undefined);
+  if (!dependency) return { attributes: '' };
+  if (!(dependency in LOOKUP_TIME_DEPENDENCY)) {
+    return { error: `Unknown lookup_time_dependency "${dependency}". Valid values: ${Object.keys(LOOKUP_TIME_DEPENDENCY).join(', ')}.` };
+  }
+  if (!lookup.timeDependent) {
+    return {
+      error:
+        `${lookup.type} ${lookup.name} has no time-dependent attributes, so a lookup into it has no key date ` +
+        `and lookup_time_dependency does not apply.`,
+    };
+  }
+  described.time_dependency = dependency;
+  const valued = lookupTimeValue(dependency, o.time_value?.trim() ?? '', segmentFields, described);
+  if ('error' in valued) return valued;
+  return {
+    attributes: ` timeDependencyType="${LOOKUP_TIME_DEPENDENCY[dependency]}"${valued.attributes}`,
+    dateField: valued.dateField,
+  };
+}
+
+/** The value a key date takes: a fixed date, or the source field that holds the date. */
+function lookupTimeValue(
+  dependency: NonNullable<LookupOptions['time_dependency']>,
+  value: string,
+  segmentFields: string[],
+  described: Record<string, string>,
+): { attributes: string; dateField?: string } | { error: string } {
+  if (dependency === 'constant_date') {
+    if (!/^\d{8}$/.test(value)) return { error: 'lookup_time_dependency "constant_date" needs lookup_time_value as a date in the form YYYYMMDD.' };
+    described.time_value = value;
+    return { attributes: ` timeDependencyValue="${value}"` };
+  }
+  if (dependency === 'start' || dependency === 'end') {
+    const field = value.toUpperCase();
+    if (!field) return { error: `lookup_time_dependency "${dependency}" needs lookup_time_value: the source field that holds the date.` };
+    if (!segmentFields.includes(field)) return { error: `Source field ${field} (lookup_time_value) is not in the source segment.` };
+    described.time_value = field;
+    return { attributes: ` timeDependencyValue="${escapeXmlAttr(field)}"`, dateField: field };
+  }
+  if (value) return { error: 'lookup_time_dependency "current_date" takes no lookup_time_value.' };
+  return { attributes: '' };
+}
+
+/** What a lookup into a DataStore object does when nothing is found. */
+function lookupErrorOptions(
+  o: LookupOptions,
+  lookup: { type: string; name: string },
+  described: Record<string, string>,
+): { attributes: string } | { error: string } {
   if (o.error_constant !== undefined && o.error_handling !== 'constant') {
     return { error: 'lookup_error_constant needs lookup_error_handling "constant".' };
   }
-  if (o.error_handling) {
-    if (lookup.type !== 'ADSO') {
-      return {
-        error:
-          `lookup_error_handling applies to a lookup into a DataStore object only; a lookup into ` +
-          `${lookup.type} ${lookup.name} leaves the target initial when nothing is found.`,
-      };
-    }
-    if (!(o.error_handling in LOOKUP_ERROR_HANDLING)) {
-      return { error: `Unknown lookup_error_handling "${o.error_handling}". Valid values: ${Object.keys(LOOKUP_ERROR_HANDLING).join(', ')}.` };
-    }
-    attributes += ` errorHandling="${LOOKUP_ERROR_HANDLING[o.error_handling]}"`;
-    described.error_handling = o.error_handling;
-    if (o.error_handling === 'constant') {
-      attributes += ` constant="${escapeXmlAttr(o.error_constant ?? '')}"`;
-      described.error_constant = o.error_constant ?? '';
-    }
+  if (!o.error_handling) return { attributes: '' };
+  if (lookup.type !== 'ADSO') {
+    return {
+      error:
+        `lookup_error_handling applies to a lookup into a DataStore object only; a lookup into ` +
+        `${lookup.type} ${lookup.name} leaves the target initial when nothing is found.`,
+    };
   }
-  return { attributes, dateField, described };
+  if (!(o.error_handling in LOOKUP_ERROR_HANDLING)) {
+    return { error: `Unknown lookup_error_handling "${o.error_handling}". Valid values: ${Object.keys(LOOKUP_ERROR_HANDLING).join(', ')}.` };
+  }
+  let attributes = ` errorHandling="${LOOKUP_ERROR_HANDLING[o.error_handling]}"`;
+  described.error_handling = o.error_handling;
+  if (o.error_handling === 'constant') {
+    attributes += ` constant="${escapeXmlAttr(o.error_constant ?? '')}"`;
+    described.error_constant = o.error_constant ?? '';
+  }
+  return { attributes };
 }
 
 const RECORD_MODE_TARGET = '0RECORDMODE';
@@ -1681,20 +1766,8 @@ export async function bwUpdateTransformation(
     return JSON.stringify({ success: false, message: `${probe.error} The rule was not changed.` });
   }
   if (aggr === 'MOV' && probe.previous !== aggr) {
-    const target = transformationTarget(current.body);
-    if (target?.type.toUpperCase() === 'ADSO') {
-      const root =
-        (await freshRead(`/sap/bw/modeling/adso/${bwSeg(target.name.toLowerCase())}/m`, MEDIA_TYPES['adso'])).body
-          .match(/<adso:dataStore\b[^>]*>/)?.[0] ?? '';
-      if (/\bcubeDeltaOnly="true"/.test(root)) {
-        return JSON.stringify({
-          success: false,
-          message:
-            `MOV is not possible for ${tgtUpper}: the target ${target.name} is a data mart DataStore object, ` +
-            `which only adds up records. The rule was not changed.`,
-        });
-      }
-    }
+    const refusal = await overwriteRefusal(current.body, tgtUpper);
+    if (refusal) return refusal;
   }
 
   const onlyAggregation =
@@ -1747,6 +1820,22 @@ export async function bwUpdateTransformation(
   result.aggregation = { target: tgtUpper, previous: probe.previous, now: aggr };
   result.message = `${String(result.message)} Aggregation set to ${aggr} (was ${probe.previous}).`;
   return JSON.stringify(result);
+}
+
+/** A data mart DataStore object as target only adds up records, so MOV is refused for it. */
+async function overwriteRefusal(xml: string, tgtUpper: string): Promise<string | undefined> {
+  const target = transformationTarget(xml);
+  if (target?.type.toUpperCase() !== 'ADSO') return undefined;
+  const root =
+    (await freshRead(`/sap/bw/modeling/adso/${bwSeg(target.name.toLowerCase())}/m`, MEDIA_TYPES['adso'])).body
+      .match(/<adso:dataStore\b[^>]*>/)?.[0] ?? '';
+  if (!/\bcubeDeltaOnly="true"/.test(root)) return undefined;
+  return JSON.stringify({
+    success: false,
+    message:
+      `MOV is not possible for ${tgtUpper}: the target ${target.name} is a data mart DataStore object, ` +
+      `which only adds up records. The rule was not changed.`,
+  });
 }
 
 /** RSTRAN_AGGREGATION: the aggregation types a rule into a target key figure can have. */
@@ -1853,48 +1942,133 @@ async function updateRule(
   ruleGroup?: string,
 ): Promise<string> {
   const tgtUpper = targetInfoObject.toUpperCase();
-  let srcUpper = sourceField?.toUpperCase() ?? '';
 
   const conversionKind = conversion?.type ?? 'none';
-  if (conversionKind !== 'none' && (ruleType === 'formula' || ruleType === 'routine') && !unitSourceField) {
-    // BW converts behind a direct assignment, a formula or a routine. The conversion is set up on a
-    // direct assignment of the value, then the assignment in front of it becomes the formula or
-    // routine, which leaves the conversion in place.
-    const segmentFields = listSourceSegmentFields((await freshReadInactive(transformationName.toLowerCase())).body);
-    const valueField =
-      sourceField?.toUpperCase() ?? (formula ? deriveFormulaSourceFields(formula, segmentFields)[0] : undefined);
-    if (!valueField) {
-      return JSON.stringify({
-        success: false,
-        message:
-          `A ${ruleType} with a conversion needs the source field that holds the value: pass source_field` +
-          `${ruleType === 'formula' ? ', or use a source field in the formula' : ''}. The rule was not changed.`,
-      });
-    }
-    const converting = await updateRule(
-      client, transformationName, valueField, targetInfoObject, 'direct', undefined, undefined, undefined, undefined,
-      transport, undefined, undefined, conversion, undefined, undefined, undefined, ruleGroup,
-    );
-    const convertingResult = JSON.parse(converting) as Record<string, unknown>;
-    if (convertingResult.success !== true) return converting;
-    const typed = await updateRule(
-      client, transformationName, sourceField, targetInfoObject, ruleType, formula, constantValue, undefined, undefined,
-      transport, additionalSourceFields, undefined, undefined, adjustXml, undefined, undefined, ruleGroup,
-    );
-    const typedResult = JSON.parse(typed) as Record<string, unknown>;
-    if (typedResult.success !== true) {
-      typedResult.message =
-        `${String(typedResult.message)} The conversion itself was set: the rule for ${tgtUpper} is now a direct ` +
-        `assignment of ${valueField} with the ${conversionKind} conversion ${conversion?.name?.toUpperCase() ?? ''}.`;
-      typedResult.lock_handle = convertingResult.lock_handle;
-      return JSON.stringify(typedResult);
-    }
+  if (conversion && conversionKind !== 'none' && (ruleType === 'formula' || ruleType === 'routine') && !unitSourceField) {
+    return updateRuleBehindConversion({
+      client, transformationName, sourceField, targetInfoObject, ruleType, formula, constantValue,
+      transport, additionalSourceFields, conversion, adjustXml, ruleGroup,
+    });
+  }
+  const argumentRefusal = ruleArgumentRefusal(conversionKind, ruleType, unitSourceField);
+  if (argumentRefusal) return argumentRefusal;
+
+  // Step 1: Read current Transformation (get full XML + timestamp)
+  const trfnResult = await freshReadInactive(transformationName.toLowerCase());
+  const timestamp = trfnResult.headers['timestamp'] ?? trfnResult.headers['TIMESTAMP'];
+
+  const resolved = resolveRuleGroup(trfnResult.body, ruleGroup, tgtUpper, transformationName);
+  if ('refusal' in resolved) return resolved.refusal;
+
+  const ctx: RuleUpdateContext = {
+    client,
+    transformationName,
+    targetInfoObject,
+    tgtUpper,
+    srcUpper: sourceField?.toUpperCase() ?? '',
+    originalXml: resolved.xml,
+    timestamp,
+    transport,
+    adjustXml,
+    ruleGroupId: resolved.groupId,
+  };
+
+  if (ruleType === 'odq_mode') return applyOdqModeRule(ctx);
+  if (ruleType === 'routine') return applyRoutineRule(ctx, additionalSourceFields);
+  if (ruleType === 'formula') return applyFormulaRule(ctx, formula, additionalSourceFields);
+  if (ruleType === 'constant') return applyConstantRule(ctx, constantValue);
+  if (ruleType === 'lookup') {
+    return applyLookupRule(ctx, lookupObject, lookupObjectType, lookupKeyMapping, lookupOptions);
+  }
+  if (ruleType === 'no_update') return applyNoUpdateRule(ctx);
+  if (unitSourceField) return applyCombinedUnitRule(ctx, unitSourceField);
+  return applyDirectRule(ctx, ruleType, conversion);
+}
+
+/** What every rule path of updateRule works on: the document as read, and how to save it back. */
+interface RuleUpdateContext {
+  client: BwClient;
+  transformationName: string;
+  targetInfoObject: string;
+  tgtUpper: string;
+  srcUpper: string;
+  originalXml: string;
+  timestamp: string | undefined;
+  transport?: string;
+  adjustXml: (xml: string) => string;
+  ruleGroupId?: string;
+}
+
+type FoundRule = NonNullable<ReturnType<typeof findRuleForTarget>>;
+type SourceFieldProps = ReturnType<typeof extractSourceFieldProps>;
+type TargetFieldProps = ReturnType<typeof extractTargetFieldProps>;
+
+/**
+ * A currency or unit conversion behind a formula or a routine.
+ *
+ * BW converts behind a direct assignment, a formula or a routine. The conversion is set up on a
+ * direct assignment of the value, then the assignment in front of it becomes the formula or
+ * routine, which leaves the conversion in place.
+ */
+async function updateRuleBehindConversion(p: {
+  client: BwClient;
+  transformationName: string;
+  sourceField: string | undefined;
+  targetInfoObject: string;
+  ruleType: 'formula' | 'routine';
+  formula?: string;
+  constantValue?: string;
+  transport?: string;
+  additionalSourceFields?: string[];
+  conversion: RuleConversion;
+  adjustXml: (xml: string) => string;
+  ruleGroup?: string;
+}): Promise<string> {
+  const { client, transformationName, sourceField, targetInfoObject, ruleType, formula, conversion } = p;
+  const tgtUpper = targetInfoObject.toUpperCase();
+  const conversionKind = conversion.type;
+  const segmentFields = listSourceSegmentFields((await freshReadInactive(transformationName.toLowerCase())).body);
+  const valueField =
+    sourceField?.toUpperCase() ?? (formula ? deriveFormulaSourceFields(formula, segmentFields)[0] : undefined);
+  if (!valueField) {
+    return JSON.stringify({
+      success: false,
+      message:
+        `A ${ruleType} with a conversion needs the source field that holds the value: pass source_field` +
+        `${ruleType === 'formula' ? ', or use a source field in the formula' : ''}. The rule was not changed.`,
+    });
+  }
+  const converting = await updateRule(
+    client, transformationName, valueField, targetInfoObject, 'direct', undefined, undefined, undefined, undefined,
+    p.transport, undefined, undefined, conversion, undefined, undefined, undefined, p.ruleGroup,
+  );
+  const convertingResult = JSON.parse(converting) as Record<string, unknown>;
+  if (convertingResult.success !== true) return converting;
+  const typed = await updateRule(
+    client, transformationName, sourceField, targetInfoObject, ruleType, formula, p.constantValue, undefined, undefined,
+    p.transport, p.additionalSourceFields, undefined, undefined, p.adjustXml, undefined, undefined, p.ruleGroup,
+  );
+  const typedResult = JSON.parse(typed) as Record<string, unknown>;
+  if (typedResult.success !== true) {
     typedResult.message =
-      `${String(typedResult.message)} The value is converted with the ${conversionKind} conversion ` +
-      `${conversion?.name?.toUpperCase() ?? ''} behind the ${ruleType}.`;
-    typedResult.conversion = { type: conversionKind, name: conversion?.name?.toUpperCase() };
+      `${String(typedResult.message)} The conversion itself was set: the rule for ${tgtUpper} is now a direct ` +
+      `assignment of ${valueField} with the ${conversionKind} conversion ${conversion.name?.toUpperCase() ?? ''}.`;
+    typedResult.lock_handle = convertingResult.lock_handle;
     return JSON.stringify(typedResult);
   }
+  typedResult.message =
+    `${String(typedResult.message)} The value is converted with the ${conversionKind} conversion ` +
+    `${conversion.name?.toUpperCase() ?? ''} behind the ${ruleType}.`;
+  typedResult.conversion = { type: conversionKind, name: conversion.name?.toUpperCase() };
+  return JSON.stringify(typedResult);
+}
+
+/** The argument combinations updateRule refuses before it reads anything. */
+function ruleArgumentRefusal(
+  conversionKind: RuleConversion['type'],
+  ruleType: RuleType,
+  unitSourceField: string | undefined,
+): string | undefined {
   if (conversionKind !== 'none' && (ruleType !== 'direct' || unitSourceField)) {
     return JSON.stringify({
       success: false,
@@ -1909,669 +2083,653 @@ async function updateRule(
       message: 'A time conversion has one source field and no unit_source_field. The rule was not changed.',
     });
   }
+  return undefined;
+}
 
-  // Step 1: Read current Transformation (get full XML + timestamp)
-  const trfnResult = await freshReadInactive(transformationName.toLowerCase());
-  const timestamp = trfnResult.headers['timestamp'] ?? trfnResult.headers['TIMESTAMP'];
-  let originalXml = trfnResult.body;
-
-  // A rule group other than the standard one: its rules are addressed by the group, and a field
-  // that still follows the standard group by reference first gets that rule as its own.
-  let ruleGroupId: string | undefined;
-  if (ruleGroup?.trim()) {
-    const group = findRuleGroup(originalXml, ruleGroup);
-    if (!group) {
-      return JSON.stringify({
+/**
+ * A rule group other than the standard one: its rules are addressed by the group, and a field
+ * that still follows the standard group by reference first gets that rule as its own.
+ */
+function resolveRuleGroup(
+  xml: string,
+  ruleGroup: string | undefined,
+  tgtUpper: string,
+  transformationName: string,
+): { xml: string; groupId?: string } | { refusal: string } {
+  if (!ruleGroup?.trim()) return { xml };
+  const group = findRuleGroup(xml, ruleGroup);
+  if (!group) {
+    return {
+      refusal: JSON.stringify({
         success: false,
         message: `No rule group "${ruleGroup}" in transformation ${transformationName.toUpperCase()}, or the name is not unique. The rule was not changed.`,
-        rule_groups: listRuleGroups(originalXml),
-      });
-    }
-    ruleGroupId = group.id;
-    originalXml = materializeReferencedRule(originalXml, group.id, tgtUpper);
+        rule_groups: listRuleGroups(xml),
+      }),
+    };
   }
+  return { xml: materializeReferencedRule(xml, group.id, tgtUpper), groupId: group.id };
+}
 
-  let updatedXml: string;
+/** Lock the transformation and PUT the adjusted document; a failed PUT releases the lock again. */
+async function lockAndPutRule(ctx: RuleUpdateContext, xml: string): Promise<string> {
+  const lockHandle = await ctx.client.lock('trfn', ctx.transformationName);
+  try {
+    await putTransformation(ctx.client, ctx.transformationName, lockHandle, ctx.adjustXml(xml), ctx.timestamp, ctx.transport);
+  } catch (err) {
+    await ctx.client.unlock('trfn', ctx.transformationName).catch(() => {/* ignore */});
+    throw err;
+  }
+  return lockHandle;
+}
 
-  if (ruleType === 'odq_mode') {
-    // The record mode of an ODP delta: the step takes the change mode and the entity counter
-    // of the source, in this order, and exists for the record mode target only.
-    const fail = (message: string, extra: Record<string, unknown> = {}) =>
-      JSON.stringify({ success: false, message: `${message} The rule was not changed.`, ...extra });
-    if (tgtUpper !== RECORD_MODE_TARGET) {
-      return fail(`rule_type="odq_mode" derives the record mode and exists for the target ${RECORD_MODE_TARGET} only, not for ${tgtUpper}.`);
-    }
-    const odqSources = ODQ_MODE_SOURCE_FIELDS.map((name) => ({
-      name,
-      elementXml: extractSourceFieldProps(originalXml, name).elementXml,
-    }));
-    const missing = odqSources.filter((f) => !f.elementXml).map((f) => f.name);
-    if (missing.length > 0) {
-      return fail(
-        `The source of transformation ${transformationName.toUpperCase()} has no field ${missing.join(' and no field ')}. ` +
-          `The record mode can only be derived from a source that delivers ${ODQ_MODE_SOURCE_FIELDS.join(' and ')}, ` +
-          `which is an ODP DataSource with both fields transferred.`,
-        { source_segment_fields: listSourceSegmentFields(originalXml) },
-      );
-    }
-    const ruleInfo = findRuleForTarget(originalXml, tgtUpper, ruleGroupId);
-    if (!ruleInfo) {
-      return fail(`No rule found for target ${tgtUpper} in transformation ${transformationName.toUpperCase()}.`);
-    }
-    let odqRule: string;
-    try {
-      odqRule = rebuildRule({
-        oldRuleXml: ruleInfo.oldRuleXml,
-        groupId: ruleInfo.groupId,
-        ruleId: ruleInfo.ruleId,
-        targetField: tgtUpper,
-        stepXsiType: 'trfn:StepODQMode',
-        stepType: 'ODQ_MODE',
-        sourceFields: odqSources,
-      });
-    } catch (err) {
-      const refusal = rebuildRefusal(err, tgtUpper, transformationName);
-      if (refusal) return refusal;
-      throw err;
-    }
-    const change = applyRuleChange(originalXml, ruleInfo, odqRule, tgtUpper, 'ODQ_MODE');
+/** Build a rule, turning the refusals a rebuild can raise into the tool's answer. */
+function buildOrRefuse(ctx: RuleUpdateContext, build: () => string): { rule: string } | { refusal: string } {
+  try {
+    return { rule: build() };
+  } catch (err) {
+    const refusal = rebuildRefusal(err, ctx.tgtUpper, ctx.transformationName);
+    if (refusal) return { refusal };
+    throw err;
+  }
+}
 
-    const lockHandle = await client.lock('trfn', transformationName);
-    try {
-      await putTransformation(client, transformationName, lockHandle, adjustXml(change.xml), timestamp, transport);
-    } catch (err) {
-      await client.unlock('trfn', transformationName).catch(() => {/* ignore */});
-      throw err;
-    }
+function ruleNotChanged(message: string, extra: Record<string, unknown> = {}): string {
+  return JSON.stringify({ success: false, message: `${message} The rule was not changed.`, ...extra });
+}
 
+function noRuleForTarget(ctx: RuleUpdateContext): string {
+  return JSON.stringify({
+    success: false,
+    message:
+      `No rule found for target InfoObject ${ctx.tgtUpper} in ` +
+      `transformation ${ctx.transformationName.toUpperCase()}. ` +
+      `The field may not exist in the target segment.`,
+  });
+}
+
+/** The closing fields of the answer for a rule that was rebuilt and saved. */
+function savedRuleFields(ctx: RuleUpdateContext, lockHandle: string, ruleInfo: FoundRule, change: RuleChange): Record<string, unknown> {
+  return {
+    lock_handle: lockHandle,
+    transformation_name: ctx.transformationName.toUpperCase(),
+    object_type: 'trfn',
+    converted_from: ruleInfo.stepType,
+    ...ruleChangeDetails(change),
+  };
+}
+
+/** source_field and additional_source_fields, upper case, without empty names. */
+function namedSourceFields(srcUpper: string, additionalSourceFields: string[] | undefined): string[] {
+  return [srcUpper, ...(additionalSourceFields ?? []).map((f) => f.toUpperCase())].filter((f) => f.length > 0);
+}
+
+function unknownSourceFieldsRefusal(ctx: RuleUpdateContext, namedFields: string[], segmentFields: string[]): string | undefined {
+  const unknownFields = namedFields.filter((f) => !segmentFields.includes(f));
+  if (unknownFields.length === 0) return undefined;
+  return JSON.stringify({
+    success: false,
+    message:
+      `Source field(s) ${unknownFields.join(', ')} are not in the source segment of ` +
+      `transformation ${ctx.transformationName.toUpperCase()}. The rule was not changed.`,
+    source_segment_fields: segmentFields,
+  });
+}
+
+/**
+ * The record mode of an ODP delta: the step takes the change mode and the entity counter
+ * of the source, in this order, and exists for the record mode target only.
+ */
+async function applyOdqModeRule(ctx: RuleUpdateContext): Promise<string> {
+  const { originalXml, tgtUpper, transformationName } = ctx;
+  if (tgtUpper !== RECORD_MODE_TARGET) {
+    return ruleNotChanged(`rule_type="odq_mode" derives the record mode and exists for the target ${RECORD_MODE_TARGET} only, not for ${tgtUpper}.`);
+  }
+  const odqSources = ODQ_MODE_SOURCE_FIELDS.map((name) => ({
+    name,
+    elementXml: extractSourceFieldProps(originalXml, name).elementXml,
+  }));
+  const missing = odqSources.filter((f) => !f.elementXml).map((f) => f.name);
+  if (missing.length > 0) {
+    return ruleNotChanged(
+      `The source of transformation ${transformationName.toUpperCase()} has no field ${missing.join(' and no field ')}. ` +
+        `The record mode can only be derived from a source that delivers ${ODQ_MODE_SOURCE_FIELDS.join(' and ')}, ` +
+        `which is an ODP DataSource with both fields transferred.`,
+      { source_segment_fields: listSourceSegmentFields(originalXml) },
+    );
+  }
+  const ruleInfo = findRuleForTarget(originalXml, tgtUpper, ctx.ruleGroupId);
+  if (!ruleInfo) {
+    return ruleNotChanged(`No rule found for target ${tgtUpper} in transformation ${transformationName.toUpperCase()}.`);
+  }
+  const built = buildOrRefuse(ctx, () => rebuildRule({
+    oldRuleXml: ruleInfo.oldRuleXml,
+    groupId: ruleInfo.groupId,
+    ruleId: ruleInfo.ruleId,
+    targetField: tgtUpper,
+    stepXsiType: 'trfn:StepODQMode',
+    stepType: 'ODQ_MODE',
+    sourceFields: odqSources,
+  }));
+  if ('refusal' in built) return built.refusal;
+  const change = applyRuleChange(originalXml, ruleInfo, built.rule, tgtUpper, 'ODQ_MODE');
+
+  const lockHandle = await lockAndPutRule(ctx, change.xml);
+
+  return JSON.stringify({
+    success: true,
+    message:
+      `${tgtUpper} in transformation ${transformationName.toUpperCase()} is derived from ` +
+      `${ODQ_MODE_SOURCE_FIELDS.join(' and ')} of the source (StepODQMode). ` +
+      `${ruleChangeNote(change)}Call bw_activate to activate.`,
+    step_type: 'ODQ_MODE',
+    ...savedRuleFields(ctx, lockHandle, ruleInfo, change),
+  });
+}
+
+// ── Routine path ────────────────────────────────────────────────────────
+async function applyRoutineRule(ctx: RuleUpdateContext, additionalSourceFields: string[] | undefined): Promise<string> {
+  const { originalXml, tgtUpper, transformationName } = ctx;
+  const ruleInfo = findRuleForTarget(originalXml, tgtUpper, ctx.ruleGroupId);
+  if (!ruleInfo) return noRuleForTarget(ctx);
+
+  // As the editor does, every source the rule has stays and is wired into the routine;
+  // the caller may add further source fields. A rule without any source needs source_field.
+  const segmentFields = listSourceSegmentFields(originalXml);
+  const namedFields = namedSourceFields(ctx.srcUpper, additionalSourceFields);
+  const unknownRefusal = unknownSourceFieldsRefusal(ctx, namedFields, segmentFields);
+  if (unknownRefusal) return unknownRefusal;
+  const existingFields = ruleSourceFieldNames(ruleInfo.oldRuleXml).filter((f) => segmentFields.includes(f));
+  const allSourceFields = [...existingFields, ...namedFields.filter((f) => !existingFields.includes(f))];
+  if (allSourceFields.length === 0) {
     return JSON.stringify({
-      success: true,
+      success: false,
       message:
-        `${tgtUpper} in transformation ${transformationName.toUpperCase()} is derived from ` +
-        `${ODQ_MODE_SOURCE_FIELDS.join(' and ')} of the source (StepODQMode). ` +
-        `${ruleChangeNote(change)}Call bw_activate to activate.`,
-      step_type: 'ODQ_MODE',
-      lock_handle: lockHandle,
-      transformation_name: transformationName.toUpperCase(),
-      object_type: 'trfn',
-      converted_from: ruleInfo.stepType,
-      ...ruleChangeDetails(change),
+        `source_field is required when converting the rule for ${tgtUpper} to a routine: ` +
+        `the rule has no source field yet (${ruleInfo.stepType}).`,
+      current_step_type: ruleInfo.stepType,
     });
   }
 
-  if (ruleType === 'routine') {
-    // ── Routine path ────────────────────────────────────────────────────────
-    const ruleInfo = findRuleForTarget(originalXml, tgtUpper, ruleGroupId);
-    if (!ruleInfo) {
-      return JSON.stringify({
-        success: false,
-        message:
-          `No rule found for target InfoObject ${tgtUpper} in ` +
-          `transformation ${transformationName.toUpperCase()}. ` +
-          `The field may not exist in the target segment.`,
-      });
-    }
+  // A routine that stays a routine keeps its class and method, so the code it carries is
+  // not lost when source fields are added to it.
+  const oldStepOpen = ruleInfo.oldRuleXml.match(/<step\b[^>]*\brank="MAIN"[^>]*>/)?.[0] ?? '';
+  const keptAttributes = ruleInfo.stepType === 'ROUTINE'
+    ? (oldStepOpen.match(/\s(?:classNameM|methodNameM|hanaRuntime)="[^"]*"/g) ?? []).join('')
+    : '';
 
-    // As the editor does, every source the rule has stays and is wired into the routine;
-    // the caller may add further source fields. A rule without any source needs source_field.
-    const segmentFields = listSourceSegmentFields(originalXml);
-    const namedFields = [srcUpper, ...(additionalSourceFields ?? []).map((f) => f.toUpperCase())]
-      .filter((f) => f.length > 0);
-    const unknownFields = namedFields.filter((f) => !segmentFields.includes(f));
-    if (unknownFields.length > 0) {
-      return JSON.stringify({
-        success: false,
-        message:
-          `Source field(s) ${unknownFields.join(', ')} are not in the source segment of ` +
-          `transformation ${transformationName.toUpperCase()}. The rule was not changed.`,
-        source_segment_fields: segmentFields,
-      });
-    }
-    const existingFields = ruleSourceFieldNames(ruleInfo.oldRuleXml).filter((f) => segmentFields.includes(f));
-    const allSourceFields = [...existingFields, ...namedFields.filter((f) => !existingFields.includes(f))];
-    if (allSourceFields.length === 0) {
-      return JSON.stringify({
-        success: false,
-        message:
-          `source_field is required when converting the rule for ${tgtUpper} to a routine: ` +
-          `the rule has no source field yet (${ruleInfo.stepType}).`,
-        current_step_type: ruleInfo.stepType,
-      });
-    }
+  const tgtElementXml = extractTargetFieldProps(originalXml, tgtUpper).elementXml;
+  const built = buildOrRefuse(ctx, () => rebuildRule({
+    oldRuleXml: ruleInfo.oldRuleXml,
+    groupId: ruleInfo.groupId,
+    ruleId: ruleInfo.ruleId,
+    targetField: tgtUpper,
+    stepXsiType: 'trfn:StepRoutine',
+    stepType: 'ROUTINE',
+    stepAttributes: keptAttributes,
+    sourceFields: allSourceFields.map((f) => ({ name: f, elementXml: extractSourceFieldProps(originalXml, f).elementXml })),
+  }));
+  if ('refusal' in built) return built.refusal;
+  let newRule = built.rule;
+  if (targetHasUnitOrCurrency(tgtElementXml)) newRule = setRuleConversionType(newRule, 'NO_CONVERSION');
+  const change = applyRuleChange(originalXml, ruleInfo, newRule, tgtUpper, 'ROUTINE');
 
-    // A routine that stays a routine keeps its class and method, so the code it carries is
-    // not lost when source fields are added to it.
-    const oldStepOpen = ruleInfo.oldRuleXml.match(/<step\b[^>]*\brank="MAIN"[^>]*>/)?.[0] ?? '';
-    const keptAttributes = ruleInfo.stepType === 'ROUTINE'
-      ? (oldStepOpen.match(/\s(?:classNameM|methodNameM|hanaRuntime)="[^"]*"/g) ?? []).join('')
-      : '';
+  const lockHandle = await lockAndPutRule(ctx, change.xml);
 
-    const tgtElementXml = extractTargetFieldProps(originalXml, tgtUpper).elementXml;
-    let newRule: string;
-    try {
-      newRule = rebuildRule({
-      oldRuleXml: ruleInfo.oldRuleXml,
-      groupId: ruleInfo.groupId,
-      ruleId: ruleInfo.ruleId,
-      targetField: tgtUpper,
-      stepXsiType: 'trfn:StepRoutine',
-      stepType: 'ROUTINE',
-      stepAttributes: keptAttributes,
-      sourceFields: allSourceFields.map((f) => ({ name: f, elementXml: extractSourceFieldProps(originalXml, f).elementXml })),
-    });
-    } catch (err) {
-      const refusal = rebuildRefusal(err, tgtUpper, transformationName);
-      if (refusal) return refusal;
-      throw err;
-    }
-    if (targetHasUnitOrCurrency(tgtElementXml)) newRule = setRuleConversionType(newRule, 'NO_CONVERSION');
-    const change = applyRuleChange(originalXml, ruleInfo, newRule, tgtUpper, 'ROUTINE');
+  return JSON.stringify({
+    success: true,
+    message:
+      `Rule for ${tgtUpper} in transformation ${transformationName.toUpperCase()} ` +
+      `written as StepRoutine over ${allSourceFields.length} source field(s) (${allSourceFields.join(', ')}). ` +
+      (ruleInfo.stepType === 'ROUTINE'
+        ? 'The routine keeps its class and method. '
+        : 'The server has generated the ABAP AMDP class. ') +
+      `${ruleChangeNote(change)}Call bw_activate to activate.`,
+    amdp_note:
+      'AMDP SQLSCRIPT methods only allow ASCII 7-bit characters. ' +
+      'Do NOT use non-ASCII characters (e.g. German umlauts like ä/ö/ü or symbols like <=) ' +
+      'in SQLSCRIPT code or comments — they will cause a syntax error.',
+    source_fields: allSourceFields,
+    ...savedRuleFields(ctx, lockHandle, ruleInfo, change),
+  });
+}
 
-    const lockHandle = await client.lock('trfn', transformationName);
-    try {
-      await putTransformation(client, transformationName, lockHandle, adjustXml(change.xml), timestamp, transport);
-    } catch (err) {
-      await client.unlock('trfn', transformationName).catch(() => {/* ignore */});
-      throw err;
-    }
-
+// ── Formula path ────────────────────────────────────────────────────────
+async function applyFormulaRule(
+  ctx: RuleUpdateContext,
+  formula: string | undefined,
+  additionalSourceFields: string[] | undefined,
+): Promise<string> {
+  const { originalXml, tgtUpper, transformationName } = ctx;
+  if (!formula) {
     return JSON.stringify({
-      success: true,
-      message:
-        `Rule for ${tgtUpper} in transformation ${transformationName.toUpperCase()} ` +
-        `written as StepRoutine over ${allSourceFields.length} source field(s) (${allSourceFields.join(', ')}). ` +
-        (ruleInfo.stepType === 'ROUTINE'
-          ? 'The routine keeps its class and method. '
-          : 'The server has generated the ABAP AMDP class. ') +
-        `${ruleChangeNote(change)}Call bw_activate to activate.`,
-      amdp_note:
-        'AMDP SQLSCRIPT methods only allow ASCII 7-bit characters. ' +
-        'Do NOT use non-ASCII characters (e.g. German umlauts like ä/ö/ü or symbols like <=) ' +
-        'in SQLSCRIPT code or comments — they will cause a syntax error.',
-      source_fields: allSourceFields,
-      lock_handle: lockHandle,
-      transformation_name: transformationName.toUpperCase(),
-      object_type: 'trfn',
-      converted_from: ruleInfo.stepType,
-      ...ruleChangeDetails(change),
+      success: false,
+      message: 'formula is required for rule_type="formula".',
     });
   }
 
-  if (ruleType === 'formula') {
-    // ── Formula path ────────────────────────────────────────────────────────
-    if (!formula) {
-      return JSON.stringify({
-        success: false,
-        message: 'formula is required for rule_type="formula".',
-      });
-    }
+  const ruleInfo = findRuleForTarget(originalXml, tgtUpper, ctx.ruleGroupId);
+  if (!ruleInfo) return noRuleForTarget(ctx);
 
-    const ruleInfo = findRuleForTarget(originalXml, tgtUpper, ruleGroupId);
-    if (!ruleInfo) {
-      return JSON.stringify({
-        success: false,
-        message:
-          `No rule found for target InfoObject ${tgtUpper} in ` +
-          `transformation ${transformationName.toUpperCase()}. ` +
-          `The field may not exist in the target segment.`,
-      });
-    }
+  // Every operand of the expression has to be registered as a source of the rule —
+  // BW reports a missing one as "syntax error in formula" on activation. The operands
+  // are read out of the formula itself and merged with whatever the caller named, so a
+  // multi-operand formula wires up even when only the formula text is passed.
+  const segmentFields = listSourceSegmentFields(originalXml);
+  const namedFields = namedSourceFields(ctx.srcUpper, additionalSourceFields);
+  const unknownRefusal = unknownSourceFieldsRefusal(ctx, namedFields, segmentFields);
+  if (unknownRefusal) return unknownRefusal;
 
-    // Every operand of the expression has to be registered as a source of the rule —
-    // BW reports a missing one as "syntax error in formula" on activation. The operands
-    // are read out of the formula itself and merged with whatever the caller named, so a
-    // multi-operand formula wires up even when only the formula text is passed.
-    const segmentFields = listSourceSegmentFields(originalXml);
-    const namedFields = [srcUpper, ...(additionalSourceFields ?? []).map((f) => f.toUpperCase())]
-      .filter((f) => f.length > 0);
-    const unknownFields = namedFields.filter((f) => !segmentFields.includes(f));
-    if (unknownFields.length > 0) {
-      return JSON.stringify({
-        success: false,
-        message:
-          `Source field(s) ${unknownFields.join(', ')} are not in the source segment of ` +
-          `transformation ${transformationName.toUpperCase()}. The rule was not changed.`,
-        source_segment_fields: segmentFields,
-      });
-    }
-
-    const derivedFields = deriveFormulaSourceFields(formula, segmentFields);
-    const allSourceFields = [...namedFields, ...derivedFields.filter((f) => !namedFields.includes(f))];
-    if (allSourceFields.length === 0) {
-      return JSON.stringify({
-        success: false,
-        message:
-          `No source field of the expression could be resolved against the source segment of ` +
-          `transformation ${transformationName.toUpperCase()}. Pass the operands explicitly via ` +
-          `source_field and additional_source_fields. The rule was not changed.`,
-        source_segment_fields: segmentFields,
-      });
-    }
-
-    const srcFieldDefs = allSourceFields.map((f) => {
-      const props = extractSourceFieldProps(originalXml, f);
-      return { name: f, dataType: props.dataType, length: props.length, elementXml: props.elementXml };
-    });
-
-    let newRule: string;
-    try {
-      newRule = buildFormulaRule({
-        oldRuleXml: ruleInfo.oldRuleXml,
-        groupId: ruleInfo.groupId,
-        ruleId: ruleInfo.ruleId,
-        targetInfoObject: tgtUpper,
-        sourceFields: srcFieldDefs,
-        formula,
-      });
-    } catch (err) {
-      const refusal = rebuildRefusal(err, tgtUpper, transformationName);
-      if (refusal) return refusal;
-      throw err;
-    }
-    if (targetHasUnitOrCurrency(extractTargetFieldProps(originalXml, tgtUpper).elementXml)) {
-      newRule = setRuleConversionType(newRule, 'NO_CONVERSION');
-    }
-
-    const change = applyRuleChange(originalXml, ruleInfo, newRule, tgtUpper, 'FORMULA');
-    updatedXml = change.xml;
-
-    const lockHandle = await client.lock('trfn', transformationName);
-    try {
-      await putTransformation(client, transformationName, lockHandle, adjustXml(updatedXml), timestamp, transport);
-    } catch (err) {
-      await client.unlock('trfn', transformationName).catch(() => {/* ignore */});
-      throw err;
-    }
-
+  const derivedFields = deriveFormulaSourceFields(formula, segmentFields);
+  const allSourceFields = [...namedFields, ...derivedFields.filter((f) => !namedFields.includes(f))];
+  if (allSourceFields.length === 0) {
     return JSON.stringify({
-      success: true,
+      success: false,
       message:
-        `Rule for ${tgtUpper} in transformation ${transformationName.toUpperCase()} ` +
-        `written as StepFormula over ${allSourceFields.length} source field(s) ` +
-        `(${allSourceFields.join(', ')}). ${ruleChangeNote(change)}Call bw_activate to activate.`,
-      formula: decodeXmlEntities(formula),
-      source_fields: allSourceFields,
-      lock_handle: lockHandle,
-      transformation_name: transformationName.toUpperCase(),
-      object_type: 'trfn',
-      converted_from: ruleInfo.stepType,
-      ...ruleChangeDetails(change),
+        `No source field of the expression could be resolved against the source segment of ` +
+        `transformation ${transformationName.toUpperCase()}. Pass the operands explicitly via ` +
+        `source_field and additional_source_fields. The rule was not changed.`,
+      source_segment_fields: segmentFields,
     });
   }
 
-  if (ruleType === 'constant') {
-    // ── Constant path ───────────────────────────────────────────────────────
-    if (!constantValue) {
-      return JSON.stringify({
-        success: false,
-        message: 'constant_value is required for rule_type="constant".',
-      });
-    }
+  const srcFieldDefs = allSourceFields.map((f) => {
+    const props = extractSourceFieldProps(originalXml, f);
+    return { name: f, dataType: props.dataType, length: props.length, elementXml: props.elementXml };
+  });
 
-    const ruleInfo = findRuleForTarget(originalXml, tgtUpper, ruleGroupId);
-    if (!ruleInfo) {
-      return JSON.stringify({
-        success: false,
-        message:
-          `No rule found for target InfoObject ${tgtUpper} in ` +
-          `transformation ${transformationName.toUpperCase()}. ` +
-          `The field may not exist in the target segment.`,
-      });
-    }
+  const built = buildOrRefuse(ctx, () => buildFormulaRule({
+    oldRuleXml: ruleInfo.oldRuleXml,
+    groupId: ruleInfo.groupId,
+    ruleId: ruleInfo.ruleId,
+    targetInfoObject: tgtUpper,
+    sourceFields: srcFieldDefs,
+    formula,
+  }));
+  if ('refusal' in built) return built.refusal;
+  let newRule = built.rule;
+  if (targetHasUnitOrCurrency(extractTargetFieldProps(originalXml, tgtUpper).elementXml)) {
+    newRule = setRuleConversionType(newRule, 'NO_CONVERSION');
+  }
 
-    // For a DATS (date) target BW expects the constant in the EXTERNAL date display format,
-    // not the internal YYYYMMDD. The external date format is the user/system date display
-    // setting; DD.MM.YYYY is assumed for this DE system (BW_LANGUAGE=DE). TIMS (time) is not
-    // handled here — only DATS is confirmed.
-    const tgtElementXml = extractTargetFieldProps(originalXml, tgtUpper).elementXml;
-    let value = constantValue;
-    if (/<inlineType\b[^>]*\bname="DATS"/.test(tgtElementXml) && /^\d{8}$/.test(value)) {
-      value = `${value.slice(6, 8)}.${value.slice(4, 6)}.${value.slice(0, 4)}`;
-    }
+  const change = applyRuleChange(originalXml, ruleInfo, newRule, tgtUpper, 'FORMULA');
 
-    let newRule: string;
-    try {
-      newRule = rebuildRule({
-      oldRuleXml: ruleInfo.oldRuleXml,
-      groupId: ruleInfo.groupId,
-      ruleId: ruleInfo.ruleId,
-      targetField: tgtUpper,
-      stepXsiType: 'trfn:StepConstant',
-      stepType: 'CONSTANT',
-      stepAttributes: ` constant="${escapeXmlAttr(value)}"`,
-      sourceFields: [],
-    });
-    } catch (err) {
-      const refusal = rebuildRefusal(err, tgtUpper, transformationName);
-      if (refusal) return refusal;
-      throw err;
-    }
-    if (targetHasUnitOrCurrency(tgtElementXml)) newRule = setRuleConversionType(newRule, 'NO_CONVERSION');
-    const change = applyRuleChange(originalXml, ruleInfo, newRule, tgtUpper, 'CONSTANT');
+  const lockHandle = await lockAndPutRule(ctx, change.xml);
 
-    const lockHandle = await client.lock('trfn', transformationName);
-    try {
-      await putTransformation(client, transformationName, lockHandle, adjustXml(change.xml), timestamp, transport);
-    } catch (err) {
-      await client.unlock('trfn', transformationName).catch(() => {/* ignore */});
-      throw err;
-    }
+  return JSON.stringify({
+    success: true,
+    message:
+      `Rule for ${tgtUpper} in transformation ${transformationName.toUpperCase()} ` +
+      `written as StepFormula over ${allSourceFields.length} source field(s) ` +
+      `(${allSourceFields.join(', ')}). ${ruleChangeNote(change)}Call bw_activate to activate.`,
+    formula: decodeXmlEntities(formula),
+    source_fields: allSourceFields,
+    ...savedRuleFields(ctx, lockHandle, ruleInfo, change),
+  });
+}
 
+// ── Constant path ───────────────────────────────────────────────────────
+async function applyConstantRule(ctx: RuleUpdateContext, constantValue: string | undefined): Promise<string> {
+  const { originalXml, tgtUpper, transformationName } = ctx;
+  if (!constantValue) {
     return JSON.stringify({
-      success: true,
-      message:
-        `InfoObject ${tgtUpper} in transformation ${transformationName.toUpperCase()} ` +
-        `converted to StepConstant with value "${value}". ${ruleChangeNote(change)}Call bw_activate to activate.`,
-      constant_value: value,
-      lock_handle: lockHandle,
-      transformation_name: transformationName.toUpperCase(),
-      object_type: 'trfn',
-      converted_from: ruleInfo.stepType,
-      ...ruleChangeDetails(change),
+      success: false,
+      message: 'constant_value is required for rule_type="constant".',
     });
   }
 
-  // ── Lookup path ──────────────────────────────────────────────────────────
-  if (ruleType === 'lookup') {
-    if (!lookupObject || !lookupObjectType) {
-      return JSON.stringify({
-        success: false,
-        message: 'lookup_object and lookup_object_type are required for rule_type="lookup".',
-      });
-    }
-    const lookupName = lookupObject.toUpperCase();
-    const lookupType = lookupObjectType.toUpperCase();
+  const ruleInfo = findRuleForTarget(originalXml, tgtUpper, ctx.ruleGroupId);
+  if (!ruleInfo) return noRuleForTarget(ctx);
 
-    const ruleInfo = findRuleForTarget(originalXml, tgtUpper, ruleGroupId);
-    if (!ruleInfo) {
-      return JSON.stringify({
-        success: false,
-        message:
-          `No rule found for target InfoObject ${tgtUpper} in ` +
-          `transformation ${transformationName.toUpperCase()}. ` +
-          `The field may not exist in the target segment.`,
-      });
-    }
+  // For a DATS (date) target BW expects the constant in the EXTERNAL date display format,
+  // not the internal YYYYMMDD. The external date format is the user/system date display
+  // setting; DD.MM.YYYY is assumed for this DE system (BW_LANGUAGE=DE). TIMS (time) is not
+  // handled here — only DATS is confirmed.
+  const tgtElementXml = extractTargetFieldProps(originalXml, tgtUpper).elementXml;
+  let value = constantValue;
+  if (/<inlineType\b[^>]*\bname="DATS"/.test(tgtElementXml) && /^\d{8}$/.test(value)) {
+    value = `${value.slice(6, 8)}.${value.slice(4, 6)}.${value.slice(0, 4)}`;
+  }
 
-    // The read step needs one input per key field of the lookup object, each bound to a source
-    // field — the activation check refuses a key without a source. As the read dialog does, a key
-    // takes the source field of its own name; lookup_key_mapping names the others, and source_field
-    // alone serves the InfoObject itself or the single key that is still open.
-    const lookupObjectInfo = await lookupObjectKeyFields(client, lookupType, lookupName);
-    const keyFields = lookupObjectInfo.keyFields;
-    if (keyFields.length === 0) {
-      return JSON.stringify({
-        success: false,
-        message: `${lookupType} ${lookupName} has no key fields to read by, or does not exist. The rule was not changed.`,
-      });
-    }
-    if (!lookupObjectInfo.readable) {
-      return JSON.stringify({
-        success: false,
-        message: `${lookupType} ${lookupName} cannot be read from: ${lookupObjectInfo.reason}. The rule was not changed.`,
-      });
-    }
-    const segmentFields = listSourceSegmentFields(originalXml);
-    const explicit = new Map(Object.entries(lookupKeyMapping ?? {}).map(([k, v]) => [k.toUpperCase(), v.toUpperCase()]));
-    const mapping = new Map<string, string>();
-    for (const key of keyFields) {
-      const chosen = explicit.get(key) ?? (segmentFields.includes(key) ? key : undefined);
-      if (chosen) mapping.set(key, chosen);
-    }
-    if (srcUpper) {
-      const open = keyFields.filter((k) => !mapping.has(k));
-      const own = lookupType === 'IOBJ' && !explicit.has(lookupName) ? lookupName : open.length === 1 ? open[0] : undefined;
-      if (own) mapping.set(own, srcUpper);
-      else if (![...mapping.values()].includes(srcUpper)) {
-        return JSON.stringify({
-          success: false,
-          message:
-            `source_field ${srcUpper} cannot be assigned: the key fields of ${lookupType} ${lookupName} are ` +
-            `${keyFields.join(', ')}. Name the key it feeds in lookup_key_mapping. The rule was not changed.`,
-          lookup_key_fields: keyFields,
-        });
-      }
-    }
-    const unmapped = keyFields.filter((k) => !mapping.has(k));
-    const unknown = [...mapping.values()].filter((f) => !segmentFields.includes(f));
-    if (unmapped.length > 0 || unknown.length > 0) {
-      return JSON.stringify({
+  const built = buildOrRefuse(ctx, () => rebuildRule({
+    oldRuleXml: ruleInfo.oldRuleXml,
+    groupId: ruleInfo.groupId,
+    ruleId: ruleInfo.ruleId,
+    targetField: tgtUpper,
+    stepXsiType: 'trfn:StepConstant',
+    stepType: 'CONSTANT',
+    stepAttributes: ` constant="${escapeXmlAttr(value)}"`,
+    sourceFields: [],
+  }));
+  if ('refusal' in built) return built.refusal;
+  let newRule = built.rule;
+  if (targetHasUnitOrCurrency(tgtElementXml)) newRule = setRuleConversionType(newRule, 'NO_CONVERSION');
+  const change = applyRuleChange(originalXml, ruleInfo, newRule, tgtUpper, 'CONSTANT');
+
+  const lockHandle = await lockAndPutRule(ctx, change.xml);
+
+  return JSON.stringify({
+    success: true,
+    message:
+      `InfoObject ${tgtUpper} in transformation ${transformationName.toUpperCase()} ` +
+      `converted to StepConstant with value "${value}". ${ruleChangeNote(change)}Call bw_activate to activate.`,
+    constant_value: value,
+    ...savedRuleFields(ctx, lockHandle, ruleInfo, change),
+  });
+}
+
+// ── Lookup path ──────────────────────────────────────────────────────────
+async function applyLookupRule(
+  ctx: RuleUpdateContext,
+  lookupObject: string | undefined,
+  lookupObjectType: string | undefined,
+  lookupKeyMapping: Record<string, string> | undefined,
+  lookupOptions: LookupOptions | undefined,
+): Promise<string> {
+  const { originalXml, tgtUpper, transformationName } = ctx;
+  if (!lookupObject || !lookupObjectType) {
+    return JSON.stringify({
+      success: false,
+      message: 'lookup_object and lookup_object_type are required for rule_type="lookup".',
+    });
+  }
+  const lookupName = lookupObject.toUpperCase();
+  const lookupType = lookupObjectType.toUpperCase();
+
+  const ruleInfo = findRuleForTarget(originalXml, tgtUpper, ctx.ruleGroupId);
+  if (!ruleInfo) return noRuleForTarget(ctx);
+
+  // The read step needs one input per key field of the lookup object, each bound to a source
+  // field — the activation check refuses a key without a source. As the read dialog does, a key
+  // takes the source field of its own name; lookup_key_mapping names the others, and source_field
+  // alone serves the InfoObject itself or the single key that is still open.
+  const lookupObjectInfo = await lookupObjectKeyFields(ctx.client, lookupType, lookupName);
+  const keyFields = lookupObjectInfo.keyFields;
+  if (keyFields.length === 0) {
+    return JSON.stringify({
+      success: false,
+      message: `${lookupType} ${lookupName} has no key fields to read by, or does not exist. The rule was not changed.`,
+    });
+  }
+  if (!lookupObjectInfo.readable) {
+    return JSON.stringify({
+      success: false,
+      message: `${lookupType} ${lookupName} cannot be read from: ${lookupObjectInfo.reason}. The rule was not changed.`,
+    });
+  }
+  const segmentFields = listSourceSegmentFields(originalXml);
+  const lookup = { type: lookupType, name: lookupName, keyFields };
+  const mapped = mapLookupKeys(lookup, segmentFields, lookupKeyMapping, ctx.srcUpper);
+  if ('refusal' in mapped) return mapped.refusal;
+  const mapping = mapped.mapping;
+
+  const stepOptions = lookupStepOptions(
+    lookupOptions,
+    { type: lookupType, name: lookupName, timeDependent: lookupObjectInfo.timeDependent },
+    segmentFields,
+  );
+  if ('error' in stepOptions) {
+    return JSON.stringify({ success: false, message: `${stepOptions.error} The rule was not changed.` });
+  }
+  // The key date taken from the record is one more input of the read step, after the keys.
+  const inputFields = keyFields.map((k) => mapping.get(k) as string);
+  if (stepOptions.dateField) inputFields.push(stepOptions.dateField);
+  const sourceFields = inputFields.map((name) => ({ name, elementXml: extractSourceFieldProps(originalXml, name).elementXml }));
+  const built = buildOrRefuse(ctx, () => rebuildRule({
+    oldRuleXml: ruleInfo.oldRuleXml,
+    groupId: ruleInfo.groupId,
+    ruleId: ruleInfo.ruleId,
+    targetField: tgtUpper,
+    stepXsiType: 'trfn:StepRead',
+    stepType: 'READ',
+    stepAttributes: ` objectName="${escapeXmlAttr(lookupName)}" objectType="${lookupType}"${stepOptions.attributes}`,
+    sourceFields,
+  }));
+  if ('refusal' in built) return built.refusal;
+
+  const change = applyRuleChange(originalXml, ruleInfo, built.rule, tgtUpper, 'READ');
+
+  const lockHandle = await lockAndPutRule(ctx, change.xml);
+
+  const bound = keyFields.map((k) => `${k} ← ${mapping.get(k)}`).join(', ');
+  return JSON.stringify({
+    success: true,
+    message:
+      `InfoObject ${tgtUpper} in transformation ${transformationName.toUpperCase()} ` +
+      `converted to StepRead (Lookup) from ${lookupType} ${lookupName}, read by ${bound}. ` +
+      `${ruleChangeNote(change)}Call bw_activate to activate.`,
+    lookup_object: lookupName,
+    lookup_object_type: lookupType,
+    lookup_key_mapping: Object.fromEntries(mapping),
+    ...(Object.keys(stepOptions.described).length > 0 ? { lookup_options: stepOptions.described } : {}),
+    ...savedRuleFields(ctx, lockHandle, ruleInfo, change),
+  });
+}
+
+/** The source field of each key field of a lookup object, or the refusal when a key stays open. */
+function mapLookupKeys(
+  lookup: { type: string; name: string; keyFields: string[] },
+  segmentFields: string[],
+  lookupKeyMapping: Record<string, string> | undefined,
+  srcUpper: string,
+): { mapping: Map<string, string> } | { refusal: string } {
+  const { keyFields } = lookup;
+  const explicit = new Map(Object.entries(lookupKeyMapping ?? {}).map(([k, v]) => [k.toUpperCase(), v.toUpperCase()]));
+  const mapping = new Map<string, string>();
+  for (const key of keyFields) {
+    const chosen = explicit.get(key) ?? (segmentFields.includes(key) ? key : undefined);
+    if (chosen) mapping.set(key, chosen);
+  }
+  if (srcUpper) {
+    const refusal = assignLookupSourceField(lookup, explicit, mapping, srcUpper);
+    if (refusal) return { refusal };
+  }
+  const unmapped = keyFields.filter((k) => !mapping.has(k));
+  const unknown = [...mapping.values()].filter((f) => !segmentFields.includes(f));
+  if (unmapped.length > 0 || unknown.length > 0) {
+    return {
+      refusal: JSON.stringify({
         success: false,
         message:
           (unmapped.length > 0
-            ? `Key field(s) ${unmapped.join(', ')} of ${lookupType} ${lookupName} have no source field: no source field ` +
+            ? `Key field(s) ${unmapped.join(', ')} of ${lookup.type} ${lookup.name} have no source field: no source field ` +
               `of the same name exists, pass lookup_key_mapping (key field → source field). `
             : '') +
           (unknown.length > 0 ? `Source field(s) ${unknown.join(', ')} are not in the source segment. ` : '') +
           'The rule was not changed.',
         lookup_key_fields: keyFields,
         source_segment_fields: segmentFields,
-      });
-    }
+      }),
+    };
+  }
+  return { mapping };
+}
 
-    const stepOptions = lookupStepOptions(
-      lookupOptions,
-      { type: lookupType, name: lookupName, timeDependent: lookupObjectInfo.timeDependent },
-      segmentFields,
-    );
-    if ('error' in stepOptions) {
-      return JSON.stringify({ success: false, message: `${stepOptions.error} The rule was not changed.` });
-    }
-    // The key date taken from the record is one more input of the read step, after the keys.
-    const inputFields = keyFields.map((k) => mapping.get(k) as string);
-    if (stepOptions.dateField) inputFields.push(stepOptions.dateField);
-    const sourceFields = inputFields.map((name) => ({ name, elementXml: extractSourceFieldProps(originalXml, name).elementXml }));
-    let newRule: string;
-    try {
-      newRule = rebuildRule({
-      oldRuleXml: ruleInfo.oldRuleXml,
-      groupId: ruleInfo.groupId,
-      ruleId: ruleInfo.ruleId,
-      targetField: tgtUpper,
-      stepXsiType: 'trfn:StepRead',
-      stepType: 'READ',
-      stepAttributes: ` objectName="${escapeXmlAttr(lookupName)}" objectType="${lookupType}"${stepOptions.attributes}`,
-      sourceFields,
-    });
-    } catch (err) {
-      const refusal = rebuildRefusal(err, tgtUpper, transformationName);
-      if (refusal) return refusal;
-      throw err;
-    }
+/**
+ * source_field alone serves the InfoObject itself or the single key that is still open; the
+ * refusal when it fits neither and does not feed a key already.
+ */
+function assignLookupSourceField(
+  lookup: { type: string; name: string; keyFields: string[] },
+  explicit: Map<string, string>,
+  mapping: Map<string, string>,
+  srcUpper: string,
+): string | undefined {
+  const own = lookupSourceFieldKey(lookup, explicit, mapping);
+  if (own) {
+    mapping.set(own, srcUpper);
+    return undefined;
+  }
+  if ([...mapping.values()].includes(srcUpper)) return undefined;
+  return JSON.stringify({
+    success: false,
+    message:
+      `source_field ${srcUpper} cannot be assigned: the key fields of ${lookup.type} ${lookup.name} are ` +
+      `${lookup.keyFields.join(', ')}. Name the key it feeds in lookup_key_mapping. The rule was not changed.`,
+    lookup_key_fields: lookup.keyFields,
+  });
+}
 
-    const change = applyRuleChange(originalXml, ruleInfo, newRule, tgtUpper, 'READ');
-    updatedXml = change.xml;
+/** The key that source_field feeds: the InfoObject itself, else the single key still open. */
+function lookupSourceFieldKey(
+  lookup: { type: string; name: string; keyFields: string[] },
+  explicit: Map<string, string>,
+  mapping: Map<string, string>,
+): string | undefined {
+  if (lookup.type === 'IOBJ' && !explicit.has(lookup.name)) return lookup.name;
+  const open = lookup.keyFields.filter((k) => !mapping.has(k));
+  return open.length === 1 ? open[0] : undefined;
+}
 
-    const lockHandle = await client.lock('trfn', transformationName);
-    try {
-      await putTransformation(client, transformationName, lockHandle, adjustXml(updatedXml), timestamp, transport);
-    } catch (err) {
-      await client.unlock('trfn', transformationName).catch(() => {/* ignore */});
-      throw err;
-    }
-
-    const bound = keyFields.map((k) => `${k} ← ${mapping.get(k)}`).join(', ');
+// ── Reset path — drop the mapping: StepInitial for a key field, StepNoUpdate otherwise ──
+async function applyNoUpdateRule(ctx: RuleUpdateContext): Promise<string> {
+  const { originalXml, tgtUpper, transformationName } = ctx;
+  const ruleInfo = findRuleForTarget(originalXml, tgtUpper, ctx.ruleGroupId);
+  if (!ruleInfo) {
     return JSON.stringify({
-      success: true,
+      success: false,
       message:
-        `InfoObject ${tgtUpper} in transformation ${transformationName.toUpperCase()} ` +
-        `converted to StepRead (Lookup) from ${lookupType} ${lookupName}, read by ${bound}. ` +
-        `${ruleChangeNote(change)}Call bw_activate to activate.`,
-      lookup_object: lookupName,
-      lookup_object_type: lookupType,
-      lookup_key_mapping: Object.fromEntries(mapping),
-      ...(Object.keys(stepOptions.described).length > 0 ? { lookup_options: stepOptions.described } : {}),
-      lock_handle: lockHandle,
-      transformation_name: transformationName.toUpperCase(),
-      object_type: 'trfn',
-      converted_from: ruleInfo.stepType,
-      ...ruleChangeDetails(change),
+        `No rule found for target InfoObject ${tgtUpper} in ` +
+        `transformation ${transformationName.toUpperCase()}.`,
     });
   }
-
-  if (ruleType === 'no_update') {
-    // ── Reset path — drop the mapping: StepInitial for a key field, StepNoUpdate otherwise ──
-    const ruleInfo = findRuleForTarget(originalXml, tgtUpper, ruleGroupId);
-    if (!ruleInfo) {
-      return JSON.stringify({
-        success: false,
-        message:
-          `No rule found for target InfoObject ${tgtUpper} in ` +
-          `transformation ${transformationName.toUpperCase()}.`,
-      });
-    }
-    const tgtElementXml = extractTargetFieldProps(originalXml, tgtUpper).elementXml;
-    const reset = resetStepFor(tgtElementXml);
-    const stepName = reset.stepType === 'INITIAL' ? 'StepInitial' : 'StepNoUpdate';
-    if (ruleInfo.stepType === reset.stepType && ruleTargetFieldNames(ruleInfo.oldRuleXml).length === 1) {
-      return JSON.stringify({
-        success: true,
-        changed: false,
-        message: `InfoObject ${tgtUpper} is already ${stepName} — nothing to do.`,
-        step_type: reset.stepType,
-        lock_handle: '',
-        transformation_name: transformationName.toUpperCase(),
-        object_type: 'trfn',
-      });
-    }
-    let newRule: string;
-    try {
-      newRule = rebuildRule({
-      oldRuleXml: ruleInfo.oldRuleXml,
-      groupId: ruleInfo.groupId,
-      ruleId: ruleInfo.ruleId,
-      targetField: tgtUpper,
-      stepXsiType: reset.xsiType,
-      stepType: reset.stepType,
-      sourceFields: [],
-    });
-    } catch (err) {
-      const refusal = rebuildRefusal(err, tgtUpper, transformationName);
-      if (refusal) return refusal;
-      throw err;
-    }
-    if (targetHasUnitOrCurrency(tgtElementXml)) newRule = setRuleConversionType(newRule, 'NO_CONVERSION');
-    const change = applyRuleChange(originalXml, ruleInfo, newRule, tgtUpper, reset.stepType);
-
-    const lockHandle = await client.lock('trfn', transformationName);
-    try {
-      await putTransformation(client, transformationName, lockHandle, adjustXml(change.xml), timestamp, transport);
-    } catch (err) {
-      await client.unlock('trfn', transformationName).catch(() => {/* ignore */});
-      throw err;
-    }
+  const tgtElementXml = extractTargetFieldProps(originalXml, tgtUpper).elementXml;
+  const reset = resetStepFor(tgtElementXml);
+  const stepName = reset.stepType === 'INITIAL' ? 'StepInitial' : 'StepNoUpdate';
+  if (ruleInfo.stepType === reset.stepType && ruleTargetFieldNames(ruleInfo.oldRuleXml).length === 1) {
     return JSON.stringify({
       success: true,
-      message:
-        `InfoObject ${tgtUpper} in transformation ${transformationName.toUpperCase()} ` +
-        (reset.stepType === 'INITIAL'
-          ? 'reset to StepInitial: the field is part of the key and is filled with its initial value, the only reset the modeling tools offer for a key field. '
-          : 'reset to StepNoUpdate (no mapping). ') +
-        `${ruleChangeNote(change)}Call bw_activate to activate.`,
+      changed: false,
+      message: `InfoObject ${tgtUpper} is already ${stepName} — nothing to do.`,
       step_type: reset.stepType,
-      lock_handle: lockHandle,
+      lock_handle: '',
       transformation_name: transformationName.toUpperCase(),
       object_type: 'trfn',
-      converted_from: ruleInfo.stepType,
-      ...ruleChangeDetails(change),
     });
   }
+  const built = buildOrRefuse(ctx, () => rebuildRule({
+    oldRuleXml: ruleInfo.oldRuleXml,
+    groupId: ruleInfo.groupId,
+    ruleId: ruleInfo.ruleId,
+    targetField: tgtUpper,
+    stepXsiType: reset.xsiType,
+    stepType: reset.stepType,
+    sourceFields: [],
+  }));
+  if ('refusal' in built) return built.refusal;
+  let newRule = built.rule;
+  if (targetHasUnitOrCurrency(tgtElementXml)) newRule = setRuleConversionType(newRule, 'NO_CONVERSION');
+  const change = applyRuleChange(originalXml, ruleInfo, newRule, tgtUpper, reset.stepType);
 
-  // ── Combined key-figure + unit/currency direct rule (multi-source/target) ──
-  // See payloads/trfn_unit_currency_mapping.md. Maps the key figure together with
-  // its unit/currency field in one rule (MAIN + MINOR steps), folds in the unit's
-  // own rule, and enables allowCurrencyAndUnitConversion on the transformation root.
-  if (unitSourceField) {
-    const unitSrcUpper = unitSourceField.toUpperCase();
+  const lockHandle = await lockAndPutRule(ctx, change.xml);
+  return JSON.stringify({
+    success: true,
+    message:
+      `InfoObject ${tgtUpper} in transformation ${transformationName.toUpperCase()} ` +
+      (reset.stepType === 'INITIAL'
+        ? 'reset to StepInitial: the field is part of the key and is filled with its initial value, the only reset the modeling tools offer for a key field. '
+        : 'reset to StepNoUpdate (no mapping). ') +
+      `${ruleChangeNote(change)}Call bw_activate to activate.`,
+    step_type: reset.stepType,
+    ...savedRuleFields(ctx, lockHandle, ruleInfo, change),
+  });
+}
 
-    const kfRule = findRuleForTarget(originalXml, tgtUpper, ruleGroupId);
-    if (!kfRule) {
-      return JSON.stringify({
-        success: false,
-        message:
-          `No rule found for target key figure ${tgtUpper} in ` +
-          `transformation ${transformationName.toUpperCase()}.`,
-      });
-    }
+// ── Combined key-figure + unit/currency direct rule (multi-source/target) ──
+// See payloads/trfn_unit_currency_mapping.md. Maps the key figure together with
+// its unit/currency field in one rule (MAIN + MINOR steps), folds in the unit's
+// own rule, and enables allowCurrencyAndUnitConversion on the transformation root.
+async function applyCombinedUnitRule(ctx: RuleUpdateContext, unitSourceField: string): Promise<string> {
+  const { originalXml, tgtUpper, transformationName } = ctx;
+  const unitSrcUpper = unitSourceField.toUpperCase();
 
-    // Key-figure source: explicit arg, else 1:1 by name.
-    const kfSrcUpper = srcUpper || tgtUpper;
-
-    const kfSrcProps = extractSourceFieldProps(originalXml, kfSrcUpper);
-    const kfTgtProps = extractTargetFieldProps(originalXml, tgtUpper);
-
-    // Target unit/currency field is dictated by the key figure's unitCurrencyElement.
-    const unitTgtField = extractUnitCurrencyField(kfTgtProps.elementXml);
-    if (!unitTgtField) {
-      return JSON.stringify({
-        success: false,
-        message:
-          `Target key figure ${tgtUpper} has no unit/currency reference (unitCurrencyElement). ` +
-          `A combined unit/currency mapping requires the target key figure to reference a ` +
-          `unit or currency field in the aDSO.`,
-      });
-    }
-
-    const unitSrcProps = extractSourceFieldProps(originalXml, unitSrcUpper);
-    const unitTgtProps = extractTargetFieldProps(originalXml, unitTgtField);
-
-    const combinedRule = buildCombinedDirectRule({
-      groupId: kfRule.groupId,
-      ruleId: kfRule.ruleId,
-      kfSourceField: kfSrcUpper,
-      kfTargetField: tgtUpper,
-      kfSourceElementXml: kfSrcProps.elementXml,
-      kfTargetElementXml: kfTgtProps.elementXml,
-      unitSourceField: unitSrcUpper,
-      unitTargetField: unitTgtField,
-      unitSourceElementXml: unitSrcProps.elementXml,
-      unitTargetElementXml: unitTgtProps.elementXml,
-    });
-
-    updatedXml = originalXml.replace(kfRule.oldRuleXml, combinedRule);
-    if (updatedXml === originalXml) {
-      throw new Error('Combined rule replacement failed — key figure rule XML unchanged.');
-    }
-
-    // Remove the now-redundant standalone unit/currency rule (folded into the MINOR step).
-    // Only a rule whose SOLE target is the unit/currency field may be removed. In a
-    // transformation that already carries combined key-figure+currency rules, the first
-    // rule targeting 0CURRENCY is some other amount's combined rule — deleting it silently
-    // destroys that amount's mapping (seen 2026-09-17: two neighbouring ZKB_* rules lost per call).
-    const unitRule = findStandaloneRuleForTarget(originalXml, unitTgtField, ruleGroupId);
-    if (unitRule && unitRule.oldRuleXml !== kfRule.oldRuleXml) {
-      updatedXml = updatedXml.replace(unitRule.oldRuleXml, '');
-    }
-
-    // Enable currency/unit handling on the transformation root (the Eclipse checkbox).
-    updatedXml = updatedXml.replace(
-      /allowCurrencyAndUnitConversion="false"/,
-      'allowCurrencyAndUnitConversion="true"',
-    );
-
-    const lockHandle = await client.lock('trfn', transformationName);
-    try {
-      await putTransformation(client, transformationName, lockHandle, adjustXml(updatedXml), timestamp, transport);
-    } catch (err) {
-      await client.unlock('trfn', transformationName).catch(() => {/* ignore */});
-      throw err;
-    }
-
+  const kfRule = findRuleForTarget(originalXml, tgtUpper, ctx.ruleGroupId);
+  if (!kfRule) {
     return JSON.stringify({
-      success: true,
+      success: false,
       message:
-        `Key figure ${tgtUpper} mapped together with unit/currency field ${unitTgtField} ` +
-        `(source ${unitSrcUpper}) as a combined direct rule in ` +
-        `transformation ${transformationName.toUpperCase()}. Call bw_activate to activate.`,
-      key_figure: tgtUpper,
-      unit_currency_field: unitTgtField,
-      lock_handle: lockHandle,
-      transformation_name: transformationName.toUpperCase(),
-      object_type: 'trfn',
+        `No rule found for target key figure ${tgtUpper} in ` +
+        `transformation ${transformationName.toUpperCase()}.`,
     });
   }
 
-  // ── Direct path (default) ────────────────────────────────────────────────
+  // Key-figure source: explicit arg, else 1:1 by name.
+  const kfSrcUpper = ctx.srcUpper || tgtUpper;
+
+  const kfSrcProps = extractSourceFieldProps(originalXml, kfSrcUpper);
+  const kfTgtProps = extractTargetFieldProps(originalXml, tgtUpper);
+
+  // Target unit/currency field is dictated by the key figure's unitCurrencyElement.
+  const unitTgtField = extractUnitCurrencyField(kfTgtProps.elementXml);
+  if (!unitTgtField) {
+    return JSON.stringify({
+      success: false,
+      message:
+        `Target key figure ${tgtUpper} has no unit/currency reference (unitCurrencyElement). ` +
+        `A combined unit/currency mapping requires the target key figure to reference a ` +
+        `unit or currency field in the aDSO.`,
+    });
+  }
+
+  const unitSrcProps = extractSourceFieldProps(originalXml, unitSrcUpper);
+  const unitTgtProps = extractTargetFieldProps(originalXml, unitTgtField);
+
+  const combinedRule = buildCombinedDirectRule({
+    groupId: kfRule.groupId,
+    ruleId: kfRule.ruleId,
+    kfSourceField: kfSrcUpper,
+    kfTargetField: tgtUpper,
+    kfSourceElementXml: kfSrcProps.elementXml,
+    kfTargetElementXml: kfTgtProps.elementXml,
+    unitSourceField: unitSrcUpper,
+    unitTargetField: unitTgtField,
+    unitSourceElementXml: unitSrcProps.elementXml,
+    unitTargetElementXml: unitTgtProps.elementXml,
+  });
+
+  let updatedXml = originalXml.replace(kfRule.oldRuleXml, combinedRule);
+  if (updatedXml === originalXml) {
+    throw new Error('Combined rule replacement failed — key figure rule XML unchanged.');
+  }
+
+  // Remove the now-redundant standalone unit/currency rule (folded into the MINOR step).
+  // Only a rule whose SOLE target is the unit/currency field may be removed. In a
+  // transformation that already carries combined key-figure+currency rules, the first
+  // rule targeting 0CURRENCY is some other amount's combined rule — deleting it silently
+  // destroys that amount's mapping (seen 2026-09-17: two neighbouring ZKB_* rules lost per call).
+  const unitRule = findStandaloneRuleForTarget(originalXml, unitTgtField, ctx.ruleGroupId);
+  if (unitRule && unitRule.oldRuleXml !== kfRule.oldRuleXml) {
+    updatedXml = updatedXml.replace(unitRule.oldRuleXml, '');
+  }
+
+  // Enable currency/unit handling on the transformation root (the Eclipse checkbox).
+  updatedXml = updatedXml.replace(
+    /allowCurrencyAndUnitConversion="false"/,
+    'allowCurrencyAndUnitConversion="true"',
+  );
+
+  const lockHandle = await lockAndPutRule(ctx, updatedXml);
+
+  return JSON.stringify({
+    success: true,
+    message:
+      `Key figure ${tgtUpper} mapped together with unit/currency field ${unitTgtField} ` +
+      `(source ${unitSrcUpper}) as a combined direct rule in ` +
+      `transformation ${transformationName.toUpperCase()}. Call bw_activate to activate.`,
+    key_figure: tgtUpper,
+    unit_currency_field: unitTgtField,
+    lock_handle: lockHandle,
+    transformation_name: transformationName.toUpperCase(),
+    object_type: 'trfn',
+  });
+}
+
+// ── Direct path (default) ────────────────────────────────────────────────
+async function applyDirectRule(
+  ctx: RuleUpdateContext,
+  ruleType: RuleType,
+  conversion: RuleConversion | undefined,
+): Promise<string> {
+  const { originalXml, tgtUpper, transformationName } = ctx;
 
   // Determine the target kind first (field-based vs InfoObject-based) — see
   // payloads/trfn_direct_field_mapping.md. Only InfoObject-based targets need
@@ -2579,7 +2737,7 @@ async function updateRule(
   const tgtFieldProps = extractTargetFieldProps(originalXml, tgtUpper);
 
   // Find any existing rule for the target
-  const ruleInfo = findRuleForTarget(originalXml, tgtUpper, ruleGroupId);
+  const ruleInfo = findRuleForTarget(originalXml, tgtUpper, ctx.ruleGroupId);
   if (!ruleInfo) {
     return JSON.stringify({
       success: false,
@@ -2591,17 +2749,17 @@ async function updateRule(
 
   // Resolve the effective source field: explicit arg takes priority,
   // otherwise infer from the first <element name="..."> inside the <step> block.
+  let srcUpper = ctx.srcUpper;
   if (!srcUpper) {
     const inferredMatch = ruleInfo.oldRuleXml.match(/<step\b[^>]*>[\s\S]*?<element\s+[^>]*name="([^"]+)"/);
-    if (inferredMatch) {
-      srcUpper = inferredMatch[1].toUpperCase();
-    } else {
+    if (!inferredMatch) {
       return JSON.stringify({
         success: false,
         message:
           `source_field is required — no source mapping could be inferred from the existing rule for ${tgtUpper}.`,
       });
     }
+    srcUpper = inferredMatch[1].toUpperCase();
   }
 
   const srcProps = extractSourceFieldProps(originalXml, srcUpper);
@@ -2618,179 +2776,233 @@ async function updateRule(
         `use rule_type="direct". The rule was not changed.`,
     });
   }
+  const conversionKind = conversion?.type ?? 'none';
   if (timeTarget && conversionKind === 'none') {
-    if (!srcProps.elementXml) {
-      return JSON.stringify({
-        success: false,
-        message: `Source field ${srcUpper} is not in the source segment. The rule was not changed.`,
-        source_segment_fields: listSourceSegmentFields(originalXml),
-      });
-    }
-    let timeRule: string;
-    try {
-      timeRule = rebuildRule({
-      oldRuleXml: ruleInfo.oldRuleXml,
-      groupId: ruleInfo.groupId,
-      ruleId: ruleInfo.ruleId,
-      targetField: tgtUpper,
-      stepXsiType: 'trfn:StepTime',
-      stepType: 'TIME',
-      sourceFields: [{ name: srcUpper, elementXml: srcProps.elementXml }],
-    });
-    } catch (err) {
-      const refusal = rebuildRefusal(err, tgtUpper, transformationName);
-      if (refusal) return refusal;
-      throw err;
-    }
-    const change = applyRuleChange(originalXml, ruleInfo, timeRule, tgtUpper, 'TIME');
+    return applyTimeRule(ctx, ruleInfo, srcUpper, srcProps, ruleType);
+  }
+  if (conversionKind !== 'none') {
+    return applyConversionRule(ctx, { ruleInfo, srcUpper, srcProps, tgtFieldProps }, conversionKind, conversion);
+  }
+  return applyPlainDirectRule(ctx, ruleInfo, srcUpper, srcProps, tgtFieldProps);
+}
 
-    const lockHandle = await client.lock('trfn', transformationName);
-    try {
-      await putTransformation(client, transformationName, lockHandle, adjustXml(change.xml), timestamp, transport);
-    } catch (err) {
-      await client.unlock('trfn', transformationName).catch(() => {/* ignore */});
-      throw err;
-    }
-
+/** A source mapped into a time characteristic: a time conversion (StepTime). */
+async function applyTimeRule(
+  ctx: RuleUpdateContext,
+  ruleInfo: FoundRule,
+  srcUpper: string,
+  srcProps: SourceFieldProps,
+  ruleType: RuleType,
+): Promise<string> {
+  const { originalXml, tgtUpper, transformationName } = ctx;
+  if (!srcProps.elementXml) {
     return JSON.stringify({
-      success: true,
+      success: false,
+      message: `Source field ${srcUpper} is not in the source segment. The rule was not changed.`,
+      source_segment_fields: listSourceSegmentFields(originalXml),
+    });
+  }
+  const built = buildOrRefuse(ctx, () => rebuildRule({
+    oldRuleXml: ruleInfo.oldRuleXml,
+    groupId: ruleInfo.groupId,
+    ruleId: ruleInfo.ruleId,
+    targetField: tgtUpper,
+    stepXsiType: 'trfn:StepTime',
+    stepType: 'TIME',
+    sourceFields: [{ name: srcUpper, elementXml: srcProps.elementXml }],
+  }));
+  if ('refusal' in built) return built.refusal;
+  const change = applyRuleChange(originalXml, ruleInfo, built.rule, tgtUpper, 'TIME');
+
+  const lockHandle = await lockAndPutRule(ctx, change.xml);
+
+  return JSON.stringify({
+    success: true,
+    message:
+      `Source field ${srcUpper} mapped to ${tgtUpper} in transformation ${transformationName.toUpperCase()} ` +
+      `as a time conversion (StepTime), the rule type the modeling tools use for a time characteristic` +
+      `${ruleType === 'direct' ? ' in place of a direct assignment' : ''}. Whether the two time ` +
+      `characteristics convert into each other is checked by the server on activation. ` +
+      `${ruleChangeNote(change)}Call bw_activate to activate.`,
+    step_type: 'TIME',
+    ...savedRuleFields(ctx, lockHandle, ruleInfo, change),
+  });
+}
+
+/** The rule and the fields a direct rule with a conversion is built from. */
+interface DirectRuleParts {
+  ruleInfo: FoundRule;
+  srcUpper: string;
+  srcProps: SourceFieldProps;
+  tgtFieldProps: TargetFieldProps;
+}
+
+/** A direct rule feeding a currency translation or unit conversion step (buildConversionRule). */
+async function applyConversionRule(
+  ctx: RuleUpdateContext,
+  parts: DirectRuleParts,
+  conversionKind: 'currency' | 'unit',
+  conversion: RuleConversion | undefined,
+): Promise<string> {
+  const { originalXml, tgtUpper, transformationName } = ctx;
+  const { ruleInfo, srcUpper, srcProps, tgtFieldProps } = parts;
+
+  const typed = await resolveConversionType(ctx, parts, conversionKind, conversion);
+  if ('refusal' in typed) return typed.refusal;
+  const { typeInfo, typeName } = typed;
+
+  const unitSource = resolveConversionUnitSource(originalXml, srcUpper, srcProps, conversionKind, conversion, typeInfo, typeName);
+  if ('refusal' in unitSource) return unitSource.refusal;
+  const { unitSrc, unitSrcElementXml } = unitSource;
+
+  // A target key figure with a fixed currency or unit only takes a conversion that ends in it:
+  // the server saves any other one as a plain assignment without a word.
+  const targetFixed = fixedUnitOf(tgtFieldProps.elementXml);
+  if (targetFixed && typeInfo.fixedTarget && typeInfo.fixedTarget.toUpperCase() !== targetFixed.toUpperCase()) {
+    return ruleNotChanged(
+      `${typeName} converts into ${typeInfo.fixedTarget}, but target ${tgtUpper} has the fixed ${conversionKind} ${targetFixed}.`,
+    );
+  }
+  const sourceFixed = unitSrc ? '' : typeInfo.fixedSource || fixedUnitOf(srcProps.elementXml);
+
+  const convRule = buildConversionRule({
+    groupId: ruleInfo.groupId,
+    ruleId: ruleInfo.ruleId,
+    sourceField: srcUpper,
+    sourceElementXml: srcProps.elementXml,
+    targetField: tgtUpper,
+    targetElementXml: tgtFieldProps.elementXml,
+    conversionTlogo: conversionKind === 'currency' ? 'CTRT' : 'UOMT',
+    conversionType: typeInfo.name,
+    unitSourceField: unitSrc || undefined,
+    unitSourceElementXml: unitSrcElementXml || undefined,
+  });
+
+  const updatedXml = originalXml
+    .replace(ruleInfo.oldRuleXml, convRule)
+    .replace(/allowCurrencyAndUnitConversion="false"/, 'allowCurrencyAndUnitConversion="true"');
+  if (updatedXml === originalXml) {
+    throw new Error('Rule replacement failed — XML unchanged.');
+  }
+
+  const lockHandle = await lockAndPutRule(ctx, updatedXml);
+
+  // The server drops a conversion it cannot place and keeps the plain assignment, so the saved
+  // rule is read back before the conversion is reported.
+  const saved = (await freshReadInactive(transformationName.toLowerCase())).body;
+  const savedRule = findRuleForTarget(saved, tgtUpper, ctx.ruleGroupId)?.oldRuleXml ?? '';
+  if (!/xsi:type="trfn:StepConversion"/.test(savedRule)) {
+    return JSON.stringify({
+      success: false,
       message:
-        `Source field ${srcUpper} mapped to ${tgtUpper} in transformation ${transformationName.toUpperCase()} ` +
-        `as a time conversion (StepTime), the rule type the modeling tools use for a time characteristic` +
-        `${ruleType === 'direct' ? ' in place of a direct assignment' : ''}. Whether the two time ` +
-        `characteristics convert into each other is checked by the server on activation. ` +
-        `${ruleChangeNote(change)}Call bw_activate to activate.`,
-      step_type: 'TIME',
+        `The server saved the rule for ${tgtUpper} without the ${conversionKind} conversion ${typeInfo.name}: it is now a ` +
+        `plain assignment of ${srcUpper}. BW does this when the conversion type does not fit the ${conversionKind} of ` +
+        `the source or the target. Check the rule with bw_get_transformation before activating.`,
       lock_handle: lockHandle,
       transformation_name: transformationName.toUpperCase(),
       object_type: 'trfn',
-      converted_from: ruleInfo.stepType,
-      ...ruleChangeDetails(change),
     });
   }
 
-  if (conversionKind !== 'none') {
-    const fail = (message: string, extra: Record<string, unknown> = {}) =>
-      JSON.stringify({ success: false, message: `${message} The rule was not changed.`, ...extra });
+  return JSON.stringify({
+    success: true,
+    message:
+      `Source field ${srcUpper} mapped to ${tgtUpper} with ${conversionKind} conversion ${typeInfo.name}` +
+      `${unitSrc ? ` (source ${conversionKind} from ${unitSrc})` : ` (fixed source ${conversionKind} ${sourceFixed})`} in ` +
+      `transformation ${transformationName.toUpperCase()}. Call bw_activate to activate.`,
+    conversion: {
+      type: conversionKind,
+      name: typeInfo.name,
+      source_unit_field: unitSrc || null,
+      fixed_source: typeInfo.fixedSource || null,
+      fixed_target: typeInfo.fixedTarget || null,
+    },
+    lock_handle: lockHandle,
+    transformation_name: transformationName.toUpperCase(),
+    object_type: 'trfn',
+  });
+}
 
-    if (!targetHasUnitOrCurrency(tgtFieldProps.elementXml)) {
-      return fail(`Target ${tgtUpper} has no currency or unit, so there is nothing to convert.`);
-    }
-    if (!srcProps.elementXml) {
-      return fail(`Source field ${srcUpper} is not in the source segment.`);
-    }
-    const typeName = conversion?.name?.trim().toUpperCase() ?? '';
-    if (!typeName) {
-      return fail(`conversion.name is required for a ${conversionKind} conversion.`);
-    }
+/** Check the conversion request and look the conversion type up in the system's catalog. */
+async function resolveConversionType(
+  ctx: RuleUpdateContext,
+  parts: DirectRuleParts,
+  conversionKind: 'currency' | 'unit',
+  conversion: RuleConversion | undefined,
+): Promise<{ typeInfo: ConversionTypeInfo; typeName: string } | { refusal: string }> {
+  if (!targetHasUnitOrCurrency(parts.tgtFieldProps.elementXml)) {
+    return { refusal: ruleNotChanged(`Target ${ctx.tgtUpper} has no currency or unit, so there is nothing to convert.`) };
+  }
+  if (!parts.srcProps.elementXml) {
+    return { refusal: ruleNotChanged(`Source field ${parts.srcUpper} is not in the source segment.`) };
+  }
+  const typeName = conversion?.name?.trim().toUpperCase() ?? '';
+  if (!typeName) {
+    return { refusal: ruleNotChanged(`conversion.name is required for a ${conversionKind} conversion.`) };
+  }
 
-    const catalogXml = (await client.rawGet('/sap/bw/modeling/comp/conv?template=TRFN', {
-      Accept: 'application/xml',
-      versionLevel: '1',
-    })).body;
-    const catalog = parseConversionCatalog(catalogXml)[conversionKind];
-    const typeInfo = catalog.find((t) => t.name.toUpperCase() === typeName);
-    if (!typeInfo) {
-      return fail(
+  const catalogXml = (await ctx.client.rawGet('/sap/bw/modeling/comp/conv?template=TRFN', {
+    Accept: 'application/xml',
+    versionLevel: '1',
+  })).body;
+  const catalog = parseConversionCatalog(catalogXml)[conversionKind];
+  const typeInfo = catalog.find((t) => t.name.toUpperCase() === typeName);
+  if (!typeInfo) {
+    return {
+      refusal: ruleNotChanged(
         `${conversionKind === 'currency' ? 'Currency translation type' : 'Unit conversion type'} ` +
           `${typeName} does not exist on this system.`,
         { available_types: catalog.map((t) => ({ name: t.name, description: t.description })) },
-      );
-    }
+      ),
+    };
+  }
+  return { typeInfo, typeName };
+}
 
-    // The source currency/unit comes from the named field, else from the source key figure's
-    // own unit reference. Only a conversion type with a fixed source can do without one —
-    // otherwise BW is left with an empty input and the rule does not activate.
-    let unitSrc = conversion?.source_unit_field?.trim().toUpperCase() || '';
-    if (!unitSrc) unitSrc = extractUnitCurrencyField(srcProps.elementXml);
-    let unitSrcElementXml = '';
-    if (unitSrc) {
-      unitSrcElementXml = extractSourceFieldProps(originalXml, unitSrc).elementXml;
-      if (!unitSrcElementXml) {
-        return fail(`Source unit/currency field ${unitSrc} is not in the source segment.`);
-      }
-    } else if (!typeInfo.fixedSource && !fixedUnitOf(srcProps.elementXml)) {
-      // A source key figure with a fixed currency or unit brings its own; BW takes it from there.
-      return fail(
+/**
+ * The source currency/unit comes from the named field, else from the source key figure's
+ * own unit reference. Only a conversion type with a fixed source can do without one —
+ * otherwise BW is left with an empty input and the rule does not activate.
+ */
+function resolveConversionUnitSource(
+  originalXml: string,
+  srcUpper: string,
+  srcProps: SourceFieldProps,
+  conversionKind: 'currency' | 'unit',
+  conversion: RuleConversion | undefined,
+  typeInfo: ConversionTypeInfo,
+  typeName: string,
+): { unitSrc: string; unitSrcElementXml: string } | { refusal: string } {
+  let unitSrc = conversion?.source_unit_field?.trim().toUpperCase() || '';
+  if (!unitSrc) unitSrc = extractUnitCurrencyField(srcProps.elementXml);
+  if (unitSrc) {
+    const unitSrcElementXml = extractSourceFieldProps(originalXml, unitSrc).elementXml;
+    if (!unitSrcElementXml) {
+      return { refusal: ruleNotChanged(`Source unit/currency field ${unitSrc} is not in the source segment.`) };
+    }
+    return { unitSrc, unitSrcElementXml };
+  }
+  if (!typeInfo.fixedSource && !fixedUnitOf(srcProps.elementXml)) {
+    // A source key figure with a fixed currency or unit brings its own; BW takes it from there.
+    return {
+      refusal: ruleNotChanged(
         `${typeName} has no fixed source ${conversionKind} and source field ${srcUpper} has none either, so the rule ` +
           `needs one from the source: pass conversion.source_unit_field.`,
-      );
-    }
-
-    // A target key figure with a fixed currency or unit only takes a conversion that ends in it:
-    // the server saves any other one as a plain assignment without a word.
-    const targetFixed = fixedUnitOf(tgtFieldProps.elementXml);
-    if (targetFixed && typeInfo.fixedTarget && typeInfo.fixedTarget.toUpperCase() !== targetFixed.toUpperCase()) {
-      return fail(
-        `${typeName} converts into ${typeInfo.fixedTarget}, but target ${tgtUpper} has the fixed ${conversionKind} ${targetFixed}.`,
-      );
-    }
-    const sourceFixed = unitSrc ? '' : typeInfo.fixedSource || fixedUnitOf(srcProps.elementXml);
-
-    const convRule = buildConversionRule({
-      groupId: ruleInfo.groupId,
-      ruleId: ruleInfo.ruleId,
-      sourceField: srcUpper,
-      sourceElementXml: srcProps.elementXml,
-      targetField: tgtUpper,
-      targetElementXml: tgtFieldProps.elementXml,
-      conversionTlogo: conversionKind === 'currency' ? 'CTRT' : 'UOMT',
-      conversionType: typeInfo.name,
-      unitSourceField: unitSrc || undefined,
-      unitSourceElementXml: unitSrcElementXml || undefined,
-    });
-
-    updatedXml = originalXml
-      .replace(ruleInfo.oldRuleXml, convRule)
-      .replace(/allowCurrencyAndUnitConversion="false"/, 'allowCurrencyAndUnitConversion="true"');
-    if (updatedXml === originalXml) {
-      throw new Error('Rule replacement failed — XML unchanged.');
-    }
-
-    const lockHandle = await client.lock('trfn', transformationName);
-    try {
-      await putTransformation(client, transformationName, lockHandle, adjustXml(updatedXml), timestamp, transport);
-    } catch (err) {
-      await client.unlock('trfn', transformationName).catch(() => {/* ignore */});
-      throw err;
-    }
-
-    // The server drops a conversion it cannot place and keeps the plain assignment, so the saved
-    // rule is read back before the conversion is reported.
-    const saved = (await freshReadInactive(transformationName.toLowerCase())).body;
-    const savedRule = findRuleForTarget(saved, tgtUpper, ruleGroupId)?.oldRuleXml ?? '';
-    if (!/xsi:type="trfn:StepConversion"/.test(savedRule)) {
-      return JSON.stringify({
-        success: false,
-        message:
-          `The server saved the rule for ${tgtUpper} without the ${conversionKind} conversion ${typeInfo.name}: it is now a ` +
-          `plain assignment of ${srcUpper}. BW does this when the conversion type does not fit the ${conversionKind} of ` +
-          `the source or the target. Check the rule with bw_get_transformation before activating.`,
-        lock_handle: lockHandle,
-        transformation_name: transformationName.toUpperCase(),
-        object_type: 'trfn',
-      });
-    }
-
-    return JSON.stringify({
-      success: true,
-      message:
-        `Source field ${srcUpper} mapped to ${tgtUpper} with ${conversionKind} conversion ${typeInfo.name}` +
-        `${unitSrc ? ` (source ${conversionKind} from ${unitSrc})` : ` (fixed source ${conversionKind} ${sourceFixed})`} in ` +
-        `transformation ${transformationName.toUpperCase()}. Call bw_activate to activate.`,
-      conversion: {
-        type: conversionKind,
-        name: typeInfo.name,
-        source_unit_field: unitSrc || null,
-        fixed_source: typeInfo.fixedSource || null,
-        fixed_target: typeInfo.fixedTarget || null,
-      },
-      lock_handle: lockHandle,
-      transformation_name: transformationName.toUpperCase(),
-      object_type: 'trfn',
-    });
+      ),
+    };
   }
+  return { unitSrc, unitSrcElementXml: '' };
+}
 
+/** A plain direct assignment, into a field-based or an InfoObject-based target. */
+async function applyPlainDirectRule(
+  ctx: RuleUpdateContext,
+  ruleInfo: FoundRule,
+  srcUpper: string,
+  srcProps: SourceFieldProps,
+  tgtFieldProps: TargetFieldProps,
+): Promise<string> {
+  const { originalXml, tgtUpper, transformationName } = ctx;
   let newRule: string;
   if (tgtFieldProps.isFieldBased) {
     newRule = buildStepDirectFieldRule({
@@ -2803,8 +3015,8 @@ async function updateRule(
     });
   } else {
     // Read InfoObject to get label and type info
-    const iObjPath = `/sap/bw/modeling/iobj/${bwSeg(targetInfoObject)}/m`;
-    const iObjResult = await client.get(iObjPath, MEDIA_TYPES['iobj']);
+    const iObjPath = `/sap/bw/modeling/iobj/${bwSeg(ctx.targetInfoObject)}/m`;
+    const iObjResult = await ctx.client.get(iObjPath, MEDIA_TYPES['iobj']);
     const iObjProps = parseInfoObjectProps(iObjResult.body);
     const tgtProps = extractTargetElemProps(originalXml, tgtUpper);
 
@@ -2828,24 +3040,14 @@ async function updateRule(
 
   const change = applyRuleChange(originalXml, ruleInfo, newRule, tgtUpper, 'DIRECT');
 
-  const lockHandle = await client.lock('trfn', transformationName);
-  try {
-    await putTransformation(client, transformationName, lockHandle, adjustXml(change.xml), timestamp, transport);
-  } catch (err) {
-    await client.unlock('trfn', transformationName).catch(() => {/* ignore unlock error */});
-    throw err;
-  }
+  const lockHandle = await lockAndPutRule(ctx, change.xml);
 
   return JSON.stringify({
     success: true,
     message:
       `Source field ${srcUpper} mapped to target ${tgtUpper} in ` +
       `transformation ${transformationName.toUpperCase()}. ${ruleChangeNote(change)}Call bw_activate to activate.`,
-    lock_handle: lockHandle,
-    transformation_name: transformationName.toUpperCase(),
-    object_type: 'trfn',
-    converted_from: ruleInfo.stepType,
-    ...ruleChangeDetails(change),
+    ...savedRuleFields(ctx, lockHandle, ruleInfo, change),
   });
 }
 
@@ -2932,19 +3134,7 @@ export async function bwSetTransformationRoutine(
 
   // Step 2: Derive classNameM — from classNameA on root, from any existing StepRoutine, or
   //         from the transformation name itself (ABAP mode, no routines yet: /BIC/{last20}_M)
-  const classNameAMatch = xml1.match(/\bclassNameA="([^"]+)"/);
-  let classNameM: string;
-  if (classNameAMatch) {
-    classNameM = classNameAMatch[1].replace(/_A$/, '_M');
-  } else {
-    const classNameMMatch = xml1.match(/\bclassNameM="([^"]+)"/);
-    if (classNameMMatch) {
-      classNameM = classNameMMatch[1];
-    } else {
-      // ABAP runtime, no routines yet — derive from transformation name
-      classNameM = `/BIC/${trfnUpper.slice(-20)}_M`;
-    }
-  }
+  const classNameM = routineClassNameM(xml1, trfnUpper);
 
   // Step 3: Guard — reject if this specific routine type already exists anywhere in the
   //         document, regardless of group id. The server persists a sole expert routine group
@@ -2976,13 +3166,7 @@ export async function bwSetTransformationRoutine(
   //         there is no group id="0" and no existing rule, giving the expert rule id 1 (matching
   //         the native trace).
   const group0Exists = /<group\b[^>]*\bid="0"/.test(xmlBase);
-  const ruleIds: number[] = [];
-  const ruleIdRegex = /<rule\b[^>]*\bid="(\d+)"/g;
-  let rm: RegExpExecArray | null;
-  while ((rm = ruleIdRegex.exec(xmlBase)) !== null) {
-    ruleIds.push(parseInt(rm[1], 10));
-  }
-  const nextRuleId = ruleIds.length > 0 ? Math.max(...ruleIds) + 1 : 1;
+  const nextRuleId = nextRoutineRuleId(xmlBase);
 
   // Step 6: Build rule content based on routine type.
   // For the bare HANA-expert step the server derives classNameM itself and generates a proper
@@ -2992,84 +3176,16 @@ export async function bwSetTransformationRoutine(
     : `xsi:type="trfn:StepRoutine" id="1" rank="MAIN" type="ROUTINE"` +
       ` classNameM="${classNameM}" hanaRuntime="${hanaRuntime}" methodNameM="${methodName}"`;
 
-  let ruleContent: string;
-  if (routineType === 'start') {
-    // START: source fields from <source>/<segment>/<element>
-    const srcSegMatch = xml1.match(/<source\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/);
-    if (!srcSegMatch) {
-      throw new Error(`Could not extract source segment from transformation ${trfnUpper}.`);
-    }
-    const sourceFields: string[] = [];
-    const elemRegex = /<element\b[^>]*\bname="([^"]+)"[^>]*>/g;
-    let em: RegExpExecArray | null;
-    while ((em = elemRegex.exec(srcSegMatch[1])) !== null) {
-      sourceFields.push(em[1]);
-    }
-    const sourceRefs = sourceFields
-      .map((f, i) => `<source id="${i + 1}"><elementRef>#///source/segment1/${f}</elementRef></source>`)
-      .join('');
-    ruleContent =
-      `<rule id="${nextRuleId}" routinetype="${routineTypeUpper}">` +
-      sourceRefs +
-      `<step ${stepAttrs}/>` +
-      `</rule>`;
-  } else if (isHanaExpert) {
-    // EXPERT with HANA runtime has no per-field target elementRefs — the routine
-    // replaces the entire field mapping rather than mapping individual fields.
-    ruleContent =
-      `<rule id="${nextRuleId}" routinetype="${routineTypeUpper}">` +
-      `<step ${stepAttrs}/>` +
-      `</rule>`;
-  } else {
-    // END / ABAP EXPERT: target fields from <target>/<segment>/<element>
-    const tgtSegMatch = xml1.match(/<target\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/);
-    if (!tgtSegMatch) {
-      throw new Error(`Could not extract target segment from transformation ${trfnUpper}.`);
-    }
-    const targetFields: string[] = [];
-    const elemRegex = /<element\b[^>]*\bname="([^"]+)"[^>]*>/g;
-    let em: RegExpExecArray | null;
-    while ((em = elemRegex.exec(tgtSegMatch[1])) !== null) {
-      targetFields.push(em[1]);
-    }
-    const targetRefs = targetFields
-      .map((f, i) => `<target id="${i + 1}"><elementRef>#///target/segment1/${f}</elementRef></target>`)
-      .join('');
-    ruleContent =
-      `<rule id="${nextRuleId}" routinetype="${routineTypeUpper}">` +
-      targetRefs +
-      `<step ${stepAttrs}/>` +
-      `</rule>`;
-  }
+  const ruleContent = buildGlobalRoutineRule({
+    xml: xml1, trfnUpper, routineType, routineTypeUpper, isHanaExpert, nextRuleId, stepAttrs,
+  });
 
   // Step 7: Insert rule — append inside existing group id="0", or create new group before group id="1".
   // For HANA expert all groups were stripped in xmlBase, so group0Exists is false and the
   // insert-before-group-id-1 replace cannot match — the append-before-</trfn:transformation>
   // fallback is the path that fires.
-  let xmlWithGroup: string;
-  if (group0Exists) {
-    xmlWithGroup = xmlBase.replace(
-      /(<group\b[^>]*\bid="0"[^>]*>)([\s\S]*?)(<\/group>)/,
-      `$1$2${ruleContent}$3`
-    );
-    if (xmlWithGroup === xmlBase) {
-      throw new Error('Could not append rule to existing group id="0".');
-    }
-  } else {
-    const groupAttrs = (routineType === 'start' || isHanaExpert) ? '' : ` sourceSegment="#///source/segment1"`;
-    const group0Block = `<group id="0"${groupAttrs} type="G">${ruleContent}</group>`;
-    const beforeGroup1 = xmlBase.replace(/<group\s+id="1"/, `${group0Block}<group id="1"`);
-    if (beforeGroup1 !== xmlBase) {
-      xmlWithGroup = beforeGroup1;
-    } else {
-      // No group id="1" at all — transformation has no field-mapping rule group yet.
-      // Append the new group as the last child instead of requiring group id="1" to exist.
-      xmlWithGroup = xmlBase.replace(/<\/trfn:transformation>/, `${group0Block}</trfn:transformation>`);
-      if (xmlWithGroup === xmlBase) {
-        throw new Error('Could not insert group id="0" — no insertion point found in Transformation XML.');
-      }
-    }
-  }
+  const groupAttrs = (routineType === 'start' || isHanaExpert) ? '' : ` sourceSegment="#///source/segment1"`;
+  const xmlWithGroup = insertGlobalRoutineRule(xmlBase, group0Exists, ruleContent, groupAttrs);
 
   // Lock → single PUT (session-isolated)
   const lockHandle = await client.lock('trfn', trfnLower);
@@ -3090,34 +3206,7 @@ export async function bwSetTransformationRoutine(
   //   target columns), and locking/activating the class here can fail on a foreign editor lock
   //   after the BW PUT has already succeeded (see payloads/trfn_routine_expert_hana_delta2.md).
   if (!isHanaExpert) {
-    const classEncoded = encodeURIComponent(classNameM).toLowerCase();
-    const source = await client.adtGetSource(classEncoded);
-    if (source !== null) {
-      let updatedSource = source;
-
-      if (hanaRuntime === 'true' && routineType === 'end') {
-        // Replace the commented stub SELECT with a proper explicit column list.
-        // END only: for EXPERT the IN type follows source columns while OUT follows target
-        // columns, so this END-oriented (IN == OUT) column list does not apply.
-        const selectStmt = buildHanaEndSelect(xmlWithGroup);
-        updatedSource = source.replace(
-          /-- outTab = SELECT \* FROM :inTab;/,
-          selectStmt
-        );
-      }
-
-      // Write under the ADT lock, then release it BEFORE activating — the same order Eclipse
-      // uses. Activating while the lock is still held is rejected with HTTP 403 "… bearbeitet
-      // bereits …", and by then the transformation PUT above has already gone through, so the
-      // caller is left with a routine rule whose generated class was never activated.
-      const adtLock = await client.adtLockClass(classEncoded);
-      try {
-        await client.adtPutSource(classEncoded, adtLock, updatedSource);
-      } finally {
-        await client.adtUnlockClass(classEncoded, adtLock).catch(() => {/* ignore */});
-      }
-      await client.adtActivate(classEncoded, classNameM);
-    }
+    await writeRoutineSkeleton(client, classNameM, hanaRuntime === 'true' && routineType === 'end', xmlWithGroup);
   }
 
   return JSON.stringify({
@@ -3136,6 +3225,135 @@ export async function bwSetTransformationRoutine(
   });
 }
 
+/** The generated _M class: from classNameA, from an existing StepRoutine, or from the name. */
+function routineClassNameM(xml: string, trfnUpper: string): string {
+  const classNameAMatch = xml.match(/\bclassNameA="([^"]+)"/);
+  if (classNameAMatch) return classNameAMatch[1].replace(/_A$/, '_M');
+  const classNameMMatch = xml.match(/\bclassNameM="([^"]+)"/);
+  if (classNameMMatch) return classNameMMatch[1];
+  // ABAP runtime, no routines yet — derive from transformation name
+  return `/BIC/${trfnUpper.slice(-20)}_M`;
+}
+
+function nextRoutineRuleId(xml: string): number {
+  const ruleIds: number[] = [];
+  const ruleIdRegex = /<rule\b[^>]*\bid="(\d+)"/g;
+  let rm: RegExpExecArray | null;
+  while ((rm = ruleIdRegex.exec(xml)) !== null) {
+    ruleIds.push(parseInt(rm[1], 10));
+  }
+  return ruleIds.length > 0 ? Math.max(...ruleIds) + 1 : 1;
+}
+
+/** The names of the fields of the source or target segment, in document order. */
+function routineSegmentFields(xml: string, side: 'source' | 'target', trfnUpper: string): string[] {
+  const segMatch = side === 'source'
+    ? xml.match(/<source\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/)
+    : xml.match(/<target\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/);
+  if (!segMatch) {
+    throw new Error(`Could not extract ${side} segment from transformation ${trfnUpper}.`);
+  }
+  const fields: string[] = [];
+  const elemRegex = /<element\b[^>]*\bname="([^"]+)"[^>]*>/g;
+  let em: RegExpExecArray | null;
+  while ((em = elemRegex.exec(segMatch[1])) !== null) {
+    fields.push(em[1]);
+  }
+  return fields;
+}
+
+/** The rule of a global routine: START lists the source fields, END and ABAP EXPERT the target fields. */
+function buildGlobalRoutineRule(p: {
+  xml: string;
+  trfnUpper: string;
+  routineType: 'start' | 'end' | 'expert';
+  routineTypeUpper: string;
+  isHanaExpert: boolean;
+  nextRuleId: number;
+  stepAttrs: string;
+}): string {
+  let refs = '';
+  if (p.routineType === 'start') {
+    // START: source fields from <source>/<segment>/<element>
+    refs = routineSegmentFields(p.xml, 'source', p.trfnUpper)
+      .map((f, i) => `<source id="${i + 1}"><elementRef>#///source/segment1/${f}</elementRef></source>`)
+      .join('');
+  } else if (!p.isHanaExpert) {
+    // END / ABAP EXPERT: target fields from <target>/<segment>/<element>
+    refs = routineSegmentFields(p.xml, 'target', p.trfnUpper)
+      .map((f, i) => `<target id="${i + 1}"><elementRef>#///target/segment1/${f}</elementRef></target>`)
+      .join('');
+  }
+  // EXPERT with HANA runtime has no per-field target elementRefs — the routine
+  // replaces the entire field mapping rather than mapping individual fields.
+  return (
+    `<rule id="${p.nextRuleId}" routinetype="${p.routineTypeUpper}">` +
+    refs +
+    `<step ${p.stepAttrs}/>` +
+    `</rule>`
+  );
+}
+
+/** Append the rule to group id="0", or add that group before group id="1" or at the end. */
+function insertGlobalRoutineRule(xmlBase: string, group0Exists: boolean, ruleContent: string, groupAttrs: string): string {
+  if (group0Exists) {
+    const xmlWithGroup = xmlBase.replace(
+      /(<group\b[^>]*\bid="0"[^>]*>)([\s\S]*?)(<\/group>)/,
+      `$1$2${ruleContent}$3`
+    );
+    if (xmlWithGroup === xmlBase) {
+      throw new Error('Could not append rule to existing group id="0".');
+    }
+    return xmlWithGroup;
+  }
+  const group0Block = `<group id="0"${groupAttrs} type="G">${ruleContent}</group>`;
+  const beforeGroup1 = xmlBase.replace(/<group\s+id="1"/, `${group0Block}<group id="1"`);
+  if (beforeGroup1 !== xmlBase) return beforeGroup1;
+  // No group id="1" at all — transformation has no field-mapping rule group yet.
+  // Append the new group as the last child instead of requiring group id="1" to exist.
+  const xmlWithGroup = xmlBase.replace(/<\/trfn:transformation>/, `${group0Block}</trfn:transformation>`);
+  if (xmlWithGroup === xmlBase) {
+    throw new Error('Could not insert group id="0" — no insertion point found in Transformation XML.');
+  }
+  return xmlWithGroup;
+}
+
+/** Write the generated class (with the HANA END column list when asked) and activate it. */
+async function writeRoutineSkeleton(
+  client: BwClient,
+  classNameM: string,
+  injectEndSelect: boolean,
+  xmlWithGroup: string,
+): Promise<void> {
+  const classEncoded = encodeURIComponent(classNameM).toLowerCase();
+  const source = await client.adtGetSource(classEncoded);
+  if (source === null) return;
+  let updatedSource = source;
+
+  if (injectEndSelect) {
+    // Replace the commented stub SELECT with a proper explicit column list.
+    // END only: for EXPERT the IN type follows source columns while OUT follows target
+    // columns, so this END-oriented (IN == OUT) column list does not apply.
+    const selectStmt = buildHanaEndSelect(xmlWithGroup);
+    updatedSource = source.replace(
+      /-- outTab = SELECT \* FROM :inTab;/,
+      selectStmt
+    );
+  }
+
+  // Write under the ADT lock, then release it BEFORE activating — the same order Eclipse
+  // uses. Activating while the lock is still held is rejected with HTTP 403 "… bearbeitet
+  // bereits …", and by then the transformation PUT above has already gone through, so the
+  // caller is left with a routine rule whose generated class was never activated.
+  const adtLock = await client.adtLockClass(classEncoded);
+  try {
+    await client.adtPutSource(classEncoded, adtLock, updatedSource);
+  } finally {
+    await client.adtUnlockClass(classEncoded, adtLock).catch(() => {/* ignore */});
+  }
+  await client.adtActivate(classEncoded, classNameM);
+}
+
 // ── bwSetTransformationExpertRoutine ─────────────────────────────────────────
 
 /**
@@ -3151,6 +3369,15 @@ function replaceMethodBlock(fullSource: string, methodName: string, newBlock: st
     );
   }
   return fullSource.replace(re, () => newBlock.trim());
+}
+
+/** The generated _M class: classNameM, else classNameA (_A → _M), else derived from the name. */
+function existingRoutineClassNameM(xml: string, trfnUpper: string): string {
+  const mMatch = xml.match(/\bclassNameM="([^"]+)"/);
+  const aMatch = xml.match(/\bclassNameA="([^"]+)"/);
+  if (mMatch) return mMatch[1];
+  if (aMatch) return aMatch[1].replace(/_A$/, '_M');
+  return `/BIC/${trfnUpper.slice(-20)}_M`;
 }
 
 /**
@@ -3203,18 +3430,7 @@ export async function bwSetTransformationExpertRoutine(
   const { body: xml0 } = await freshReadInactive(trfnLower);
 
   // Derive the generated class name (_A → _M), unless the caller overrides it.
-  let classNameM = className;
-  if (!classNameM) {
-    const mMatch = xml0.match(/\bclassNameM="([^"]+)"/);
-    const aMatch = xml0.match(/\bclassNameA="([^"]+)"/);
-    if (mMatch) {
-      classNameM = mMatch[1];
-    } else if (aMatch) {
-      classNameM = aMatch[1].replace(/_A$/, '_M');
-    } else {
-      classNameM = `/BIC/${trfnUpper.slice(-20)}_M`;
-    }
-  }
+  const classNameM = className || existingRoutineClassNameM(xml0, trfnUpper);
   const method = (methodName ?? `GLOBAL_${routineTypeUpper}`).toUpperCase();
 
   // Guard: the routine must already exist in the transformation. This tool persists an
@@ -3483,6 +3699,70 @@ async function setStartRoutineFields(
   });
 }
 
+/** Read all target fields from the segment in document order. */
+function endRoutineTargetFields(xml: string, trfnUpper: string): string[] {
+  const tgtSegMatch = xml.match(/<target\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/);
+  if (!tgtSegMatch) {
+    throw new Error(`Could not extract target segment from transformation ${trfnUpper}.`);
+  }
+  const allTargetFields: string[] = [];
+  const elemRegex = /<element\b[^>]*\bname="([^"]+)"[^>]*/g;
+  let em: RegExpExecArray | null;
+  while ((em = elemRegex.exec(tgtSegMatch[1])) !== null) {
+    allTargetFields.push(em[1]);
+  }
+  return allTargetFields;
+}
+
+/** The fields the END routine is to write: the named ones, or all but the excluded ones. */
+function selectEndRoutineFields(
+  allTargetFields: string[],
+  fields: string[] | undefined,
+  excludeFields: string[] | undefined,
+): { selected: string[] } | { refusal: string } {
+  // Case-insensitive lookup map to original casing
+  const fieldByLower = new Map<string, string>();
+  for (const f of allTargetFields) {
+    fieldByLower.set(f.toLowerCase(), f);
+  }
+
+  let selectedFields: string[];
+  if (fields) {
+    const unknown = fields.filter(f => !fieldByLower.has(f.toLowerCase()));
+    if (unknown.length > 0) {
+      return {
+        refusal: JSON.stringify({
+          success: false,
+          message: `Unknown target fields: ${unknown.join(', ')}. Must be fields in the target segment.`,
+        }),
+      };
+    }
+    selectedFields = fields.map(f => fieldByLower.get(f.toLowerCase())!);
+  } else {
+    const excludeSet = new Set((excludeFields ?? []).map(f => f.toLowerCase()));
+    const unknown = (excludeFields ?? []).filter(f => !fieldByLower.has(f.toLowerCase()));
+    if (unknown.length > 0) {
+      return {
+        refusal: JSON.stringify({
+          success: false,
+          message: `Unknown exclude_fields: ${unknown.join(', ')}. Must be fields in the target segment.`,
+        }),
+      };
+    }
+    selectedFields = allTargetFields.filter(f => !excludeSet.has(f.toLowerCase()));
+  }
+
+  if (selectedFields.length === 0) {
+    return {
+      refusal: JSON.stringify({
+        success: false,
+        message: 'The resolved field set is empty. The END routine must write at least one field.',
+      }),
+    };
+  }
+  return { selected: selectedFields };
+}
+
 export async function bwSetTransformationRoutineFields(
   client: BwClient,
   transformationName: string,
@@ -3525,52 +3805,10 @@ export async function bwSetTransformationRoutineFields(
     });
   }
 
-  // Read all target fields from the segment in document order
-  const tgtSegMatch = xml.match(/<target\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/);
-  if (!tgtSegMatch) {
-    throw new Error(`Could not extract target segment from transformation ${trfnUpper}.`);
-  }
-  const allTargetFields: string[] = [];
-  const elemRegex = /<element\b[^>]*\bname="([^"]+)"[^>]*/g;
-  let em: RegExpExecArray | null;
-  while ((em = elemRegex.exec(tgtSegMatch[1])) !== null) {
-    allTargetFields.push(em[1]);
-  }
-
-  // Case-insensitive lookup map to original casing
-  const fieldByLower = new Map<string, string>();
-  for (const f of allTargetFields) {
-    fieldByLower.set(f.toLowerCase(), f);
-  }
-
-  let selectedFields: string[];
-  if (fields) {
-    const unknown = fields.filter(f => !fieldByLower.has(f.toLowerCase()));
-    if (unknown.length > 0) {
-      return JSON.stringify({
-        success: false,
-        message: `Unknown target fields: ${unknown.join(', ')}. Must be fields in the target segment.`,
-      });
-    }
-    selectedFields = fields.map(f => fieldByLower.get(f.toLowerCase())!);
-  } else {
-    const excludeSet = new Set((excludeFields ?? []).map(f => f.toLowerCase()));
-    const unknown = (excludeFields ?? []).filter(f => !fieldByLower.has(f.toLowerCase()));
-    if (unknown.length > 0) {
-      return JSON.stringify({
-        success: false,
-        message: `Unknown exclude_fields: ${unknown.join(', ')}. Must be fields in the target segment.`,
-      });
-    }
-    selectedFields = allTargetFields.filter(f => !excludeSet.has(f.toLowerCase()));
-  }
-
-  if (selectedFields.length === 0) {
-    return JSON.stringify({
-      success: false,
-      message: 'The resolved field set is empty. The END routine must write at least one field.',
-    });
-  }
+  const allTargetFields = endRoutineTargetFields(xml, trfnUpper);
+  const selection = selectEndRoutineFields(allTargetFields, fields, excludeFields);
+  if ('refusal' in selection) return selection.refusal;
+  const selectedFields = selection.selected;
 
   // Rebuild <target> block with sequential id from 1, using original segment casing in elementRef
   const newTargetBlock = selectedFields
@@ -3996,52 +4234,89 @@ export function splitUnitRules(xml: string): { xml: string; notes: string[] } {
     if (rule.targets.length < 2 && !conversion) continue;
     const main = rule.steps.find((st) => st.rank === 'MAIN') ?? rule.steps[0];
     if (!main) continue;
-    const g = rule.groupId;
-    const feedsStep = (id: string) => `/rule${rule.id}/step${id}/`;
-    // The key figure is filled by the main step, directly or through the conversion step.
-    const valueTarget =
-      rule.targets.find((t) => t.from.includes(`${feedsStep(main.id)}output`)) ??
-      (conversion ? rule.targets.find((t) => t.from.endsWith(`${feedsStep(conversion.id)}output1`)) : undefined) ??
-      rule.targets[0];
-    const unitTargets = rule.targets.filter((t) => t !== valueTarget);
-    const conversionUnitSource = conversion
-      ? rule.sources.find((src) => src.feeds.includes(`${feedsStep(conversion.id)}input`))
-      : undefined;
-
-    const valueElement = extractTargetFieldProps(xml, valueTarget.field).elementXml;
-    const mainSources = rule.sources.filter((src) => src.feeds.includes(`${feedsStep(main.id)}input`));
-    // A formula or routine behind a conversion carries the currency as an input the server added.
-    const mainInputs = [...main.xml.matchAll(/<input\b[^>]*\bid="(\d+)"[^>]*>[\s\S]*?<\/input>/g)]
-      .filter((i) => !conversionUnitSource || !i[0].includes(`/source${conversionUnitSource.id}</output>`));
-    const keptSources = mainSources
-      .filter((src) => src !== conversionUnitSource)
-      .map((src) => src.xml.replace(/<input>[^<]*<\/input>/g, (ref) => (ref.includes(`${feedsStep(main.id)}input`) ? ref : '')));
-    const valueRule =
-      `<rule id="${rule.id}" conversiontype="NO_CONVERSION" description="">${keptSources.join('')}` +
-      `<target${valueTarget.attrs} id="${valueTarget.id}"><output>#///group${g}/rule${rule.id}/step${main.id}/output1</output>` +
-      `<elementRef>#///target/segment1/${valueTarget.field}</elementRef></target>` +
-      `<step${main.open}>${mainInputs.map((i) => i[0]).join('')}` +
-      `<output id="1"><input>#///group${g}/rule${rule.id}/target${valueTarget.id}</input>${segmentElementToStepElement(valueElement)}</output></step></rule>`;
-
-    let unitRules = '';
-    for (const unitTarget of unitTargets) {
-      const minor = rule.steps.find((st) => unitTarget.from.includes(`${feedsStep(st.id)}output`));
-      const minorSource = minor ? rule.sources.find((src) => src.feeds.includes(`${feedsStep(minor.id)}input`)) : undefined;
-      const from = minorSource ?? conversionUnitSource;
-      const unitElement = extractTargetFieldProps(xml, unitTarget.field).elementXml;
-      const id = nextFreeRuleId(out + unitRules);
-      if (from) {
-        unitRules += plainDirectRule(g, id, from.field, extractSourceFieldProps(xml, from.field).elementXml, unitTarget.field, unitElement);
-        notes.push(`${unitTarget.field} gets a rule of its own, a direct assignment of ${from.field}`);
-      } else {
-        unitRules += resetRule(g, id, unitTarget.field, unitElement);
-        notes.push(`${unitTarget.field} gets a rule of its own without a mapping`);
-      }
-    }
-    if (conversion) notes.push(`the conversion of ${valueTarget.field} is dropped`);
-    out = out.replace(rule.xml, valueRule + unitRules);
+    out = out.replace(rule.xml, splitRule(xml, out, rule, main, conversion, notes));
   }
   return { xml: out, notes };
+}
+
+type ParsedStep = ParsedRule['steps'][number];
+type ParsedSource = ParsedRule['sources'][number];
+
+/** The reference prefix of a step of a rule, as its inputs and outputs carry it. */
+function ruleStepRef(ruleId: string, stepId: string): string {
+  return `/rule${ruleId}/step${stepId}/`;
+}
+
+/** A combined or converting rule as the plain rule of its key figure, followed by a rule per unit target. */
+function splitRule(
+  xml: string,
+  out: string,
+  rule: ParsedRule,
+  main: ParsedStep,
+  conversion: ParsedStep | undefined,
+  notes: string[],
+): string {
+  const g = rule.groupId;
+  const feedsStep = (id: string) => ruleStepRef(rule.id, id);
+  // The key figure is filled by the main step, directly or through the conversion step.
+  const valueTarget =
+    rule.targets.find((t) => t.from.includes(`${feedsStep(main.id)}output`)) ??
+    (conversion ? rule.targets.find((t) => t.from.endsWith(`${feedsStep(conversion.id)}output1`)) : undefined) ??
+    rule.targets[0];
+  const unitTargets = rule.targets.filter((t) => t !== valueTarget);
+  const conversionUnitSource = conversion
+    ? rule.sources.find((src) => src.feeds.includes(`${feedsStep(conversion.id)}input`))
+    : undefined;
+
+  const valueElement = extractTargetFieldProps(xml, valueTarget.field).elementXml;
+  const mainSources = rule.sources.filter((src) => src.feeds.includes(`${feedsStep(main.id)}input`));
+  // A formula or routine behind a conversion carries the currency as an input the server added.
+  const mainInputs = [...main.xml.matchAll(/<input\b[^>]*\bid="(\d+)"[^>]*>[\s\S]*?<\/input>/g)]
+    .filter((i) => !conversionUnitSource || !i[0].includes(`/source${conversionUnitSource.id}</output>`));
+  const keptSources = mainSources
+    .filter((src) => src !== conversionUnitSource)
+    .map((src) => src.xml.replace(/<input>[^<]*<\/input>/g, (ref) => (ref.includes(`${feedsStep(main.id)}input`) ? ref : '')));
+  const valueRule =
+    `<rule id="${rule.id}" conversiontype="NO_CONVERSION" description="">${keptSources.join('')}` +
+    `<target${valueTarget.attrs} id="${valueTarget.id}"><output>#///group${g}/rule${rule.id}/step${main.id}/output1</output>` +
+    `<elementRef>#///target/segment1/${valueTarget.field}</elementRef></target>` +
+    `<step${main.open}>${mainInputs.map((i) => i[0]).join('')}` +
+    `<output id="1"><input>#///group${g}/rule${rule.id}/target${valueTarget.id}</input>${segmentElementToStepElement(valueElement)}</output></step></rule>`;
+
+  const unitRules = splitUnitTargetRules(xml, out, rule, unitTargets, conversionUnitSource, notes);
+  if (conversion) notes.push(`the conversion of ${valueTarget.field} is dropped`);
+  return valueRule + unitRules;
+}
+
+/**
+ * A rule of its own for each unit or currency target: a direct assignment of the field it was
+ * taken from, or a reset when there was none.
+ */
+function splitUnitTargetRules(
+  xml: string,
+  out: string,
+  rule: ParsedRule,
+  unitTargets: ParsedRule['targets'],
+  conversionUnitSource: ParsedSource | undefined,
+  notes: string[],
+): string {
+  const g = rule.groupId;
+  let unitRules = '';
+  for (const unitTarget of unitTargets) {
+    const minor = rule.steps.find((st) => unitTarget.from.includes(`${ruleStepRef(rule.id, st.id)}output`));
+    const minorSource = minor ? rule.sources.find((src) => src.feeds.includes(`${ruleStepRef(rule.id, minor.id)}input`)) : undefined;
+    const from = minorSource ?? conversionUnitSource;
+    const unitElement = extractTargetFieldProps(xml, unitTarget.field).elementXml;
+    const id = nextFreeRuleId(out + unitRules);
+    if (from) {
+      unitRules += plainDirectRule(g, id, from.field, extractSourceFieldProps(xml, from.field).elementXml, unitTarget.field, unitElement);
+      notes.push(`${unitTarget.field} gets a rule of its own, a direct assignment of ${from.field}`);
+    } else {
+      unitRules += resetRule(g, id, unitTarget.field, unitElement);
+      notes.push(`${unitTarget.field} gets a rule of its own without a mapping`);
+    }
+  }
+  return unitRules;
 }
 
 /**
@@ -4065,51 +4340,68 @@ export function combineUnitRules(xml: string): { xml: string; notes: string[] } 
       (r) => r.groupId === rule.groupId && r.targets.length === 1 && r.targets[0].field.toUpperCase() === unitField,
     );
     if (!unitRule) continue;
-    const unitMain = unitRule.steps[0];
-    const g = rule.groupId;
-    const stepId = String(Math.max(...rule.steps.map((st) => Number(st.id))) + 1);
-    const sourceId = String(Math.max(0, ...rule.sources.map((src) => Number(src.id))) + 1);
-    const unitElement = segmentElementToStepElement(extractTargetFieldProps(xml, unitField).elementXml);
-    let source = '';
-    let input = '';
-    let sharedSource: { xml: string; replacement: string } | undefined;
-    if (unitMain?.type === 'DIRECT' && unitRule.sources.length === 1) {
-      const from = unitRule.sources[0].field;
-      const wire = `<input>#///group${g}/rule${rule.id}/step${stepId}/input1</input>`;
-      // A field is a source of a rule once; a formula that already reads the unit shares it.
-      const existing = rule.sources.find((src) => src.field.toUpperCase() === from.toUpperCase());
-      if (existing) {
-        sharedSource = { xml: existing.xml, replacement: existing.xml.replace('<elementRef>', `${wire}<elementRef>`) };
-      } else {
-        source = `<source id="${sourceId}">${wire}<elementRef>#///source/segment1/${from}</elementRef></source>`;
-      }
-      input = `<input id="1"><output>#///group${g}/rule${rule.id}/source${existing?.id ?? sourceId}</output>` +
-        `${segmentElementToStepElement(extractSourceFieldProps(xml, from).elementXml)}</input>`;
-      notes.push(`${unitField} is filled from ${from} by the rule of ${rule.targets[0].field}`);
-    } else {
-      notes.push(
-        `${unitField} is filled by the rule of ${rule.targets[0].field} and has no source there` +
-        `${unitMain && unitMain.type !== 'NO_UPDATE' && unitMain.type !== 'INITIAL' ? `; its own ${unitMain.type.toLowerCase()} rule is given up` : ''}`,
-      );
-    }
-    const target = `<target id="2"><output>#///group${g}/rule${rule.id}/step${stepId}/output1</output>` +
-      `<elementRef>#///target/segment1/${unitField}</elementRef></target>`;
-    const minor = `<step xsi:type="trfn:StepDirect" id="${stepId}" rank="MINOR" type="DIRECT">${input}` +
-      `<output id="1"><input>#///group${g}/rule${rule.id}/target2</input>${unitElement}</output></step>`;
-    let combined = rule.xml.replace(/<\/rule>$/, `${minor}</rule>`);
-    const lastTarget = rule.targets[rule.targets.length - 1].xml;
-    combined = combined.replace(lastTarget, `${lastTarget}${target}`);
-    const firstTarget = rule.targets[0].xml;
-    combined = combined.replace(firstTarget, `${source}${firstTarget}`);
-    if (sharedSource) combined = combined.replace(sharedSource.xml, sharedSource.replacement);
-    combined = setRuleConversionType(combined, 'FROM_SOURCE');
-    out = out.replace(rule.xml, combined);
+    out = out.replace(rule.xml, combineRule(xml, rule, unitRule, unitField, notes));
     if (!consumed.has(unitRule.xml)) {
       out = out.replace(unitRule.xml, '');
       consumed.add(unitRule.xml);
     }
   }
   return { xml: out, notes };
+}
+
+/** The rule of a key figure, extended by a MINOR step that fills its unit or currency field. */
+function combineRule(xml: string, rule: ParsedRule, unitRule: ParsedRule, unitField: string, notes: string[]): string {
+  const g = rule.groupId;
+  const stepId = String(Math.max(...rule.steps.map((st) => Number(st.id))) + 1);
+  const sourceId = String(Math.max(0, ...rule.sources.map((src) => Number(src.id))) + 1);
+  const unitElement = segmentElementToStepElement(extractTargetFieldProps(xml, unitField).elementXml);
+  const { source, input, sharedSource } = combinedUnitWiring(xml, rule, unitRule, unitField, stepId, sourceId, notes);
+  const target = `<target id="2"><output>#///group${g}/rule${rule.id}/step${stepId}/output1</output>` +
+    `<elementRef>#///target/segment1/${unitField}</elementRef></target>`;
+  const minor = `<step xsi:type="trfn:StepDirect" id="${stepId}" rank="MINOR" type="DIRECT">${input}` +
+    `<output id="1"><input>#///group${g}/rule${rule.id}/target2</input>${unitElement}</output></step>`;
+  let combined = rule.xml.replace(/<\/rule>$/, `${minor}</rule>`);
+  const lastTarget = rule.targets[rule.targets.length - 1].xml;
+  combined = combined.replace(lastTarget, `${lastTarget}${target}`);
+  const firstTarget = rule.targets[0].xml;
+  combined = combined.replace(firstTarget, `${source}${firstTarget}`);
+  if (sharedSource) combined = combined.replace(sharedSource.xml, sharedSource.replacement);
+  return setRuleConversionType(combined, 'FROM_SOURCE');
+}
+
+/**
+ * The source and the step input that carry the unit into the combined rule — the field the unit's
+ * own direct rule assigned. Without such a rule the unit has no source there.
+ */
+function combinedUnitWiring(
+  xml: string,
+  rule: ParsedRule,
+  unitRule: ParsedRule,
+  unitField: string,
+  stepId: string,
+  sourceId: string,
+  notes: string[],
+): { source: string; input: string; sharedSource?: { xml: string; replacement: string } } {
+  const g = rule.groupId;
+  const unitMain = unitRule.steps[0];
+  if (unitMain?.type !== 'DIRECT' || unitRule.sources.length !== 1) {
+    notes.push(
+      `${unitField} is filled by the rule of ${rule.targets[0].field} and has no source there` +
+      `${unitMain && unitMain.type !== 'NO_UPDATE' && unitMain.type !== 'INITIAL' ? `; its own ${unitMain.type.toLowerCase()} rule is given up` : ''}`,
+    );
+    return { source: '', input: '' };
+  }
+  const from = unitRule.sources[0].field;
+  const wire = `<input>#///group${g}/rule${rule.id}/step${stepId}/input1</input>`;
+  // A field is a source of a rule once; a formula that already reads the unit shares it.
+  const existing = rule.sources.find((src) => src.field.toUpperCase() === from.toUpperCase());
+  const input = `<input id="1"><output>#///group${g}/rule${rule.id}/source${existing?.id ?? sourceId}</output>` +
+    `${segmentElementToStepElement(extractSourceFieldProps(xml, from).elementXml)}</input>`;
+  notes.push(`${unitField} is filled from ${from} by the rule of ${rule.targets[0].field}`);
+  if (existing) {
+    return { source: '', input, sharedSource: { xml: existing.xml, replacement: existing.xml.replace('<elementRef>', `${wire}<elementRef>`) } };
+  }
+  return { source: `<source id="${sourceId}">${wire}<elementRef>#///source/segment1/${from}</elementRef></source>`, input };
 }
 
 // ── Settings of a transformation ─────────────────────────────────────────────
@@ -4172,12 +4464,43 @@ export function applyTransformationSettings(
   xml: string,
   args: Omit<TransformationSettingsArgs, 'transformation_name' | 'transport'>,
 ): { xml: string; changes: string[]; unchanged: string[] } | { error: string } {
-  let out = xml;
   const changes: string[] = [];
   const unchanged: string[] = [];
-  const note = (changed: boolean, text: string) => (changed ? changes : unchanged).push(text);
+  const note: SettingNote = (changed, text) => (changed ? changes : unchanged).push(text);
 
-  const root = out.match(/<trfn:transformation\b[^>]*>/)?.[0];
+  const rooted = applyRootSettings(xml, args, note, changes);
+  if ('error' in rooted) return rooted;
+  let out = rooted.xml;
+
+  for (const option of args.target_options ?? []) {
+    const applied = applyTargetOption(out, option, note);
+    if ('error' in applied) return applied;
+    out = applied.xml;
+  }
+
+  if (args.semantic_group_fields !== undefined) {
+    const grouped = applySemanticGroupFields(out, args.semantic_group_fields, note);
+    if ('error' in grouped) return grouped;
+    out = grouped.xml;
+  }
+
+  return { xml: out, changes, unchanged };
+}
+
+/** Records a requested setting as changed or as already in place. */
+type SettingNote = (changed: boolean, text: string) => void;
+
+/**
+ * The switches on the root. Turning the currency and unit handling on or off reshapes the
+ * rules into the form the new state expects; what that does goes into changes.
+ */
+function applyRootSettings(
+  xml: string,
+  args: Omit<TransformationSettingsArgs, 'transformation_name' | 'transport'>,
+  note: SettingNote,
+  changes: string[],
+): { xml: string } | { error: string } {
+  const root = xml.match(/<trfn:transformation\b[^>]*>/)?.[0];
   if (!root) return { error: 'The document has no transformation root element.' };
   let newRoot = root;
   let unitHandling: boolean | undefined;
@@ -4190,88 +4513,136 @@ export function applyTransformationSettings(
     if (changed && arg === 'allow_currency_unit_conversion') unitHandling = wanted;
     newRoot = setTagAttribute(newRoot, attribute, value);
   }
-  out = out.replace(root, newRoot);
+  let out = xml.replace(root, newRoot);
   if (unitHandling !== undefined) {
     const reshaped = unitHandling ? combineUnitRules(out) : splitUnitRules(out);
     out = reshaped.xml;
     changes.push(...reshaped.notes);
   }
+  return { xml: out };
+}
 
-  for (const option of args.target_options ?? []) {
-    const target = option.target?.trim().toUpperCase();
-    if (!target) return { error: 'Every entry of target_options needs target, the name of the target field.' };
-    const tag = segmentElementTag(out, 'target', target);
-    if (!tag) return { error: `Target field ${target} is not in the target structure.` };
+/** The options of one target field: master data check, rule description, conversion exit. */
+function applyTargetOption(
+  xml: string,
+  option: TransformationTargetOptions,
+  note: SettingNote,
+): { xml: string } | { error: string } {
+  const target = option.target?.trim().toUpperCase();
+  if (!target) return { error: 'Every entry of target_options needs target, the name of the target field.' };
+  const tag = segmentElementTag(xml, 'target', target);
+  if (!tag) return { error: `Target field ${target} is not in the target structure.` };
 
-    if (option.master_data_check !== undefined) {
-      const checkObject = tagAttribute(tag, 'masterDataCheckObjectName');
-      if (!checkObject) {
-        return { error: `Target field ${target} has no master data to check against, so master_data_check does not apply to it.` };
-      }
-      const value = option.master_data_check ? 'true' : 'false';
-      note((tagAttribute(tag, 'performMasterDataCheck') ?? 'false') !== value, `${target}: master_data_check = ${value} (against ${checkObject})`);
-      out = out.replace(tag, setTagAttribute(tag, 'performMasterDataCheck', value));
-    }
-
-    if (option.rule_description !== undefined) {
-      const rule = findRuleForTarget(out, target);
-      if (!rule) return { error: `No rule found for target field ${target}.` };
-      const open = rule.oldRuleXml.match(/^<rule\b[^>]*>/)?.[0] ?? '';
-      const text = option.rule_description.trim();
-      note(decodeXmlEntities(tagAttribute(open, 'description') ?? '') !== text, `${target}: rule_description = "${text}"`);
-      out = out.replace(rule.oldRuleXml, rule.oldRuleXml.replace(open, setTagAttribute(open, 'description', escapeXmlAttr(text))));
-    }
-
-    if (option.perform_conversion_exit !== undefined) {
-      const routine = tagAttribute(tag, 'conversionRoutine');
-      if (!routine) {
-        return { error: `Target field ${target} has no conversion routine, so perform_conversion_exit does not apply to it.` };
-      }
-      const rule = findRuleForTarget(out, target);
-      if (!rule) return { error: `No rule found for target field ${target}.` };
-      if (rule.stepType === 'NO_UPDATE') {
-        return { error: `Target field ${target} is not updated by its rule, so there is no value to convert.` };
-      }
-      const value = option.perform_conversion_exit ? 'YES' : 'NO';
-      let changed = false;
-      let refused = false;
-      const newRule = rule.oldRuleXml.replace(/<target\b[^>]*>/g, (targetTag) => {
-        const current = tagAttribute(targetTag, 'performConversionExit');
-        if (current === 'NOT_SUPPORTED') {
-          refused = true;
-          return targetTag;
-        }
-        if (current !== value) changed = true;
-        return setTagAttribute(targetTag, 'performConversionExit', value);
-      });
-      if (refused) return { error: `BW does not support the conversion exit ${routine} in the rule of ${target}.` };
-      note(changed, `${target}: perform_conversion_exit = ${value} (${routine})`);
-      out = out.replace(rule.oldRuleXml, newRule);
-    }
+  let out = xml;
+  if (option.master_data_check !== undefined) {
+    const checked = applyMasterDataCheck(out, target, tag, option.master_data_check, note);
+    if ('error' in checked) return checked;
+    out = checked.xml;
   }
 
-  if (args.semantic_group_fields !== undefined) {
-    const wanted = new Set(args.semantic_group_fields.map((f) => f.trim().toUpperCase()).filter(Boolean));
-    const available = listSourceSegmentFields(out);
-    const unknown = [...wanted].filter((f) => !available.includes(f));
-    if (unknown.length > 0) return { error: `Source field(s) ${unknown.join(', ')} are not in the source structure.` };
-    const before: string[] = [];
-    for (const field of available) {
-      const tag = segmentElementTag(out, 'source', field);
-      if (!tag) continue;
-      const grouped = tagAttribute(tag, 'groupedExtraction') === 'true';
-      if (grouped) before.push(field);
-      if (grouped === wanted.has(field)) continue;
-      const newTag = wanted.has(field)
-        ? setTagAttribute(tag, 'groupedExtraction', 'true')
-        : tag.replace(/\sgroupedExtraction="[^"]*"/, '');
-      out = out.replace(tag, newTag);
-    }
-    const same = before.length === wanted.size && before.every((f) => wanted.has(f));
-    note(!same, `semantic_group_fields = ${[...wanted].join(', ') || '(none)'}`);
+  if (option.rule_description !== undefined) {
+    const described = applyRuleDescription(out, target, option.rule_description, note);
+    if ('error' in described) return described;
+    out = described.xml;
   }
 
-  return { xml: out, changes, unchanged };
+  if (option.perform_conversion_exit !== undefined) {
+    const converted = applyConversionExit(out, target, tag, option.perform_conversion_exit, note);
+    if ('error' in converted) return converted;
+    out = converted.xml;
+  }
+  return { xml: out };
+}
+
+function applyMasterDataCheck(
+  xml: string,
+  target: string,
+  tag: string,
+  wanted: boolean,
+  note: SettingNote,
+): { xml: string } | { error: string } {
+  const checkObject = tagAttribute(tag, 'masterDataCheckObjectName');
+  if (!checkObject) {
+    return { error: `Target field ${target} has no master data to check against, so master_data_check does not apply to it.` };
+  }
+  const value = wanted ? 'true' : 'false';
+  note((tagAttribute(tag, 'performMasterDataCheck') ?? 'false') !== value, `${target}: master_data_check = ${value} (against ${checkObject})`);
+  return { xml: xml.replace(tag, setTagAttribute(tag, 'performMasterDataCheck', value)) };
+}
+
+function applyRuleDescription(
+  xml: string,
+  target: string,
+  description: string,
+  note: SettingNote,
+): { xml: string } | { error: string } {
+  const rule = findRuleForTarget(xml, target);
+  if (!rule) return { error: `No rule found for target field ${target}.` };
+  const open = rule.oldRuleXml.match(/^<rule\b[^>]*>/)?.[0] ?? '';
+  const text = description.trim();
+  note(decodeXmlEntities(tagAttribute(open, 'description') ?? '') !== text, `${target}: rule_description = "${text}"`);
+  return { xml: xml.replace(rule.oldRuleXml, rule.oldRuleXml.replace(open, setTagAttribute(open, 'description', escapeXmlAttr(text)))) };
+}
+
+function applyConversionExit(
+  xml: string,
+  target: string,
+  tag: string,
+  wanted: boolean,
+  note: SettingNote,
+): { xml: string } | { error: string } {
+  const routine = tagAttribute(tag, 'conversionRoutine');
+  if (!routine) {
+    return { error: `Target field ${target} has no conversion routine, so perform_conversion_exit does not apply to it.` };
+  }
+  const rule = findRuleForTarget(xml, target);
+  if (!rule) return { error: `No rule found for target field ${target}.` };
+  if (rule.stepType === 'NO_UPDATE') {
+    return { error: `Target field ${target} is not updated by its rule, so there is no value to convert.` };
+  }
+  const value = wanted ? 'YES' : 'NO';
+  let changed = false;
+  let refused = false;
+  const newRule = rule.oldRuleXml.replace(/<target\b[^>]*>/g, (targetTag) => {
+    const current = tagAttribute(targetTag, 'performConversionExit');
+    if (current === 'NOT_SUPPORTED') {
+      refused = true;
+      return targetTag;
+    }
+    if (current !== value) changed = true;
+    return setTagAttribute(targetTag, 'performConversionExit', value);
+  });
+  if (refused) return { error: `BW does not support the conversion exit ${routine} in the rule of ${target}.` };
+  note(changed, `${target}: perform_conversion_exit = ${value} (${routine})`);
+  return { xml: xml.replace(rule.oldRuleXml, newRule) };
+}
+
+/** The grouping of the extraction, on the elements of the source structure. */
+function applySemanticGroupFields(
+  xml: string,
+  fields: string[],
+  note: SettingNote,
+): { xml: string } | { error: string } {
+  const wanted = new Set(fields.map((f) => f.trim().toUpperCase()).filter(Boolean));
+  const available = listSourceSegmentFields(xml);
+  const unknown = [...wanted].filter((f) => !available.includes(f));
+  if (unknown.length > 0) return { error: `Source field(s) ${unknown.join(', ')} are not in the source structure.` };
+  let out = xml;
+  const before: string[] = [];
+  for (const field of available) {
+    const tag = segmentElementTag(out, 'source', field);
+    if (!tag) continue;
+    const grouped = tagAttribute(tag, 'groupedExtraction') === 'true';
+    if (grouped) before.push(field);
+    if (grouped === wanted.has(field)) continue;
+    const newTag = wanted.has(field)
+      ? setTagAttribute(tag, 'groupedExtraction', 'true')
+      : tag.replace(/\sgroupedExtraction="[^"]*"/, '');
+    out = out.replace(tag, newTag);
+  }
+  const same = before.length === wanted.size && before.every((f) => wanted.has(f));
+  note(!same, `semantic_group_fields = ${[...wanted].join(', ') || '(none)'}`);
+  return { xml: out };
 }
 
 /**
@@ -4462,6 +4833,75 @@ export interface RuleGroupArgs {
   transport?: string;
 }
 
+/** The document after a rule group action other than list, with the message for it. */
+type RuleGroupEdit = { xml: string; message: string } | { error: string };
+
+function ruleGroupEdit(xml: string, args: RuleGroupArgs, nameUpper: string): RuleGroupEdit {
+  if (args.action === 'add') return addRuleGroupEdit(xml, args, nameUpper);
+  if (!args.group?.trim()) return { error: `action "${args.action}" needs group, the id or the description of the rule group.` };
+  const found = findRuleGroup(xml, args.group);
+  if (!found) return { error: `No rule group "${args.group}" found, or the name is not unique.` };
+  const tag = xml.match(new RegExp(`<group\\s+id="${found.id}"[^>]*>`))?.[0];
+  if (!tag) return { error: `Rule group ${found.id} could not be located in the document.` };
+  if (args.action === 'rename') return renameRuleGroupEdit(xml, args, found, tag, nameUpper);
+  if (args.action === 'use_standard_rule') return useStandardRuleEdit(xml, args, found, nameUpper);
+  if (args.action === 'remove') return removeRuleGroupEdit(xml, found, nameUpper);
+  return { error: `Unknown action "${String(args.action)}". Valid actions: list, add, rename, remove, use_standard_rule.` };
+}
+
+function addRuleGroupEdit(xml: string, args: RuleGroupArgs, nameUpper: string): RuleGroupEdit {
+  const description = args.description?.trim();
+  if (!description) return { error: 'action "add" needs description, the name of the new rule group.' };
+  const added = addRuleGroup(xml, description);
+  if ('error' in added) return added;
+  return {
+    xml: added.xml,
+    message:
+      `Rule group "${description}" added to transformation ${nameUpper}. Its key fields follow the rules of the standard group, ` +
+      `every other field has no mapping yet: set them with bw_update_transformation and rule_group "${description}".`,
+  };
+}
+
+function renameRuleGroupEdit(
+  xml: string,
+  args: RuleGroupArgs,
+  found: RuleGroupInfo,
+  tag: string,
+  nameUpper: string,
+): RuleGroupEdit {
+  const description = args.description?.trim();
+  if (!description) return { error: 'action "rename" needs description, the new name of the rule group.' };
+  if (found.type === 'T' || found.type === 'G') return { error: 'The technical group and the group of the global routines keep their names.' };
+  return {
+    xml: xml.replace(tag, tag.replace(/\bdescription="[^"]*"/, `description="${escapeXmlAttr(description)}"`)),
+    message: `Rule group "${found.description}" of transformation ${nameUpper} renamed to "${description}".`,
+  };
+}
+
+function useStandardRuleEdit(xml: string, args: RuleGroupArgs, found: RuleGroupInfo, nameUpper: string): RuleGroupEdit {
+  const target = args.target?.trim().toUpperCase();
+  if (!target) return { error: 'action "use_standard_rule" needs target, the target field.' };
+  const referenced = referenceStandardRule(xml, found.id, target);
+  if ('error' in referenced) return referenced;
+  return {
+    xml: referenced.xml,
+    message: `${target} in rule group "${found.description}" of transformation ${nameUpper} follows the rule of the standard group again.`,
+  };
+}
+
+function removeRuleGroupEdit(xml: string, found: RuleGroupInfo, nameUpper: string): RuleGroupEdit {
+  const standardId = listRuleGroups(xml).find((g) => g.type === 'S')?.id;
+  if (found.type === 'T' || found.type === 'G' || found.id === standardId) {
+    return { error: `Rule group "${found.description}" belongs to the transformation and cannot be removed.` };
+  }
+  const whole = xml.match(new RegExp(`<group\\s+id="${found.id}"[^>]*>[\\s\\S]*?<\\/group>`))?.[0];
+  if (!whole) return { error: `Rule group ${found.id} could not be located in the document.` };
+  return {
+    xml: xml.replace(whole, ''),
+    message: `Rule group "${found.description}" removed from transformation ${nameUpper} with its ${found.rules} rule(s).`,
+  };
+}
+
 /**
  * bw_manage_transformation_rule_group — list, add, rename or remove a rule group. The standard
  * group, the technical group and the group of the global routines belong to the transformation
@@ -4479,49 +4919,9 @@ export async function bwManageTransformationRuleGroup(client: BwClient, args: Ru
     return JSON.stringify({ success: true, transformation_name: nameUpper, rule_groups: listRuleGroups(xml) });
   }
 
-  let updated: string;
-  let message: string;
-  if (args.action === 'add') {
-    const description = args.description?.trim();
-    if (!description) return fail('action "add" needs description, the name of the new rule group.');
-    const added = addRuleGroup(xml, description);
-    if ('error' in added) return fail(added.error);
-    updated = added.xml;
-    message =
-      `Rule group "${description}" added to transformation ${nameUpper}. Its key fields follow the rules of the standard group, ` +
-      `every other field has no mapping yet: set them with bw_update_transformation and rule_group "${description}".`;
-  } else {
-    if (!args.group?.trim()) return fail(`action "${args.action}" needs group, the id or the description of the rule group.`);
-    const found = findRuleGroup(xml, args.group);
-    if (!found) return fail(`No rule group "${args.group}" found, or the name is not unique.`);
-    const tag = xml.match(new RegExp(`<group\\s+id="${found.id}"[^>]*>`))?.[0];
-    if (!tag) return fail(`Rule group ${found.id} could not be located in the document.`);
-    if (args.action === 'rename') {
-      const description = args.description?.trim();
-      if (!description) return fail('action "rename" needs description, the new name of the rule group.');
-      if (found.type === 'T' || found.type === 'G') return fail('The technical group and the group of the global routines keep their names.');
-      updated = xml.replace(tag, tag.replace(/\bdescription="[^"]*"/, `description="${escapeXmlAttr(description)}"`));
-      message = `Rule group "${found.description}" of transformation ${nameUpper} renamed to "${description}".`;
-    } else if (args.action === 'use_standard_rule') {
-      const target = args.target?.trim().toUpperCase();
-      if (!target) return fail('action "use_standard_rule" needs target, the target field.');
-      const referenced = referenceStandardRule(xml, found.id, target);
-      if ('error' in referenced) return fail(referenced.error);
-      updated = referenced.xml;
-      message = `${target} in rule group "${found.description}" of transformation ${nameUpper} follows the rule of the standard group again.`;
-    } else if (args.action === 'remove') {
-      const standardId = listRuleGroups(xml).find((g) => g.type === 'S')?.id;
-      if (found.type === 'T' || found.type === 'G' || found.id === standardId) {
-        return fail(`Rule group "${found.description}" belongs to the transformation and cannot be removed.`);
-      }
-      const whole = xml.match(new RegExp(`<group\\s+id="${found.id}"[^>]*>[\\s\\S]*?<\\/group>`))?.[0];
-      if (!whole) return fail(`Rule group ${found.id} could not be located in the document.`);
-      updated = xml.replace(whole, '');
-      message = `Rule group "${found.description}" removed from transformation ${nameUpper} with its ${found.rules} rule(s).`;
-    } else {
-      return fail(`Unknown action "${String(args.action)}". Valid actions: list, add, rename, remove, use_standard_rule.`);
-    }
-  }
+  const edit = ruleGroupEdit(xml, args, nameUpper);
+  if ('error' in edit) return fail(edit.error);
+  const { xml: updated, message } = edit;
 
   const timestamp = current.headers['timestamp'] ?? current.headers['TIMESTAMP'];
   const lockHandle = await client.lock('trfn', name);
