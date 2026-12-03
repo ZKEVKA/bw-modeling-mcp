@@ -236,17 +236,20 @@ export function characteristicReference(name: string, xml: string, args: CreateI
 const referencedInfoObjectXml = (ref: CharacteristicReference): string =>
   `<referencedInfoObject name="${ref.name}" infoObjectType="CHA"/>`;
 
-export async function bwCreateInfoObject(
-  client: BwClient,
-  args: CreateInfoObjectArgs
-): Promise<string> {
-  const isobjType = (args.infoobject_type ?? 'CHA').toUpperCase() as 'CHA' | 'KYF' | 'UNI' | 'XXL';
-  const nameLower = args.name.toLowerCase();
-  const nameUpper = args.name.toUpperCase();
-  const pkg = args.package ?? '$TMP';
-  const desc = args.description;
-  const infoArea = args.info_area.toUpperCase();
+/** What every step of a create needs. */
+interface CreateContext {
+  client: BwClient;
+  args: CreateInfoObjectArgs;
+  nameLower: string;
+  nameUpper: string;
+  pkg: string;
+  desc: string;
+  infoArea: string;
+  responsible: string;
+  lockHandle: string;
+}
 
+function validateCreateArgs(args: CreateInfoObjectArgs, isobjType: string): void {
   if (isobjType === 'KYF' && args.lower_case !== undefined) {
     throw new Error('lower_case applies to Characteristics (CHA) only — remove it for a Key Figure.');
   }
@@ -254,101 +257,95 @@ export async function bwCreateInfoObject(
   if (args.referenced_infoobject && isobjType !== 'CHA') {
     throw new Error('referenced_infoobject applies to Characteristics (CHA) only.');
   }
-  // Read the referenced characteristic through its own session, before anything is locked.
-  let reference: CharacteristicReference | undefined;
-  if (args.referenced_infoobject) {
-    const refName = args.referenced_infoobject.toUpperCase();
-    let refXml: string;
-    try {
-      refXml = (await createClientFromEnv().get(`/sap/bw/modeling/iobj/${bwSeg(refName.toLowerCase())}/a`, MEDIA_TYPES['iobj'])).body;
-    } catch (err) {
-      if (/HTTP 404/.test(String((err as Error).message))) {
-        throw new Error(`referenced_infoobject '${refName}' does not exist in an active version.`);
-      }
-      throw err;
-    }
-    reference = characteristicReference(refName, refXml, args);
-  }
-  const responsible = await resolveLogonUser(client);
+}
 
-  // Step 1: Lock with CREA headers (stateful_enqueue session)
-  const lockHandle = await client.lock('iobj', nameLower, {
-    activity_context: 'CREA',
-    parent_name: infoArea,
-    parent_type: 'AREA',
-  }, 'stateful_enqueue');
-
-  // A failed step must not leave the CREA lock behind; on success a characteristic keeps it
-  // for bw_activate, as before.
+/** Read the referenced characteristic through its own session, before anything is locked. */
+async function readCharacteristicReference(args: CreateInfoObjectArgs): Promise<CharacteristicReference | undefined> {
+  if (!args.referenced_infoobject) return undefined;
+  const refName = args.referenced_infoobject.toUpperCase();
+  let refXml: string;
   try {
-    // ── UNI and XXL: the POST body is the whole definition ──────────────────────
-    if (isobjType === 'UNI' || isobjType === 'XXL') {
-      const language = process.env.BW_LANGUAGE ?? 'DE';
-      const text = desc.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-      const header = (xsiType: string, attributes: string, typeElements: string) =>
-        `<?xml version="1.0" encoding="UTF-8"?>` +
-        `<InfoObject:infoObject xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" ` +
-        `xmlns:InfoObject="http://www.sap.com/bw/modeling/BwIobj.ecore" xmlns:adtcore="http://www.sap.com/adt/core" ` +
-        `xsi:type="InfoObject:${xsiType}" name="${nameUpper}" shortDescriptionSet="false"${attributes}>` +
-        `${typeElements}<longDescription>${text}</longDescription><shortDescription>${text}</shortDescription>` +
-        `<tlogoProperties adtcore:language="${language}" adtcore:name="${nameUpper}" adtcore:type="IOBJ" ` +
-        `adtcore:masterLanguage="${language}" adtcore:responsible="${responsible}"><infoArea>${infoArea}</infoArea></tlogoProperties>`;
-      let body: string;
-      const result: Record<string, unknown> = {
-        success: true, infoobjectType: isobjType, name: nameUpper, infoArea: args.info_area, description: desc, package: pkg, lockHandle: '',
-      };
-      if (isobjType === 'UNI') {
-        // A unit InfoObject refers to the currency or the unit of measure of the system, as the wizard sets it.
-        const currency = (args.unit_type ?? 'currency') === 'currency';
-        body = header('Unit', ` unitType="${currency ? 'CUR' : 'UNI'}"`,
-          `<infoObjectType>UNI</infoObjectType><dataElement/><dataType>${currency ? 'CUKY' : 'UNIT'}</dataType>`) +
-          `<referencedInfoObject name="${currency ? '0CURRENCY' : '0UNIT'}"/><displayProperties/><sidTable/></InfoObject:infoObject>`;
-        result['unitType'] = currency ? 'currency' : 'unit';
-      } else {
-        const dataType = (args.xxl_data_type ?? 'STRG').toUpperCase();
-        if (!['STRG', 'SSTR', 'RSTR'].includes(dataType)) {
-          throw new Error(`An XXL InfoObject has the data type STRG, SSTR or RSTR, not ${dataType}.`);
-        }
-        const mime = args.mime_type ? ` mimeType="${args.mime_type.replace(/"/g, '&quot;')}"` : '';
-        body = header('XXLInfoObject', ` objectSpecificDataType="${dataType}"${mime}`,
-          `<infoObjectType>XXL</infoObjectType><dataElement/><dataType>${dataType}</dataType>`) +
-          `<referencedInfoObject/></InfoObject:infoObject>`;
-        result['dataType'] = dataType;
-      }
-      await client.create('iobj', nameLower, lockHandle, body, { 'Development-Class': pkg });
-      await client.unlock('iobj', nameLower);
-      result['message'] = `InfoObject '${nameUpper}' created (inactive). Call bw_activate with lock_handle="" to activate.`;
-      return JSON.stringify(result);
+    refXml = (await createClientFromEnv().get(`/sap/bw/modeling/iobj/${bwSeg(refName.toLowerCase())}/a`, MEDIA_TYPES['iobj'])).body;
+  } catch (err) {
+    if (/HTTP 404/.test(String((err as Error).message))) {
+      throw new Error(`referenced_infoobject '${refName}' does not exist in an active version.`);
     }
+    throw err;
+  }
+  return characteristicReference(refName, refXml, args);
+}
 
-    // ── KYF: POST body accepted — fixedUnit/fixedCurrency via GET+PUT ────────────
-    if (isobjType === 'KYF') {
-      const ost = (args.object_specific_data_type ?? 'DEC').toUpperCase();
-      const mapped = KYF_TYPE_MAP[ost];
-      const keyfigureType = mapped?.keyfigureType ?? ost;
-      const semantics = mapped?.semantics ?? ost;
-      const aggregationType = (args.aggregation_type ?? 'SUM').toUpperCase();
+const createdMessage = (nameUpper: string, lockHandle: string): string =>
+  `InfoObject '${nameUpper}' created (inactive). Call bw_activate with lock_handle="${lockHandle}" to activate.`;
 
-      // SAP ignores fixedUnit/fixedCurrency in the POST body — omit them here
-      const language = process.env.BW_LANGUAGE ?? 'DE';
-      const kyfXml = `<?xml version="1.0" encoding="UTF-8"?>
+// ── UNI and XXL: the POST body is the whole definition ──────────────────────
+
+function unitOrXxlHeader(c: CreateContext, xsiType: string, attributes: string, typeElements: string): string {
+  const language = process.env.BW_LANGUAGE ?? 'DE';
+  const text = c.desc.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return `<?xml version="1.0" encoding="UTF-8"?>` +
+    `<InfoObject:infoObject xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" ` +
+    `xmlns:InfoObject="http://www.sap.com/bw/modeling/BwIobj.ecore" xmlns:adtcore="http://www.sap.com/adt/core" ` +
+    `xsi:type="InfoObject:${xsiType}" name="${c.nameUpper}" shortDescriptionSet="false"${attributes}>` +
+    `${typeElements}<longDescription>${text}</longDescription><shortDescription>${text}</shortDescription>` +
+    `<tlogoProperties adtcore:language="${language}" adtcore:name="${c.nameUpper}" adtcore:type="IOBJ" ` +
+    `adtcore:masterLanguage="${language}" adtcore:responsible="${c.responsible}"><infoArea>${c.infoArea}</infoArea></tlogoProperties>`;
+}
+
+function unitCreateXml(c: CreateContext, result: Record<string, unknown>): string {
+  // A unit InfoObject refers to the currency or the unit of measure of the system, as the wizard sets it.
+  const currency = (c.args.unit_type ?? 'currency') === 'currency';
+  result['unitType'] = currency ? 'currency' : 'unit';
+  return unitOrXxlHeader(c, 'Unit', ` unitType="${currency ? 'CUR' : 'UNI'}"`,
+    `<infoObjectType>UNI</infoObjectType><dataElement/><dataType>${currency ? 'CUKY' : 'UNIT'}</dataType>`) +
+    `<referencedInfoObject name="${currency ? '0CURRENCY' : '0UNIT'}"/><displayProperties/><sidTable/></InfoObject:infoObject>`;
+}
+
+function xxlCreateXml(c: CreateContext, result: Record<string, unknown>): string {
+  const dataType = (c.args.xxl_data_type ?? 'STRG').toUpperCase();
+  if (!['STRG', 'SSTR', 'RSTR'].includes(dataType)) {
+    throw new Error(`An XXL InfoObject has the data type STRG, SSTR or RSTR, not ${dataType}.`);
+  }
+  const mime = c.args.mime_type ? ` mimeType="${c.args.mime_type.replace(/"/g, '&quot;')}"` : '';
+  result['dataType'] = dataType;
+  return unitOrXxlHeader(c, 'XXLInfoObject', ` objectSpecificDataType="${dataType}"${mime}`,
+    `<infoObjectType>XXL</infoObjectType><dataElement/><dataType>${dataType}</dataType>`) +
+    `<referencedInfoObject/></InfoObject:infoObject>`;
+}
+
+async function createUnitOrXxl(c: CreateContext, isobjType: 'UNI' | 'XXL'): Promise<string> {
+  const result: Record<string, unknown> = {
+    success: true, infoobjectType: isobjType, name: c.nameUpper, infoArea: c.args.info_area, description: c.desc, package: c.pkg, lockHandle: '',
+  };
+  const body = isobjType === 'UNI' ? unitCreateXml(c, result) : xxlCreateXml(c, result);
+  await c.client.create('iobj', c.nameLower, c.lockHandle, body, { 'Development-Class': c.pkg });
+  await c.client.unlock('iobj', c.nameLower);
+  result['message'] = createdMessage(c.nameUpper, '');
+  return JSON.stringify(result);
+}
+
+// ── KYF: POST body accepted — fixedUnit/fixedCurrency via GET+PUT ────────────
+
+function keyFigureCreateXml(c: CreateContext, ost: string, keyfigureType: string, semantics: string, aggregationType: string): string {
+  const language = process.env.BW_LANGUAGE ?? 'DE';
+  return `<?xml version="1.0" encoding="UTF-8"?>
   <InfoObject:infoObject
     xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
     xmlns:InfoObject="http://www.sap.com/bw/modeling/BwIobj.ecore"
     xmlns:adtcore="http://www.sap.com/adt/core"
     xsi:type="InfoObject:Keyfigure"
-    name="${nameUpper}"
+    name="${c.nameUpper}"
     shortDescriptionSet="false"
     keyFigureSemantic="_"
     keyfigureType="${keyfigureType}"
     objectSpecificDataType="${ost}">
     <infoObjectType>KYF</infoObjectType>
     <dataElement/>
-    <longDescription>${desc}</longDescription>
-    <shortDescription>${desc}</shortDescription>
-    <tlogoProperties adtcore:language="${language}" adtcore:name="${nameUpper}" adtcore:type="IOBJ"
-      adtcore:masterLanguage="${language}" adtcore:responsible="${responsible}">
-      <infoArea>${infoArea}</infoArea>
+    <longDescription>${c.desc}</longDescription>
+    <shortDescription>${c.desc}</shortDescription>
+    <tlogoProperties adtcore:language="${language}" adtcore:name="${c.nameUpper}" adtcore:type="IOBJ"
+      adtcore:masterLanguage="${language}" adtcore:responsible="${c.responsible}">
+      <infoArea>${c.infoArea}</infoArea>
     </tlogoProperties>
     <referencedInfoObject/>
     <semantics>${semantics}</semantics>
@@ -365,257 +362,355 @@ export async function bwCreateInfoObject(
       <timeGranularityOfStockCoverage/>
     </stockCoverageProperties>
   </InfoObject:infoObject>`;
+}
 
-      await client.create('iobj', nameLower, lockHandle, kyfXml, { 'Development-Class': pkg });
-      await client.unlock('iobj', nameLower);
+/** fixedUnit / fixedCurrency / unit-currency reference: SAP only accepts these via PUT after creation */
+async function putKeyFigureUnitCurrency(c: CreateContext): Promise<void> {
+  const { args, client, nameLower } = c;
+  const freshClient = createClientFromEnv();
+  const getResult = await freshClient.get(`/sap/bw/modeling/iobj/${bwSeg(nameLower)}/m`, MEDIA_TYPES['iobj']);
+  const timestamp = getResult.headers['timestamp'] ?? getResult.headers['TIMESTAMP'];
+  let xml = getResult.body;
 
-      // fixedUnit / fixedCurrency / unit-currency reference: SAP only accepts these via PUT after creation
-      if (args.fixed_unit || args.fixed_currency || args.unit_currency_infoobject) {
-        const freshClient = createClientFromEnv();
-        const getResult = await freshClient.get(`/sap/bw/modeling/iobj/${bwSeg(nameLower)}/m`, MEDIA_TYPES['iobj']);
-        const timestamp = getResult.headers['timestamp'] ?? getResult.headers['TIMESTAMP'];
-        let xml = getResult.body;
+  const putLockHandle = await client.lock('iobj', nameLower, undefined, 'stateful_enqueue');
 
-        const putLockHandle = await client.lock('iobj', nameLower, undefined, 'stateful_enqueue');
+  if (args.fixed_unit) {
+    const unit = args.fixed_unit.toUpperCase();
+    xml = xml.replace('<unitCurrencyInfoObjectRef', `<fixedUnit>${unit}</fixedUnit><unitCurrencyInfoObjectRef`);
+  }
+  if (args.fixed_currency) {
+    const cur = args.fixed_currency.toUpperCase();
+    xml = xml.replace('<unitCurrencyInfoObjectRef', `<fixedCurrency>${cur}</fixedCurrency><unitCurrencyInfoObjectRef`);
+  }
+  if (args.unit_currency_infoobject) {
+    xml = setUnitCurrencyReference(xml, args.unit_currency_infoobject);
+  }
 
-        if (args.fixed_unit) {
-          const unit = args.fixed_unit.toUpperCase();
-          xml = xml.replace('<unitCurrencyInfoObjectRef', `<fixedUnit>${unit}</fixedUnit><unitCurrencyInfoObjectRef`);
-        }
-        if (args.fixed_currency) {
-          const cur = args.fixed_currency.toUpperCase();
-          xml = xml.replace('<unitCurrencyInfoObjectRef', `<fixedCurrency>${cur}</fixedCurrency><unitCurrencyInfoObjectRef`);
-        }
-        if (args.unit_currency_infoobject) {
-          xml = setUnitCurrencyReference(xml, args.unit_currency_infoobject);
-        }
+  await freshClient.put('iobj', nameLower, putLockHandle, xml, timestamp, args.transport);
+  await client.unlock('iobj', nameLower);
+}
 
-        await freshClient.put('iobj', nameLower, putLockHandle, xml, timestamp, args.transport);
-        await client.unlock('iobj', nameLower);
-      }
+async function createKeyFigure(c: CreateContext): Promise<string> {
+  const { args } = c;
+  const ost = (args.object_specific_data_type ?? 'DEC').toUpperCase();
+  const mapped = KYF_TYPE_MAP[ost];
+  const keyfigureType = mapped?.keyfigureType ?? ost;
+  const semantics = mapped?.semantics ?? ost;
+  const aggregationType = (args.aggregation_type ?? 'SUM').toUpperCase();
 
-      const kyfResult: Record<string, unknown> = {
-        success: true,
-        infoobjectType: 'KYF',
-        name: nameUpper,
-        infoArea: args.info_area,
-        description: desc,
-        package: pkg,
-        lockHandle: '',
-        objectSpecificDataType: ost,
-        keyfigureType,
-        semantics,
-        aggregationType,
-      };
-      if (args.fixed_unit) kyfResult['fixedUnit'] = args.fixed_unit.toUpperCase();
-      if (args.fixed_currency) kyfResult['fixedCurrency'] = args.fixed_currency.toUpperCase();
-      if (args.unit_currency_infoobject) kyfResult['unitCurrencyInfoObject'] = args.unit_currency_infoobject.toUpperCase();
-      kyfResult['message'] = `InfoObject '${nameUpper}' created (inactive). Call bw_activate with lock_handle="" to activate.`;
+  // SAP ignores fixedUnit/fixedCurrency in the POST body — omit them here
+  const kyfXml = keyFigureCreateXml(c, ost, keyfigureType, semantics, aggregationType);
 
-      return JSON.stringify(kyfResult);
-    }
+  await c.client.create('iobj', c.nameLower, c.lockHandle, kyfXml, { 'Development-Class': c.pkg });
+  await c.client.unlock('iobj', c.nameLower);
 
-    // ── CHA: POST body ignored — GET + PUT required ────────────────────────────
+  if (args.fixed_unit || args.fixed_currency || args.unit_currency_infoobject) {
+    await putKeyFigureUnitCurrency(c);
+  }
 
-    // Step 2: Create-POST — API ignores body, creates object with defaults
-    //
-    // Except on a classic release, which reads it: there the minimal body is rejected
-    // outright ("the object name must not be empty"), because nothing can be derived from
-    // it. The wizard in Eclipse BWMT posts the whole object on 7.5, so this does too — the
-    // GET and PUT below still run and apply everything this body does not carry.
-    const minimalXml = `<?xml version="1.0" encoding="UTF-8"?><iobj:infoObject xmlns:iobj="http://www.sap.com/bw/modeling/BwIobj.ecore" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="iobj:Characteristic" name="${nameUpper}"/>`;
-    const createXml = cachedPlatform()?.platform === 'classic'
-      ? characteristicCreateXml({
-          name: nameUpper,
-          infoArea,
-          description: desc,
-          dataType: reference?.dataType ?? (args.data_type ?? 'CHAR').toUpperCase(),
-          length: reference?.length ?? args.length ?? 10,
-          conversionRoutine: reference ? reference.conversionRoutine : args.conversion_routine
-            ?? (((args.data_type ?? 'CHAR').toUpperCase() === 'CHAR' || (args.data_type ?? 'CHAR').toUpperCase() === 'NUMC') ? 'ALPHA' : ''),
-          withMasterData: reference ? reference.withMasterData : args.with_master_data ?? false,
-          withTexts: reference ? reference.withTexts : args.with_texts ?? false,
-          language: process.env.BW_LANGUAGE ?? 'DE',
-          responsible,
-          referencedXml: reference ? referencedInfoObjectXml(reference) : undefined,
-        })
-      : minimalXml;
-    await client.create('iobj', nameLower, lockHandle, createXml, { 'Development-Class': pkg });
+  const kyfResult: Record<string, unknown> = {
+    success: true,
+    infoobjectType: 'KYF',
+    name: c.nameUpper,
+    infoArea: args.info_area,
+    description: c.desc,
+    package: c.pkg,
+    lockHandle: '',
+    objectSpecificDataType: ost,
+    keyfigureType,
+    semantics,
+    aggregationType,
+  };
+  if (args.fixed_unit) kyfResult['fixedUnit'] = args.fixed_unit.toUpperCase();
+  if (args.fixed_currency) kyfResult['fixedCurrency'] = args.fixed_currency.toUpperCase();
+  if (args.unit_currency_infoobject) kyfResult['unitCurrencyInfoObject'] = args.unit_currency_infoobject.toUpperCase();
+  kyfResult['message'] = createdMessage(c.nameUpper, '');
 
-    // Step 3: GET server-created object (defaults) to obtain enriched XML + timestamp
-    const getResult = await client.get(`/sap/bw/modeling/iobj/${bwSeg(nameLower)}/m`, MEDIA_TYPES['iobj']);
-    const timestamp = getResult.headers['timestamp'] ?? getResult.headers['TIMESTAMP'];
+  return JSON.stringify(kyfResult);
+}
 
-    // Step 4: Lock again (stateful_enqueue) — same session, server returns same lockHandle
-    await client.lock('iobj', nameLower, undefined, 'stateful_enqueue');
+// ── CHA: POST body ignored — GET + PUT required ────────────────────────────
 
-    // Step 5: Build PUT body — substitute desired values into the GET response
-    let putXml = getResult.body;
+/** The values of a new characteristic: those of the referenced characteristic, else the arguments with their defaults. */
+interface CharacteristicSettings {
+  dataType: string;
+  length: number;
+  conversionRoutine: string;
+  withMasterData: boolean;
+  withTexts: boolean;
+  lowerCase: boolean;
+}
 
-    // Remove fieldName attribute — it tells SAP the DDIC field already exists with the old
-    // type/length, causing SAP to ignore dataType/length changes in the PUT body.
-    putXml = putXml.replace(/\s+fieldName="[^"]*"/, '');
-    // Normalise masterDataAccess — GET returns type="GEN" but PUT expects explicit empty attrs
-    putXml = putXml.replace(/<masterDataAccess[^/]*\/>/, '<masterDataAccess readClass="" sapHanaPackage="" sapHanaView=""/>');
+function characteristicSettings(args: CreateInfoObjectArgs, reference: CharacteristicReference | undefined): CharacteristicSettings {
+  const dataType = reference?.dataType ?? (args.data_type ?? 'CHAR').toUpperCase();
+  const defaultConv = (dataType === 'CHAR' || dataType === 'NUMC') ? 'ALPHA' : '';
+  if (reference) {
+    return {
+      dataType,
+      length: reference.length,
+      conversionRoutine: reference.conversionRoutine,
+      withMasterData: reference.withMasterData,
+      withTexts: reference.withTexts,
+      lowerCase: reference.lowerCase,
+    };
+  }
+  return {
+    dataType,
+    length: args.length ?? 10,
+    conversionRoutine: args.conversion_routine ?? defaultConv,
+    withMasterData: args.with_master_data ?? false,
+    withTexts: args.with_texts ?? false,
+    lowerCase: args.lower_case ?? false,
+  };
+}
 
-    const chaDataType = reference?.dataType ?? (args.data_type ?? 'CHAR').toUpperCase();
-    const chaLength = reference?.length ?? args.length ?? 10;
-    const defaultConv = (chaDataType === 'CHAR' || chaDataType === 'NUMC') ? 'ALPHA' : '';
-    const chaConv = reference ? reference.conversionRoutine : args.conversion_routine ?? defaultConv;
-    const withMasterData = reference ? reference.withMasterData : args.with_master_data ?? false;
-    const withTexts = reference ? reference.withTexts : args.with_texts ?? false;
-    const lowerCase = reference ? reference.lowerCase : args.lower_case ?? false;
+/**
+ * Step 2: Create-POST — API ignores body, creates object with defaults
+ *
+ * Except on a classic release, which reads it: there the minimal body is rejected
+ * outright ("the object name must not be empty"), because nothing can be derived from
+ * it. The wizard in Eclipse BWMT posts the whole object on 7.5, so this does too — the
+ * GET and PUT below still run and apply everything this body does not carry.
+ */
+function characteristicCreateBody(c: CreateContext, s: CharacteristicSettings, reference: CharacteristicReference | undefined): string {
+  const minimalXml = `<?xml version="1.0" encoding="UTF-8"?><iobj:infoObject xmlns:iobj="http://www.sap.com/bw/modeling/BwIobj.ecore" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="iobj:Characteristic" name="${c.nameUpper}"/>`;
+  if (cachedPlatform()?.platform !== 'classic') return minimalXml;
+  return characteristicCreateXml({
+    name: c.nameUpper,
+    infoArea: c.infoArea,
+    description: c.desc,
+    dataType: s.dataType,
+    length: s.length,
+    conversionRoutine: s.conversionRoutine,
+    withMasterData: s.withMasterData,
+    withTexts: s.withTexts,
+    language: process.env.BW_LANGUAGE ?? 'DE',
+    responsible: c.responsible,
+    referencedXml: reference ? referencedInfoObjectXml(reference) : undefined,
+  });
+}
 
-    // Root element attributes
-    putXml = putXml.replace(/\bobjectSpecificDataType="[^"]*"/, `objectSpecificDataType="${chaDataType}"`);
-    putXml = putXml.replace(/\boutputLength="[^"]*"/, `outputLength="${chaLength}"`);
-    if (/\bconversionRoutine="/.test(putXml)) {
-      putXml = putXml.replace(/\bconversionRoutine="[^"]*"/, `conversionRoutine="${chaConv}"`);
-    } else if (chaConv) {
-      // Add conversionRoutine attribute to root element if not present
-      putXml = putXml.replace(/(<iobj:infoObject\b)/, `$1 conversionRoutine="${chaConv}"`);
-    }
-    putXml = setLowerCase(putXml, lowerCase);
-    // CHA child elements
-    putXml = putXml.replace(/<dataType>[^<]*<\/dataType>/, `<dataType>${chaDataType}</dataType>`);
-    putXml = putXml.replace(/<length>[^<]*<\/length>/, `<length>${chaLength}</length>`);
+/** Root element attributes, lower case, type and length, master data. */
+function patchCharacteristicDefinition(putXml: string, s: CharacteristicSettings): string {
+  // Root element attributes
+  putXml = putXml.replace(/\bobjectSpecificDataType="[^"]*"/, `objectSpecificDataType="${s.dataType}"`);
+  putXml = putXml.replace(/\boutputLength="[^"]*"/, `outputLength="${s.length}"`);
+  if (/\bconversionRoutine="/.test(putXml)) {
+    putXml = putXml.replace(/\bconversionRoutine="[^"]*"/, `conversionRoutine="${s.conversionRoutine}"`);
+  } else if (s.conversionRoutine) {
+    // Add conversionRoutine attribute to root element if not present
+    putXml = putXml.replace(/(<iobj:infoObject\b)/, `$1 conversionRoutine="${s.conversionRoutine}"`);
+  }
+  putXml = setLowerCase(putXml, s.lowerCase);
+  // CHA child elements
+  putXml = putXml.replace(/<dataType>[^<]*<\/dataType>/, `<dataType>${s.dataType}</dataType>`);
+  putXml = putXml.replace(/<length>[^<]*<\/length>/, `<length>${s.length}</length>`);
 
-    // masterDataProperties — GET response has NO withMasterData attribute; PUT must add it
-    putXml = putXml.replace(
-      /<masterDataProperties(\s[^>]*)?>/,
-      `<masterDataProperties withMasterData="${withMasterData}">`
+  // masterDataProperties — GET response has NO withMasterData attribute; PUT must add it
+  return putXml.replace(
+    /<masterDataProperties(\s[^>]*)?>/,
+    `<masterDataProperties withMasterData="${s.withMasterData}">`
+  );
+}
+
+function placeReference(putXml: string, reference: CharacteristicReference): string {
+  const element = referencedInfoObjectXml(reference);
+  const pattern = /<referencedInfoObject\b[^>]*?(?:\/>|>[\s\S]*?<\/referencedInfoObject>)/;
+  if (pattern.test(putXml)) return putXml.replace(pattern, element);
+  if (putXml.includes('<length>')) return putXml.replace('<length>', `${element}<length>`);
+  throw new Error('Cannot place the reference: the characteristic XML has no <referencedInfoObject> or <length> element.');
+}
+
+/** textProperties — set withTexts / shortTextAvailable / languageDependentTextAvailable */
+function patchCreatedTextProperties(putXml: string, reference: CharacteristicReference | undefined, withTexts: boolean): string {
+  if (reference?.textTag) {
+    return putXml.replace(/<textProperties(\s[^>]*)?>/, reference.textTag);
+  }
+  if (withTexts) {
+    return putXml.replace(
+      /<textProperties(\s[^>]*)?>/,
+      `<textProperties shortTextAvailable="true" withTexts="true">`
     );
+  }
+  return putXml.replace(
+    /<textProperties(\s[^>]*)?>/,
+    `<textProperties languageDependentTextAvailable="false" shortTextAvailable="false" withTexts="false">`
+  );
+}
 
-    if (reference) {
-      const element = referencedInfoObjectXml(reference);
-      const pattern = /<referencedInfoObject\b[^>]*?(?:\/>|>[\s\S]*?<\/referencedInfoObject>)/;
-      if (pattern.test(putXml)) {
-        putXml = putXml.replace(pattern, element);
-      } else if (putXml.includes('<length>')) {
-        putXml = putXml.replace('<length>', `${element}<length>`);
-      } else {
-        throw new Error('Cannot place the reference: the characteristic XML has no <referencedInfoObject> or <length> element.');
-      }
-    }
+/** Common substitutions — descriptions, InfoArea, texts element, hana mapping */
+function patchCreatedTexts(putXml: string, desc: string, infoArea: string): string {
+  // SAP XML texts use 1-letter language codes (D, E, F…); BW_LANGUAGE may be ISO (DE, EN…)
+  const ISO_TO_SAP: Record<string, string> = {
+    DE: 'D', EN: 'E', FR: 'F', IT: 'I', ES: 'S', NL: 'N', PT: 'P',
+    RU: 'R', JA: 'J', KO: 'K', ZH: '1', PL: 'L', CS: 'C',
+  };
+  const bwLangRaw = process.env.BW_LANGUAGE;
+  const bwLangSap = bwLangRaw
+    ? (ISO_TO_SAP[bwLangRaw.toUpperCase()] ?? bwLangRaw)
+    : undefined;
+  putXml = putXml.replace(/<longDescription>[^<]*<\/longDescription>/, `<longDescription>${desc}</longDescription>`);
+  putXml = putXml.replace(/<shortDescription>[^<]*<\/shortDescription>/, `<shortDescription>${desc}</shortDescription>`);
+  putXml = putXml.replace(/(<texts\b[^/]*?)longText="[^"]*"/, `$1longText="${desc}"`);
+  putXml = putXml.replace(/(<texts\b[^/]*?)shortText="[^"]*"/, `$1shortText="${desc}"`);
+  if (bwLangSap) {
+    putXml = putXml.replace(/(<texts\b[^/]*?)language="[^"]*"/, `$1language="${bwLangSap}"`);
+  }
+  putXml = putXml.replace(/\badtcore:description="[^"]*"/, `adtcore:description="${desc}"`);
+  putXml = putXml.replace(/<infoArea>[^<]*<\/infoArea>/, `<infoArea>${infoArea}</infoArea>`);
+  putXml = putXml.replace(/(<sourceField\b[^/]*?)\bdescription="[^"]*"/, `$1description="${desc}"`);
+  putXml = putXml.replace(/(<sourceField\b[^/]*?)\bshortDescription="[^"]*"/, `$1shortDescription="${desc}"`);
+  return putXml;
+}
 
-    // textProperties — set withTexts / shortTextAvailable / languageDependentTextAvailable
-    if (reference?.textTag) {
-      putXml = putXml.replace(/<textProperties(\s[^>]*)?>/, reference.textTag);
-    } else if (withTexts) {
-      putXml = putXml.replace(
-        /<textProperties(\s[^>]*)?>/,
-        `<textProperties shortTextAvailable="true" withTexts="true">`
-      );
-    } else {
-      putXml = putXml.replace(
-        /<textProperties(\s[^>]*)?>/,
-        `<textProperties languageDependentTextAvailable="false" shortTextAvailable="false" withTexts="false">`
-      );
-    }
+/** Step 5: Build PUT body — substitute desired values into the GET response */
+function characteristicPutXml(
+  served: string, s: CharacteristicSettings, reference: CharacteristicReference | undefined, desc: string, infoArea: string
+): string {
+  let putXml = served;
 
-    // Common substitutions — descriptions, InfoArea, texts element, hana mapping
-    // SAP XML texts use 1-letter language codes (D, E, F…); BW_LANGUAGE may be ISO (DE, EN…)
-    const ISO_TO_SAP: Record<string, string> = {
-      DE: 'D', EN: 'E', FR: 'F', IT: 'I', ES: 'S', NL: 'N', PT: 'P',
-      RU: 'R', JA: 'J', KO: 'K', ZH: '1', PL: 'L', CS: 'C',
-    };
-    const bwLangRaw = process.env.BW_LANGUAGE;
-    const bwLangSap = bwLangRaw
-      ? (ISO_TO_SAP[bwLangRaw.toUpperCase()] ?? bwLangRaw)
-      : undefined;
-    putXml = putXml.replace(/<longDescription>[^<]*<\/longDescription>/, `<longDescription>${desc}</longDescription>`);
-    putXml = putXml.replace(/<shortDescription>[^<]*<\/shortDescription>/, `<shortDescription>${desc}</shortDescription>`);
-    putXml = putXml.replace(/(<texts\b[^/]*?)longText="[^"]*"/, `$1longText="${desc}"`);
-    putXml = putXml.replace(/(<texts\b[^/]*?)shortText="[^"]*"/, `$1shortText="${desc}"`);
-    if (bwLangSap) {
-      putXml = putXml.replace(/(<texts\b[^/]*?)language="[^"]*"/, `$1language="${bwLangSap}"`);
-    }
-    putXml = putXml.replace(/\badtcore:description="[^"]*"/, `adtcore:description="${desc}"`);
-    putXml = putXml.replace(/<infoArea>[^<]*<\/infoArea>/, `<infoArea>${infoArea}</infoArea>`);
-    putXml = putXml.replace(/(<sourceField\b[^/]*?)\bdescription="[^"]*"/, `$1description="${desc}"`);
-    putXml = putXml.replace(/(<sourceField\b[^/]*?)\bshortDescription="[^"]*"/, `$1shortDescription="${desc}"`);
+  // Remove fieldName attribute — it tells SAP the DDIC field already exists with the old
+  // type/length, causing SAP to ignore dataType/length changes in the PUT body.
+  putXml = putXml.replace(/\s+fieldName="[^"]*"/, '');
+  // Normalise masterDataAccess — GET returns type="GEN" but PUT expects explicit empty attrs
+  putXml = putXml.replace(/<masterDataAccess[^/]*\/>/, '<masterDataAccess readClass="" sapHanaPackage="" sapHanaView=""/>');
 
-    // Step 6: Insert compoundParent elements if compound_infoobjects is provided (CHA only)
-    if (args.compound_infoobjects && args.compound_infoobjects.length > 0) {
-      const freshClient = createClientFromEnv();
-      const compoundParentElements: string[] = [];
-      for (const parent of args.compound_infoobjects) {
-        const parentLower = parent.toLowerCase();
-        const parentUpper = parent.toUpperCase();
-        const parentGet = await freshClient.get(`/sap/bw/modeling/iobj/${bwSeg(parentLower)}/a`, MEDIA_TYPES['iobj']);
-        const parentXml = parentGet.body;
-        const parentProps = parseInfoObjectProps(parentXml);
-        const parentLongDescMatch = parentXml.match(/<longDescription>([^<]+)<\/longDescription>/);
-        const parentDescription = parentLongDescMatch?.[1] ?? parentProps.label;
-        compoundParentElements.push(
-          `<compoundParent` +
-          ` description="${parentDescription}"` +
-          ` infoObjectType="CHA"` +
-          ` name="${parentUpper}"` +
-          ` ref="../../${bwEscapeName(parentLower)}/a/model.iobj#//"` +
-          ` dataType="${parentProps.dataType}"` +
-          ` length="${parentProps.length}">` +
-          `<referencedCharacteristic xsi:type="iobj:ReferencedInfoObject" description=""/>` +
-          `</compoundParent>`
-        );
-      }
-      const compoundParentXml = compoundParentElements.join('\n') + '\n';
-      const insertionPoints = [
-        '<externalSAPHANAView',
-        '<runtimeProperties',
-        '<sidTable',
-        '</iobj:infoObject>',
-      ];
-      let inserted = false;
-      for (const point of insertionPoints) {
-        if (putXml.includes(point)) {
-          putXml = putXml.replace(point, compoundParentXml + point);
-          inserted = true;
-          break;
-        }
-      }
-      if (!inserted) {
-        throw new Error('Could not find insertion point for compoundParent elements in PUT XML');
-      }
-    }
+  putXml = patchCharacteristicDefinition(putXml, s);
+  if (reference) putXml = placeReference(putXml, reference);
+  putXml = patchCreatedTextProperties(putXml, reference, s.withTexts);
+  return patchCreatedTexts(putXml, desc, infoArea);
+}
 
-    // Step 7: PUT — applies the correct values
-    await client.put('iobj', nameLower, lockHandle, putXml, timestamp, args.transport);
+async function compoundParentElement(freshClient: BwClient, parent: string): Promise<string> {
+  const parentLower = parent.toLowerCase();
+  const parentUpper = parent.toUpperCase();
+  const parentGet = await freshClient.get(`/sap/bw/modeling/iobj/${bwSeg(parentLower)}/a`, MEDIA_TYPES['iobj']);
+  const parentXml = parentGet.body;
+  const parentProps = parseInfoObjectProps(parentXml);
+  const parentLongDescMatch = parentXml.match(/<longDescription>([^<]+)<\/longDescription>/);
+  const parentDescription = parentLongDescMatch?.[1] ?? parentProps.label;
+  return `<compoundParent` +
+    ` description="${parentDescription}"` +
+    ` infoObjectType="CHA"` +
+    ` name="${parentUpper}"` +
+    ` ref="../../${bwEscapeName(parentLower)}/a/model.iobj#//"` +
+    ` dataType="${parentProps.dataType}"` +
+    ` length="${parentProps.length}">` +
+    `<referencedCharacteristic xsi:type="iobj:ReferencedInfoObject" description=""/>` +
+    `</compoundParent>`;
+}
 
-    // BW accepts a reference it does not keep, so the result names only what a read confirms.
-    if (reference) {
-      const back = await createClientFromEnv().get(`/sap/bw/modeling/iobj/${bwSeg(nameLower)}/m?forceCacheUpdate=true`, MEDIA_TYPES['iobj']);
-      const kept = parseInfoObjectFacts(nameUpper, back.body).referencedInfoObject;
-      if (kept !== reference.name) {
-        throw new Error(
-          `BW did not keep the reference: after the save '${nameUpper}' references ${kept ?? 'nothing'}, not ${reference.name}. ` +
-          `'${nameUpper}' exists as an inactive stand-alone characteristic; delete it with bw_delete before trying again.`
-        );
-      }
-    }
+/** Step 6: Insert compoundParent elements if compound_infoobjects is provided (CHA only) */
+async function insertCompoundParents(putXml: string, parents: string[]): Promise<string> {
+  const freshClient = createClientFromEnv();
+  const compoundParentElements: string[] = [];
+  for (const parent of parents) {
+    compoundParentElements.push(await compoundParentElement(freshClient, parent));
+  }
+  const compoundParentXml = compoundParentElements.join('\n') + '\n';
+  const insertionPoints = [
+    '<externalSAPHANAView',
+    '<runtimeProperties',
+    '<sidTable',
+    '</iobj:infoObject>',
+  ];
+  const point = insertionPoints.find((p) => putXml.includes(p));
+  if (!point) {
+    throw new Error('Could not find insertion point for compoundParent elements in PUT XML');
+  }
+  return putXml.replace(point, compoundParentXml + point);
+}
 
-    const resultExtra: Record<string, unknown> = {
-      dataType: chaDataType,
-      length: chaLength,
-      conversionRoutine: chaConv,
-      withMasterData,
-      withTexts,
-      lowerCase,
-    };
-    if (reference) resultExtra['referencedInfoObject'] = reference.name;
-    if (args.compound_infoobjects?.length) resultExtra['compoundParents'] = args.compound_infoobjects.map(p => p.toUpperCase());
+/** BW accepts a reference it does not keep, so the result names only what a read confirms. */
+async function assertReferenceKept(nameLower: string, nameUpper: string, reference: CharacteristicReference): Promise<void> {
+  const back = await createClientFromEnv().get(`/sap/bw/modeling/iobj/${bwSeg(nameLower)}/m?forceCacheUpdate=true`, MEDIA_TYPES['iobj']);
+  const kept = parseInfoObjectFacts(nameUpper, back.body).referencedInfoObject;
+  if (kept !== reference.name) {
+    throw new Error(
+      `BW did not keep the reference: after the save '${nameUpper}' references ${kept ?? 'nothing'}, not ${reference.name}. ` +
+      `'${nameUpper}' exists as an inactive stand-alone characteristic; delete it with bw_delete before trying again.`
+    );
+  }
+}
 
-    return JSON.stringify({
-      success: true,
-      infoobjectType: 'CHA',
-      name: nameUpper,
-      infoArea: args.info_area,
-      description: desc,
-      package: pkg,
-      lockHandle,
-      ...resultExtra,
-      message: `InfoObject '${nameUpper}' created (inactive). Call bw_activate with lock_handle="${lockHandle}" to activate.`,
-    });
+async function createCharacteristic(c: CreateContext, reference: CharacteristicReference | undefined): Promise<string> {
+  const { args, client, nameLower, nameUpper, lockHandle } = c;
+  const s = characteristicSettings(args, reference);
+
+  // Step 2: Create-POST (see characteristicCreateBody)
+  await client.create('iobj', nameLower, lockHandle, characteristicCreateBody(c, s, reference), { 'Development-Class': c.pkg });
+
+  // Step 3: GET server-created object (defaults) to obtain enriched XML + timestamp
+  const getResult = await client.get(`/sap/bw/modeling/iobj/${bwSeg(nameLower)}/m`, MEDIA_TYPES['iobj']);
+  const timestamp = getResult.headers['timestamp'] ?? getResult.headers['TIMESTAMP'];
+
+  // Step 4: Lock again (stateful_enqueue) — same session, server returns same lockHandle
+  await client.lock('iobj', nameLower, undefined, 'stateful_enqueue');
+
+  let putXml = characteristicPutXml(getResult.body, s, reference, c.desc, c.infoArea);
+  if (args.compound_infoobjects && args.compound_infoobjects.length > 0) {
+    putXml = await insertCompoundParents(putXml, args.compound_infoobjects);
+  }
+
+  // Step 7: PUT — applies the correct values
+  await client.put('iobj', nameLower, lockHandle, putXml, timestamp, args.transport);
+
+  if (reference) await assertReferenceKept(nameLower, nameUpper, reference);
+
+  const resultExtra: Record<string, unknown> = {
+    dataType: s.dataType,
+    length: s.length,
+    conversionRoutine: s.conversionRoutine,
+    withMasterData: s.withMasterData,
+    withTexts: s.withTexts,
+    lowerCase: s.lowerCase,
+  };
+  if (reference) resultExtra['referencedInfoObject'] = reference.name;
+  if (args.compound_infoobjects?.length) resultExtra['compoundParents'] = args.compound_infoobjects.map(p => p.toUpperCase());
+
+  return JSON.stringify({
+    success: true,
+    infoobjectType: 'CHA',
+    name: nameUpper,
+    infoArea: args.info_area,
+    description: c.desc,
+    package: c.pkg,
+    lockHandle,
+    ...resultExtra,
+    message: createdMessage(nameUpper, lockHandle),
+  });
+}
+
+export async function bwCreateInfoObject(
+  client: BwClient,
+  args: CreateInfoObjectArgs
+): Promise<string> {
+  const isobjType = (args.infoobject_type ?? 'CHA').toUpperCase() as 'CHA' | 'KYF' | 'UNI' | 'XXL';
+  const nameLower = args.name.toLowerCase();
+  const infoArea = args.info_area.toUpperCase();
+
+  validateCreateArgs(args, isobjType);
+  const reference = await readCharacteristicReference(args);
+  const responsible = await resolveLogonUser(client);
+
+  // Step 1: Lock with CREA headers (stateful_enqueue session)
+  const lockHandle = await client.lock('iobj', nameLower, {
+    activity_context: 'CREA',
+    parent_name: infoArea,
+    parent_type: 'AREA',
+  }, 'stateful_enqueue');
+
+  const c: CreateContext = {
+    client, args, nameLower, nameUpper: args.name.toUpperCase(), pkg: args.package ?? '$TMP', desc: args.description,
+    infoArea, responsible, lockHandle,
+  };
+
+  // A failed step must not leave the CREA lock behind; on success a characteristic keeps it
+  // for bw_activate, as before.
+  try {
+    if (isobjType === 'UNI' || isobjType === 'XXL') return await createUnitOrXxl(c, isobjType);
+    if (isobjType === 'KYF') return await createKeyFigure(c);
+    return await createCharacteristic(c, reference);
   } catch (err) {
     await client.unlock('iobj', nameLower).catch(() => {/* best effort */});
     throw err;
@@ -803,6 +898,88 @@ const HIERARCHY_TIME_DEPENDENCY: Record<string, string> = {
   structure: 'TIME_DEPENDENT_STRUCTURE',
 };
 
+const textArgsGiven = (args: UpdateInfoObjectArgs): boolean =>
+  [args.with_texts, args.short_text, args.medium_text, args.long_text, args.extra_long_text,
+    args.texts_language_dependent, args.texts_time_dependent].some((v) => v !== undefined);
+
+const hierarchyArgsGiven = (args: UpdateInfoObjectArgs): boolean =>
+  [args.with_hierarchies, args.hierarchy_version_dependent, args.hierarchy_time_dependency,
+    args.hierarchy_intervals, args.hierarchy_reverse_sign].some((v) => v !== undefined);
+
+const boolAttr = (v: boolean | undefined) => (v === undefined ? undefined : String(v));
+
+/** The extra long text goes with the long text: it is switched off with it, and refused without it. */
+function extraLongText(args: UpdateInfoObjectArgs, current: boolean, longText: boolean, notes: string[]): boolean {
+  const extraLong = args.extra_long_text ?? current;
+  if (!extraLong || longText) return extraLong;
+  if (args.extra_long_text) {
+    throw new Error('extra_long_text needs the long text: pass long_text true as well.');
+  }
+  notes.push('The extra long text was switched off with the long text.');
+  return false;
+}
+
+function applyTextProperties(xml: string, args: UpdateInfoObjectArgs, notes: string[]): string {
+  const flag = (attr: string) => openTagAttr(xml, 'textProperties', attr) === 'true';
+  const withTexts = args.with_texts ?? flag('withTexts');
+  const lengths = {
+    shortTextAvailable: args.short_text ?? flag('shortTextAvailable'),
+    mediumTextAvailable: args.medium_text ?? flag('mediumTextAvailable'),
+    longTextAvailable: args.long_text ?? flag('longTextAvailable'),
+  };
+  const extraLong = extraLongText(args, flag('longTextXLAvailable'), lengths.longTextAvailable, notes);
+  const anyLength = lengths.shortTextAvailable || lengths.mediumTextAvailable || lengths.longTextAvailable;
+  if (!withTexts && [args.short_text, args.medium_text, args.long_text, args.extra_long_text,
+    args.texts_language_dependent, args.texts_time_dependent].some((v) => v === true)) {
+    throw new Error('The text settings need texts: pass with_texts true as well.');
+  }
+  if (withTexts && !anyLength) {
+    if ([args.short_text, args.medium_text, args.long_text].some((v) => v === false) && args.with_texts !== true) {
+      throw new Error('A characteristic with texts needs at least one text length (short_text, medium_text or long_text).');
+    }
+    lengths.shortTextAvailable = true;
+    notes.push('The short text was selected, since a characteristic with texts needs a text length.');
+  }
+  return patchOpenTag(xml, 'textProperties', {
+    withTexts: String(withTexts),
+    shortTextAvailable: String(withTexts && lengths.shortTextAvailable),
+    mediumTextAvailable: String(withTexts && lengths.mediumTextAvailable),
+    longTextAvailable: String(withTexts && lengths.longTextAvailable),
+    longTextXLAvailable: String(withTexts && extraLong),
+    languageDependentTextAvailable: withTexts ? boolAttr(args.texts_language_dependent) : 'false',
+    timeDependentTextAvailable: withTexts ? boolAttr(args.texts_time_dependent) : 'false',
+  });
+}
+
+const hierarchySettingsAsked = (args: UpdateInfoObjectArgs): boolean =>
+  Boolean(args.hierarchy_version_dependent || args.hierarchy_intervals || args.hierarchy_reverse_sign ||
+    (args.hierarchy_time_dependency !== undefined && args.hierarchy_time_dependency !== 'none'));
+
+/** The temporal join exists for a time-dependent structure only. */
+function temporalHierarchyJoin(xml: string, timeDependentStructure: boolean): string | undefined {
+  if (timeDependentStructure) return undefined;
+  return openTagAttr(xml, 'hierarchyProperties', 'temporalHierarchyJoin') !== undefined ? 'false' : undefined;
+}
+
+function applyHierarchyProperties(xml: string, args: UpdateInfoObjectArgs): string {
+  const withHierarchies = args.with_hierarchies ?? openTagAttr(xml, 'hierarchyProperties', 'withHierarchies') === 'true';
+  if (!withHierarchies && hierarchySettingsAsked(args)) {
+    throw new Error('The hierarchy settings need hierarchies: pass with_hierarchies true as well.');
+  }
+  const timeDependency = args.hierarchy_time_dependency !== undefined
+    ? HIERARCHY_TIME_DEPENDENCY[args.hierarchy_time_dependency]
+    : undefined;
+  const structure = (timeDependency ?? openTagAttr(xml, 'hierarchyProperties', 'timeDependency')) === 'TIME_DEPENDENT_STRUCTURE';
+  return patchOpenTag(xml, 'hierarchyProperties', {
+    withHierarchies: String(withHierarchies),
+    versionDependent: withHierarchies ? boolAttr(args.hierarchy_version_dependent) : 'false',
+    timeDependency: withHierarchies ? timeDependency : 'NONE',
+    invervalsPermitted: withHierarchies ? boolAttr(args.hierarchy_intervals) : 'false',
+    reverseSignForNodes: withHierarchies ? boolAttr(args.hierarchy_reverse_sign) : 'false',
+    temporalHierarchyJoin: temporalHierarchyJoin(xml, withHierarchies && structure),
+  });
+}
+
 /**
  * Master data, text and hierarchy properties of a characteristic, with the rules of the
  * modeling tools: switching texts on selects the short text when no text length is chosen,
@@ -811,77 +988,11 @@ const HIERARCHY_TIME_DEPENDENCY: Record<string, string> = {
  */
 export function applyCharacteristicProperties(xml: string, args: UpdateInfoObjectArgs): { xml: string; notes: string[] } {
   const notes: string[] = [];
-  const bool = (v: boolean | undefined) => (v === undefined ? undefined : String(v));
-  const flag = (element: string, attr: string) => openTagAttr(xml, element, attr) === 'true';
-
   if (args.with_master_data !== undefined) {
     xml = patchOpenTag(xml, 'masterDataProperties', { withMasterData: String(args.with_master_data) });
   }
-
-  const textArgs = [args.with_texts, args.short_text, args.medium_text, args.long_text, args.extra_long_text,
-    args.texts_language_dependent, args.texts_time_dependent];
-  if (textArgs.some((v) => v !== undefined)) {
-    const withTexts = args.with_texts ?? flag('textProperties', 'withTexts');
-    const lengths = {
-      shortTextAvailable: args.short_text ?? flag('textProperties', 'shortTextAvailable'),
-      mediumTextAvailable: args.medium_text ?? flag('textProperties', 'mediumTextAvailable'),
-      longTextAvailable: args.long_text ?? flag('textProperties', 'longTextAvailable'),
-    };
-    let extraLong = args.extra_long_text ?? flag('textProperties', 'longTextXLAvailable');
-    if (extraLong && !lengths.longTextAvailable) {
-      if (args.extra_long_text) {
-        throw new Error('extra_long_text needs the long text: pass long_text true as well.');
-      }
-      extraLong = false;
-      notes.push('The extra long text was switched off with the long text.');
-    }
-    const anyLength = lengths.shortTextAvailable || lengths.mediumTextAvailable || lengths.longTextAvailable;
-    if (!withTexts && [args.short_text, args.medium_text, args.long_text, args.extra_long_text,
-      args.texts_language_dependent, args.texts_time_dependent].some((v) => v === true)) {
-      throw new Error('The text settings need texts: pass with_texts true as well.');
-    }
-    if (withTexts && !anyLength) {
-      if ([args.short_text, args.medium_text, args.long_text].some((v) => v === false) && args.with_texts !== true) {
-        throw new Error('A characteristic with texts needs at least one text length (short_text, medium_text or long_text).');
-      }
-      lengths.shortTextAvailable = true;
-      notes.push('The short text was selected, since a characteristic with texts needs a text length.');
-    }
-    xml = patchOpenTag(xml, 'textProperties', {
-      withTexts: String(withTexts),
-      shortTextAvailable: String(withTexts && lengths.shortTextAvailable),
-      mediumTextAvailable: String(withTexts && lengths.mediumTextAvailable),
-      longTextAvailable: String(withTexts && lengths.longTextAvailable),
-      longTextXLAvailable: String(withTexts && extraLong),
-      languageDependentTextAvailable: withTexts ? bool(args.texts_language_dependent) : 'false',
-      timeDependentTextAvailable: withTexts ? bool(args.texts_time_dependent) : 'false',
-    });
-  }
-
-  const hierarchyArgs = [args.with_hierarchies, args.hierarchy_version_dependent, args.hierarchy_time_dependency,
-    args.hierarchy_intervals, args.hierarchy_reverse_sign];
-  if (hierarchyArgs.some((v) => v !== undefined)) {
-    const withHierarchies = args.with_hierarchies ?? flag('hierarchyProperties', 'withHierarchies');
-    if (!withHierarchies && (args.hierarchy_version_dependent || args.hierarchy_intervals || args.hierarchy_reverse_sign ||
-      (args.hierarchy_time_dependency !== undefined && args.hierarchy_time_dependency !== 'none'))) {
-      throw new Error('The hierarchy settings need hierarchies: pass with_hierarchies true as well.');
-    }
-    const timeDependency = args.hierarchy_time_dependency !== undefined
-      ? HIERARCHY_TIME_DEPENDENCY[args.hierarchy_time_dependency]
-      : undefined;
-    const structure = (timeDependency ?? openTagAttr(xml, 'hierarchyProperties', 'timeDependency')) === 'TIME_DEPENDENT_STRUCTURE';
-    xml = patchOpenTag(xml, 'hierarchyProperties', {
-      withHierarchies: String(withHierarchies),
-      versionDependent: withHierarchies ? bool(args.hierarchy_version_dependent) : 'false',
-      timeDependency: withHierarchies ? timeDependency : 'NONE',
-      invervalsPermitted: withHierarchies ? bool(args.hierarchy_intervals) : 'false',
-      reverseSignForNodes: withHierarchies ? bool(args.hierarchy_reverse_sign) : 'false',
-      // The temporal join exists for a time-dependent structure only.
-      temporalHierarchyJoin: !withHierarchies || !structure
-        ? (openTagAttr(xml, 'hierarchyProperties', 'temporalHierarchyJoin') !== undefined ? 'false' : undefined)
-        : undefined,
-    });
-  }
+  if (textArgsGiven(args)) xml = applyTextProperties(xml, args, notes);
+  if (hierarchyArgsGiven(args)) xml = applyHierarchyProperties(xml, args);
   return { xml, notes };
 }
 
@@ -926,6 +1037,526 @@ function notActivated(nameUpper: string, outcome: ActivationOutcome): string {
   });
 }
 
+/** The arguments that only a characteristic takes. */
+const CHARACTERISTIC_ONLY_ARGS: ReadonlyArray<keyof UpdateInfoObjectArgs> = [
+  'lower_case', 'attributes', 'with_master_data', 'with_texts', 'short_text', 'medium_text', 'long_text',
+  'extra_long_text', 'texts_language_dependent', 'texts_time_dependent', 'with_hierarchies',
+  'hierarchy_version_dependent', 'hierarchy_time_dependency', 'hierarchy_intervals', 'hierarchy_reverse_sign',
+  'usable_as_infoprovider',
+];
+
+/** "a, b apply" or "a applies". */
+const appliesTo = (names: readonly string[]): string => `${names.join(', ')} appl${names.length === 1 ? 'ies' : 'y'}`;
+
+const escapeAttribute = (text: string): string =>
+  text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+/** What every step of an update needs, and what it collects for the result. */
+interface UpdateContext {
+  args: UpdateInfoObjectArgs;
+  nameLower: string;
+  nameUpper: string;
+  lockHandle: string;
+  freshClient: BwClient;
+  timestamp: string | undefined;
+  replaceAttributes: boolean;
+  requested: AttributeDef[];
+  attributes: AttributeDef[];
+  notes: string[];
+  propertyChanges: string[];
+  addedDependencies: Array<{ attribute: string; needed_by: string; as: string }>;
+}
+
+type FactsReader = (name: string) => Promise<InfoObjectFacts>;
+
+function assertAttributeList(requested: AttributeDef[], nameUpper: string): void {
+  const seen = new Set<string>();
+  for (const attr of requested) {
+    if (attr.name === nameUpper) throw new Error(`InfoObject '${nameUpper}' cannot be its own attribute.`);
+    if (seen.has(attr.name)) throw new Error(`Attribute ${attr.name} is listed twice.`);
+    seen.add(attr.name);
+  }
+}
+
+/** Set a fixed unit or currency, in place of the one there is or in front of the unit reference. */
+function setFixedElement(xml: string, element: 'fixedUnit' | 'fixedCurrency', value: string): string {
+  if (xml.includes(`<${element}>`)) {
+    return xml.replace(new RegExp(`<${element}>[^<]*</${element}>`), `<${element}>${value}</${element}>`);
+  }
+  return xml.replace('<unitCurrencyInfoObjectRef', `<${element}>${value}</${element}><unitCurrencyInfoObjectRef`);
+}
+
+// ── KYF fast path: only patch fixedUnit / fixedCurrency / description ─────
+
+async function updateKeyFigure(c: UpdateContext, xml: string): Promise<string> {
+  const { args, nameUpper } = c;
+  const given = CHARACTERISTIC_ONLY_ARGS.filter((key) => args[key] !== undefined).map(String);
+  if (given.length > 0) {
+    throw new Error(`InfoObject '${nameUpper}' is a Key Figure — ${appliesTo(given)} to Characteristics (CHA) only.`);
+  }
+  if (args.description) {
+    xml = patchDescriptionInLogonLanguage(xml, args.description);
+  }
+  if (args.fixed_unit) xml = setFixedElement(xml, 'fixedUnit', args.fixed_unit.toUpperCase());
+  if (args.fixed_currency) xml = setFixedElement(xml, 'fixedCurrency', args.fixed_currency.toUpperCase());
+  if (args.unit_currency_infoobject) {
+    xml = setUnitCurrencyReference(xml, args.unit_currency_infoobject);
+  }
+  const characteristicProps: string[] = CHARACTERISTIC_PROPERTY_KEYS.filter((key) => args[key] !== undefined);
+  if (args.xxl_attributes !== undefined) characteristicProps.push('xxl_attributes');
+  if (characteristicProps.length > 0) {
+    throw new Error(`InfoObject '${nameUpper}' is a Key Figure — ${appliesTo(characteristicProps)} to Characteristics (CHA) only.`);
+  }
+  const keyFigure = applyKeyFigureProperties(xml, args);
+  const onlyAttribute = applyAttributeOnly(keyFigure.xml, args.attribute_only);
+  xml = onlyAttribute.xml;
+  keyFigure.changes.push(...onlyAttribute.changes);
+  await c.freshClient.put('iobj', c.nameLower, c.lockHandle, xml, c.timestamp, args.transport);
+  const outcome = await activateInfoObject(c.nameLower, c.lockHandle);
+  if (!outcome.ok) return notActivated(nameUpper, outcome);
+  return JSON.stringify({
+    success: true,
+    name: nameUpper,
+    message:
+      `InfoObject '${nameUpper}' (KYF) updated and activated` +
+      `${keyFigure.changes.length > 0 ? `: ${keyFigure.changes.join(', ')}` : ''}.`,
+    ...(keyFigure.changes.length > 0 ? { changed: keyFigure.changes } : {}),
+  });
+}
+
+// ── CHA: attributes ───────────────────────────────────────────────────────────
+
+interface ExistingAttributes {
+  /** Opening tag of each attribute, self-closed. */
+  elements: Map<string, string>;
+  parents: Map<string, string[]>;
+}
+
+/**
+ * The server serves a compounded attribute with its compounding parents as child elements.
+ * Those are derived and are not accepted back, so an attribute is kept as its opening tag
+ * only; the parents are remembered for the dependency rules.
+ */
+function existingAttributesOf(xml: string): ExistingAttributes {
+  const elements = new Map<string, string>();
+  const parents = new Map<string, string[]>();
+  for (const m of xml.matchAll(ATTRIBUTE_ELEMENT)) {
+    const open = m[0].match(/^<attributeN\b[^>]*>/)?.[0] ?? m[0];
+    const name = open.match(/\bname="([^"]+)"/)?.[1] ?? '';
+    elements.set(name, open.endsWith('/>') ? open : open.replace(/>$/, '/>'));
+    parents.set(name, [...m[0].matchAll(/<compoundParent\b[^>]*\bname="([^"]+)"/g)].map((p) => p[1].toUpperCase()));
+  }
+  return { elements, parents };
+}
+
+function assertMasterDataKept(c: UpdateContext, existingCount: number): void {
+  if (c.args.with_master_data !== false) return;
+  const remaining = c.replaceAttributes ? c.requested.length : existingCount;
+  if (remaining > 0) {
+    throw new Error(
+      `InfoObject '${c.nameUpper}' has ${remaining} attribute(s), which need master data. ` +
+      'Pass attributes: [] in the same call to remove them with the master data.',
+    );
+  }
+}
+
+/** Reads the active version of an InfoObject once per update. */
+function factsReader(freshClient: BwClient): FactsReader {
+  const facts = new Map<string, InfoObjectFacts>();
+  return async (name: string): Promise<InfoObjectFacts> => {
+    let f = facts.get(name);
+    if (!f) {
+      const got = await freshClient.get(`/sap/bw/modeling/iobj/${bwSeg(name.toLowerCase())}/a`, MEDIA_TYPES['iobj']);
+      f = parseInfoObjectFacts(name, got.body);
+      facts.set(name, f);
+    }
+    return f;
+  };
+}
+
+async function dependenciesOf(
+  attr: AttributeDef, existing: ExistingAttributes, readFacts: FactsReader, parentsOf: (name: string) => Promise<string[]>
+): Promise<Array<[string, string]>> {
+  const dependencies: Array<[string, string]> =
+    (await parentsOf(attr.name)).map((p) => [p, 'compounding parent'] as [string, string]);
+  if (!existing.elements.has(attr.name)) {
+    const f = await readFacts(attr.name);
+    if (f.objectType === 'KYF' && f.unitInfoObject) dependencies.push([f.unitInfoObject, 'unit or currency']);
+  }
+  return dependencies;
+}
+
+/** The modeling tools bring along what an attribute cannot stand without. */
+async function withDependencies(
+  c: UpdateContext, existing: ExistingAttributes, readFacts: FactsReader, parentsOf: (name: string) => Promise<string[]>
+): Promise<AttributeDef[]> {
+  const listed = new Set(c.requested.map((a) => a.name));
+  const complete: AttributeDef[] = [];
+  for (const attr of c.requested) {
+    for (const [dependency, as] of await dependenciesOf(attr, existing, readFacts, parentsOf)) {
+      if (listed.has(dependency) || dependency === c.nameUpper) continue;
+      // The compounding parent of a navigation attribute has to navigate as well.
+      complete.push({ name: dependency, type: as === 'compounding parent' && attr.type === 'NAV' ? 'NAV' : 'DIS' });
+      listed.add(dependency);
+      c.addedDependencies.push({ attribute: dependency, needed_by: attr.name, as });
+    }
+    complete.push(attr);
+  }
+  return complete;
+}
+
+async function assertNavigationParents(c: UpdateContext, parentsOf: (name: string) => Promise<string[]>): Promise<void> {
+  for (const attr of c.attributes.filter((a) => a.type === 'NAV')) {
+    const displayParents = (await parentsOf(attr.name)).filter((p) =>
+      p !== c.nameUpper && c.attributes.find((a) => a.name === p)?.type !== 'NAV');
+    if (displayParents.length > 0) {
+      throw new Error(
+        `${attr.name} is compounded to ${displayParents.join(', ')}: a navigation attribute needs its compounding ` +
+        `parent as navigation attribute too. List ${displayParents.join(', ')} with type "NAV" as well.`,
+      );
+    }
+  }
+}
+
+function assertNavigable(name: string, f: InfoObjectFacts): void {
+  if (f.objectType !== 'CHA' && f.objectType !== 'TIM') {
+    throw new Error(
+      `${name} cannot be a navigation attribute: it is a ${f.objectType} InfoObject, and only ` +
+      'characteristics and time characteristics navigate. Use type "DIS".',
+    );
+  }
+  if (f.attributeOnly) {
+    throw new Error(
+      `${name} cannot be a navigation attribute: the InfoObject is defined as attribute only. Use type "DIS".`,
+    );
+  }
+}
+
+function assertAttributeSettings(attr: AttributeDef): void {
+  const navigationOnly = [
+    ['navigation_description', attr.navigationDescription],
+    ['navigation_short_description', attr.navigationShortDescription],
+    ['authorization_relevant', attr.authorizationRelevant],
+  ].filter(([, value]) => value !== undefined).map(([key]) => key as string);
+  if (attr.type !== 'NAV' && navigationOnly.length > 0) {
+    throw new Error(`${attr.name} is a display attribute — ${appliesTo(navigationOnly)} to navigation attributes (type "NAV") only.`);
+  }
+  if ((attr.navigationShortDescription?.length ?? 0) > 20) {
+    throw new Error(`The short description of navigation attribute ${attr.name} can have 20 characters, not ${attr.navigationShortDescription?.length}.`);
+  }
+  if (attr.f4HelpOrder !== undefined && (!Number.isInteger(attr.f4HelpOrder) || attr.f4HelpOrder < 0 || attr.f4HelpOrder > 99)) {
+    throw new Error(`f4_help_order of ${attr.name} is a whole number from 0 to 99.`);
+  }
+}
+
+/** An own description replaces the text of the characteristic, as the editor's switch does. */
+function useOriginalTextOf(attr: AttributeDef): boolean | undefined {
+  const ownText = attr.navigationDescription !== undefined || attr.navigationShortDescription !== undefined;
+  const useOriginalText = attr.useTextOfOriginalCharacteristic ?? (ownText ? false : undefined);
+  if (ownText && useOriginalText === true) {
+    throw new Error(`${attr.name}: a navigation description of its own does not go with use_text_of_original_characteristic true.`);
+  }
+  return useOriginalText;
+}
+
+const definedOr = <T>(value: T | undefined, map: (v: T) => string): string | undefined =>
+  value === undefined ? undefined : map(value);
+
+function attributeDetail(attr: AttributeDef): Array<[string, string | undefined]> {
+  return [
+    ['navigationAttributeDescription', definedOr(attr.navigationDescription, escapeAttribute)],
+    ['navigationAttributeShortDescription', definedOr(attr.navigationShortDescription, escapeAttribute)],
+    ['shortDescriptionSet', definedOr(attr.navigationShortDescription, () => 'true')],
+    ['authorizationRelevant', definedOr(attr.authorizationRelevant, String)],
+    ['f4HelpOrder', definedOr(attr.f4HelpOrder, String)],
+  ];
+}
+
+/** Set an attribute on an attribute element; undefined leaves it as it is. */
+function setAttributeValue(element: string, key: string, value: string | boolean | undefined): string {
+  if (value === undefined) return element;
+  const existing = new RegExp(`\\b${key}="[^"]*"`);
+  return existing.test(element)
+    ? element.replace(existing, `${key}="${value}"`)
+    : element.replace(/^<attributeN\b/, `<attributeN ${key}="${value}"`);
+}
+
+/** An attribute that stays with the same type: kept as served, with only the properties named changed. */
+function patchExistingAttribute(
+  existing: string, attr: AttributeDef, useOriginalText: boolean | undefined, detail: Array<[string, string | undefined]>
+): string {
+  const overridden =
+    attr.displayInQuery !== undefined ||
+    useOriginalText !== undefined ||
+    attr.timeDependent !== undefined ||
+    detail.some(([, value]) => value !== undefined);
+  let patched = existing.replace(/\bref="[^"]*"/, `ref="${bwEscapeName(attr.name)}.iobj#//"`);
+  if (!overridden) return patched;
+  // Same attribute, same type: only the properties named change.
+  patched = setAttributeValue(patched, 'timeDependent', attr.timeDependent);
+  patched = setAttributeValue(patched, 'displayInQuery', attr.displayInQuery);
+  if (attr.type === 'NAV') patched = setAttributeValue(patched, 'useTextOfOriginalCharacteristic', useOriginalText);
+  for (const [key, value] of detail) {
+    patched = setAttributeValue(patched, key, value);
+  }
+  return patched;
+}
+
+function newAttributeElement(
+  attr: AttributeDef, f: InfoObjectFacts, useOriginalText: boolean | undefined, detail: Array<[string, string | undefined]>
+): string {
+  const propsOfAttr = parseInfoObjectProps(f.xml);
+  const esc = (s: string) => s.replace(/"/g, '&quot;');
+  const description = f.xml.match(/<longDescription>([^<]+)<\/longDescription>/)?.[1] ?? propsOfAttr.label;
+  const lengthAttr = /<length>[^<]+<\/length>/.test(f.xml) ? ` length="${propsOfAttr.length}"` : '';
+  return `<attributeN` +
+    ` description="${esc(description)}"` +
+    ` infoObjectType="${f.objectType}"` +
+    ` name="${attr.name}"` +
+    ` ref="../../${bwEscapeName(attr.name.toLowerCase())}/a/model.iobj#//"` +
+    ` shortDescription="${esc(propsOfAttr.label)}"` +
+    ` dataType="${propsOfAttr.dataType}"` +
+    ` displayInQuery="${attr.displayInQuery ?? true}"` +
+    ` f4HelpOrder="${attr.f4HelpOrder ?? 0}"` +
+    detail.filter(([key, value]) => key !== 'f4HelpOrder' && value !== undefined).map(([key, value]) => ` ${key}="${value}"`).join('') +
+    ` hasAttributes="false"` +
+    lengthAttr +
+    ` partOfIndex="false"` +
+    ` sidKeyFigure="false"` +
+    (attr.timeDependent ? ` timeDependent="true"` : '') +
+    ` type="${attr.type}"` +
+    ` useTextOfOriginalCharacteristic="${useOriginalText ?? true}"/>`;
+}
+
+async function attributeElement(attr: AttributeDef, existing: string | undefined, readFacts: FactsReader): Promise<string> {
+  const existingType = existing?.match(/\btype="([^"]+)"/)?.[1] ?? (existing ? 'DIS' : undefined);
+  if (attr.type === 'NAV' && existingType !== 'NAV') {
+    assertNavigable(attr.name, await readFacts(attr.name));
+  }
+  assertAttributeSettings(attr);
+  const useOriginalText = useOriginalTextOf(attr);
+  const detail = attributeDetail(attr);
+  if (existing && existingType === attr.type) {
+    return patchExistingAttribute(existing, attr, useOriginalText, detail);
+  }
+  return newAttributeElement(attr, await readFacts(attr.name), useOriginalText, detail);
+}
+
+/**
+ * Step 6: The server keeps one hanaAttributeMapping type="02" block per attribute and
+ * adds the blocks of new attributes itself on activation, as BWMT relies on. A single
+ * block listing several attributes, as this tool used to write, fails the save; only
+ * the blocks of dropped attributes are removed here.
+ */
+function dropMappingsOfRemovedAttributes(xml: string, attributes: AttributeDef[]): string {
+  const kept = new Set(attributes.map((a) => a.name));
+  return xml.replace(/\s*<hanaAttributeMapping type="02">([\s\S]*?)<\/hanaAttributeMapping>/g, (block, body: string) => {
+    const name = body.match(/<sourceField\b[^>]*\bname="([^"]+)"/)?.[1];
+    return name && kept.has(name) ? block : '';
+  });
+}
+
+/** Step 4: Build the attribute elements and put them in place of the served ones. */
+async function replaceAttributeList(
+  c: UpdateContext, xml: string, own: InfoObjectFacts, existing: ExistingAttributes, withMasterDataNow: boolean
+): Promise<string> {
+  const changesList =
+    c.requested.length !== existing.elements.size || c.requested.some((a) => !existing.elements.has(a.name));
+  if (own.referencedInfoObject && changesList) {
+    throw new Error(
+      `InfoObject '${c.nameUpper}' references ${own.referencedInfoObject} and takes its attributes from there; ` +
+      'attributes cannot be added or removed here. Change them on the referenced InfoObject.',
+    );
+  }
+
+  const readFacts = factsReader(c.freshClient);
+  const parentsOf = async (name: string): Promise<string[]> =>
+    existing.parents.get(name) ?? (await readFacts(name)).compoundParents;
+  c.attributes = await withDependencies(c, existing, readFacts, parentsOf);
+  await assertNavigationParents(c, parentsOf);
+
+  const attrXmlParts: string[] = [];
+  for (const attr of c.attributes) {
+    attrXmlParts.push(await attributeElement(attr, existing.elements.get(attr.name), readFacts));
+  }
+
+  if (c.attributes.length > 0 && c.args.with_master_data === undefined && !withMasterDataNow) {
+    xml = patchOpenTag(xml, 'masterDataProperties', { withMasterData: 'true' });
+    c.notes.push('Master data was switched on, since attributes need it.');
+  }
+
+  // Step 5: Remove all existing attribute elements
+  xml = xml.replace(new RegExp(`\\s*${ATTRIBUTE_ELEMENT.source}`, 'g'), '');
+
+  xml = dropMappingsOfRemovedAttributes(xml, c.attributes);
+
+  // Step 7: Insert new attributeN elements before <runtimeProperties
+  if (attrXmlParts.length > 0) {
+    const attrBlock = attrXmlParts.join('\n') + '\n';
+    xml = xml.replace(/(<runtimeProperties)/, attrBlock + '$1');
+  }
+  return xml;
+}
+
+// ── CHA: general settings and compounding ────────────────────────────────────
+
+function applyGeneralCharacteristicChanges(c: UpdateContext, xml: string): string {
+  const { args } = c;
+  if (args.lower_case !== undefined) {
+    xml = setLowerCase(xml, args.lower_case);
+  }
+  const general = applyCharacteristicGeneralProperties(xml, args);
+  const onlyAttribute = applyAttributeOnly(general.xml, args.attribute_only);
+  const asProvider = applyInfoProvider(onlyAttribute.xml, args.usable_as_infoprovider);
+  const xxl = applyXxlAttributes(asProvider.xml, args.xxl_attributes);
+  c.propertyChanges.push(...general.changes, ...onlyAttribute.changes, ...asProvider.changes, ...xxl.changes);
+  return xxl.xml;
+}
+
+async function checkedCompoundParentElement(freshClient: BwClient, parent: string): Promise<string> {
+  const got = await freshClient.get(`/sap/bw/modeling/iobj/${bwSeg(parent.toLowerCase())}/a`, MEDIA_TYPES['iobj']);
+  const type = got.body.match(/<infoObjectType>([^<]+)<\/infoObjectType>/)?.[1] ?? '';
+  if (type !== 'CHA' && type !== 'TIM' && type !== 'UNI') {
+    throw new Error(`${parent} cannot be a compounding parent: it is a ${type || 'unknown'} InfoObject, not a characteristic.`);
+  }
+  if (/<iobj:infoObject\b[^>]*\sattributeOnly="true"/.test(got.body)) {
+    throw new Error(`${parent} cannot be a compounding parent: the InfoObject is defined as attribute only.`);
+  }
+  const props = parseInfoObjectProps(got.body);
+  const text = (got.body.match(/<longDescription>([^<]+)<\/longDescription>/)?.[1] ?? props.label).replace(/"/g, '&quot;');
+  return `<compoundParent description="${text}" infoObjectType="${type}" name="${parent}" ` +
+    `ref="../../${bwEscapeName(parent.toLowerCase())}/a/model.iobj#//" dataType="${props.dataType}" length="${props.length}">` +
+    `<referencedCharacteristic xsi:type="iobj:ReferencedInfoObject" description=""/></compoundParent>`;
+}
+
+/** Replaces the compounding parents of the InfoObject when the list differs from the served one. */
+async function applyCompounding(c: UpdateContext, xml: string, compound: string[]): Promise<string> {
+  const parents = compound.map((p) => p.trim().toUpperCase()).filter(Boolean);
+  if (parents.includes(c.nameUpper)) throw new Error(`InfoObject '${c.nameUpper}' cannot be compounded to itself.`);
+  const twice = parents.find((p, i) => parents.indexOf(p) !== i);
+  if (twice) throw new Error(`Compounding parent ${twice} is listed twice.`);
+  // The compounding parents of the InfoObject itself are the ones outside its attributes;
+  // a compounded attribute carries its own parents as child elements.
+  const attributeRanges = [...xml.matchAll(new RegExp(ATTRIBUTE_ELEMENT.source, 'g'))].map((m) => [m.index ?? 0, (m.index ?? 0) + m[0].length]);
+  const own = [...xml.matchAll(/<compoundParent\b(?:[^>\/]|\/(?!>))*(?:\/>|>[\s\S]*?<\/compoundParent>)/g)]
+    .filter((m) => !attributeRanges.some(([from, to]) => (m.index ?? 0) >= from && (m.index ?? 0) < to));
+  const now = own.map((m) => m[0].match(/\bname="([^"]+)"/)?.[1]?.toUpperCase() ?? '');
+  if (now.length === parents.length && now.every((p, i) => p === parents[i])) return xml;
+  const elements: string[] = [];
+  for (const parent of parents) {
+    elements.push(await checkedCompoundParentElement(c.freshClient, parent));
+  }
+  for (const m of [...own].reverse()) xml = xml.slice(0, m.index ?? 0) + xml.slice((m.index ?? 0) + m[0].length);
+  const point = ['<attributeN', '<externalSAPHANAView', '<runtimeProperties', '<sidTable', '</iobj:infoObject>'].find((p) => xml.includes(p));
+  if (!point) throw new Error('Could not find the place of the compounding in the InfoObject document.');
+  xml = xml.replace(point, elements.join('') + point);
+  c.propertyChanges.push(parents.length > 0 ? `compounded to ${parents.join(', ')}` : 'compounding removed');
+  return xml;
+}
+
+// ── CHA: activation and result ───────────────────────────────────────────────
+
+/** Step 9: Activate — another fresh session (mirrors TRFN pattern) */
+async function activateUpdated(c: UpdateContext): Promise<ActivationOutcome> {
+  let outcome = await activateInfoObject(c.nameLower, c.lockHandle);
+  // A changed compounding rebuilds the master data tables. Together with other table changes
+  // the first activation can stop at a field the rebuild has not created yet, and the next
+  // one goes through, so it is tried once more before the failure is reported.
+  if (!outcome.ok && c.propertyChanges.some((change) => change.startsWith('compound'))) {
+    outcome = await activateInfoObject(c.nameLower, c.lockHandle);
+    if (outcome.ok) c.notes.push('The activation took two runs, as BW rebuilt the master data tables for the new compounding.');
+  }
+  return outcome;
+}
+
+/** BW derives the output length for some data types, so the stored one is reported. */
+async function noteStoredOutputLength(c: UpdateContext): Promise<void> {
+  if (c.args.output_length === undefined) return;
+  const active = await createClientFromEnv().get(`/sap/bw/modeling/iobj/${bwSeg(c.nameLower)}/a`, MEDIA_TYPES['iobj']);
+  const stored = active.body.match(/<iobj:infoObject\b[^>]*\soutputLength="(\d+)"/)?.[1];
+  if (stored !== undefined && stored !== String(c.args.output_length)) {
+    c.notes.push(`BW set the output length to ${stored}, not ${c.args.output_length}: it derives it from the data type and the length.`);
+  }
+}
+
+function updateChanges(c: UpdateContext): string[] {
+  const { args } = c;
+  const changes: string[] = [];
+  if (c.replaceAttributes) changes.push(`${c.attributes.length} attribute(s)`);
+  if (args.lower_case !== undefined) changes.push(`lowerCase=${args.lower_case}`);
+  if (args.description) changes.push('description');
+  changes.push(...c.propertyChanges);
+  if (args.with_master_data !== undefined) changes.push(`master data ${args.with_master_data ? 'on' : 'off'}`);
+  if (textArgsGiven(args)) changes.push('text properties');
+  if (hierarchyArgsGiven(args)) changes.push('hierarchy properties');
+  return changes;
+}
+
+function characteristicUpdatedResult(c: UpdateContext): string {
+  const { args, nameUpper, notes } = c;
+  const changes = updateChanges(c);
+  const result: Record<string, unknown> = { success: true, name: nameUpper };
+  if (c.replaceAttributes) {
+    result['attributeCount'] = c.attributes.length;
+    result['attributes'] = c.attributes.map((a) => ({ name: a.name, type: a.type }));
+  }
+  if (c.addedDependencies.length > 0) {
+    result['added_dependencies'] = c.addedDependencies;
+    notes.push(
+      'Also added as attributes: ' +
+      c.addedDependencies.map((d) => `${d.attribute} (${d.as} of ${d.needed_by})`).join(', ') + '.',
+    );
+  }
+  if (args.lower_case !== undefined) result['lowerCase'] = args.lower_case;
+  result['message'] =
+    `InfoObject '${nameUpper}' updated and activated` +
+    (changes.length > 0 ? ` (${changes.join(', ')}).` : '.') +
+    (notes.length > 0 ? ` ${notes.join(' ')}` : '');
+
+  return JSON.stringify(result);
+}
+
+async function updateCharacteristic(c: UpdateContext, xml: string): Promise<string> {
+  const { args, nameUpper } = c;
+  const keyFigureOnly = KEY_FIGURE_PROPERTY_KEYS.filter((key) => key !== 'data_type' && args[key] !== undefined);
+  if (keyFigureOnly.length > 0) {
+    throw new Error(`InfoObject '${nameUpper}' is not a Key Figure — ${appliesTo(keyFigureOnly)} to Key Figures (KYF) only.`);
+  }
+
+  const own = parseInfoObjectFacts(nameUpper, xml);
+  const existing = existingAttributesOf(xml);
+
+  // Step 3: Master data, texts, hierarchies
+  const withMasterDataNow = openTagAttr(xml, 'masterDataProperties', 'withMasterData') === 'true';
+  assertMasterDataKept(c, existing.elements.size);
+  const props = applyCharacteristicProperties(xml, args);
+  xml = props.xml;
+  c.notes.push(...props.notes);
+
+  if (c.replaceAttributes) {
+    xml = await replaceAttributeList(c, xml, own, existing, withMasterDataNow);
+  }
+
+  xml = applyGeneralCharacteristicChanges(c, xml);
+  if (args.compound_infoobjects !== undefined) {
+    xml = await applyCompounding(c, xml, args.compound_infoobjects);
+  }
+
+  // Patch description if provided
+  if (args.description) {
+    xml = patchDescriptionInLogonLanguage(xml, args.description);
+  }
+
+  // Step 8: PUT full XML — same fresh session as GET
+  await c.freshClient.put('iobj', c.nameLower, c.lockHandle, xml, c.timestamp, args.transport);
+
+  const outcome = await activateUpdated(c);
+  if (!outcome.ok) return notActivated(nameUpper, outcome);
+
+  await noteStoredOutputLength(c);
+  return characteristicUpdatedResult(c);
+}
+
 /**
  * bw_update_infoobject — change a characteristic (attributes, master data, texts, hierarchies,
  * description, lower case) or a key figure (unit, currency, description), then activate.
@@ -954,419 +1585,30 @@ export async function bwUpdateInfoObject(
   // other property (description, lower_case) would silently drop every attribute.
   const replaceAttributes = args.attributes !== undefined;
   const requested = (args.attributes ?? []).map((a) => ({ ...a, name: a.name.trim().toUpperCase() }));
-  const characteristicOnly: Array<[keyof UpdateInfoObjectArgs, string]> = [
-    ['lower_case', 'lower_case'], ['attributes', 'attributes'], ['with_master_data', 'with_master_data'],
-    ['with_texts', 'with_texts'], ['short_text', 'short_text'], ['medium_text', 'medium_text'], ['long_text', 'long_text'],
-    ['extra_long_text', 'extra_long_text'], ['texts_language_dependent', 'texts_language_dependent'],
-    ['texts_time_dependent', 'texts_time_dependent'], ['with_hierarchies', 'with_hierarchies'],
-    ['hierarchy_version_dependent', 'hierarchy_version_dependent'], ['hierarchy_time_dependency', 'hierarchy_time_dependency'],
-    ['hierarchy_intervals', 'hierarchy_intervals'], ['hierarchy_reverse_sign', 'hierarchy_reverse_sign'],
-    ['usable_as_infoprovider', 'usable_as_infoprovider'],
-  ];
 
-  if (replaceAttributes) {
-    const seen = new Set<string>();
-    for (const attr of requested) {
-      if (attr.name === nameUpper) throw new Error(`InfoObject '${nameUpper}' cannot be its own attribute.`);
-      if (seen.has(attr.name)) throw new Error(`Attribute ${attr.name} is listed twice.`);
-      seen.add(attr.name);
-    }
-  }
+  if (replaceAttributes) assertAttributeList(requested, nameUpper);
 
   // Step 1: Lock with the original client (holds the lock session)
   const lockHandle = await client.lock('iobj', nameLower, undefined, 'stateful_enqueue');
-  const notes: string[] = [];
-  const propertyChanges: string[] = [];
-  const addedDependencies: Array<{ attribute: string; needed_by: string; as: string }> = [];
-  let attributes: AttributeDef[] = requested;
 
   try {
     // Step 2: GET current XML — fresh session to avoid SAP session state pollution
     const freshClient = createClientFromEnv();
     const getResult = await freshClient.get(`/sap/bw/modeling/iobj/${bwSeg(nameLower)}/m`, MEDIA_TYPES['iobj']);
-    const timestamp = getResult.headers['timestamp'] ?? getResult.headers['TIMESTAMP'];
-    let xml = getResult.body;
+    const c: UpdateContext = {
+      args, nameLower, nameUpper, lockHandle, freshClient,
+      timestamp: getResult.headers['timestamp'] ?? getResult.headers['TIMESTAMP'],
+      replaceAttributes, requested, attributes: requested, notes: [], propertyChanges: [], addedDependencies: [],
+    };
 
-    // ── KYF fast path: only patch fixedUnit / fixedCurrency / description ─────
-    const isKyf = /<infoObjectType>KYF<\/infoObjectType>/.test(xml);
+    const isKyf = /<infoObjectType>KYF<\/infoObjectType>/.test(getResult.body);
     validateUnitCurrencyArgs(args, isKyf);
-    if (isKyf) {
-      const given = characteristicOnly.filter(([key]) => args[key] !== undefined).map(([, param]) => param);
-      if (given.length > 0) {
-        throw new Error(`InfoObject '${nameUpper}' is a Key Figure — ${given.join(', ')} appl${given.length === 1 ? 'ies' : 'y'} to Characteristics (CHA) only.`);
-      }
-      if (args.description) {
-        xml = patchDescriptionInLogonLanguage(xml, args.description);
-      }
-      if (args.fixed_unit) {
-        const unit = args.fixed_unit.toUpperCase();
-        if (/<fixedUnit>/.test(xml)) {
-          xml = xml.replace(/<fixedUnit>[^<]*<\/fixedUnit>/, `<fixedUnit>${unit}</fixedUnit>`);
-        } else {
-          xml = xml.replace('<unitCurrencyInfoObjectRef', `<fixedUnit>${unit}</fixedUnit><unitCurrencyInfoObjectRef`);
-        }
-      }
-      if (args.fixed_currency) {
-        const cur = args.fixed_currency.toUpperCase();
-        if (/<fixedCurrency>/.test(xml)) {
-          xml = xml.replace(/<fixedCurrency>[^<]*<\/fixedCurrency>/, `<fixedCurrency>${cur}</fixedCurrency>`);
-        } else {
-          xml = xml.replace('<unitCurrencyInfoObjectRef', `<fixedCurrency>${cur}</fixedCurrency><unitCurrencyInfoObjectRef`);
-        }
-      }
-      if (args.unit_currency_infoobject) {
-        xml = setUnitCurrencyReference(xml, args.unit_currency_infoobject);
-      }
-      const characteristicProps: string[] = CHARACTERISTIC_PROPERTY_KEYS.filter((key) => args[key] !== undefined);
-      if (args.xxl_attributes !== undefined) characteristicProps.push('xxl_attributes');
-      if (characteristicProps.length > 0) {
-        throw new Error(`InfoObject '${nameUpper}' is a Key Figure — ${characteristicProps.join(', ')} appl${characteristicProps.length === 1 ? 'ies' : 'y'} to Characteristics (CHA) only.`);
-      }
-      const keyFigure = applyKeyFigureProperties(xml, args);
-      const onlyAttribute = applyAttributeOnly(keyFigure.xml, args.attribute_only);
-      xml = onlyAttribute.xml;
-      keyFigure.changes.push(...onlyAttribute.changes);
-      await freshClient.put('iobj', nameLower, lockHandle, xml, timestamp, args.transport);
-      const outcome = await activateInfoObject(nameLower, lockHandle);
-      if (!outcome.ok) return notActivated(nameUpper, outcome);
-      return JSON.stringify({
-        success: true,
-        name: nameUpper,
-        message:
-          `InfoObject '${nameUpper}' (KYF) updated and activated` +
-          `${keyFigure.changes.length > 0 ? `: ${keyFigure.changes.join(', ')}` : ''}.`,
-        ...(keyFigure.changes.length > 0 ? { changed: keyFigure.changes } : {}),
-      });
-    }
-
-    const keyFigureOnly = KEY_FIGURE_PROPERTY_KEYS.filter((key) => key !== 'data_type' && args[key] !== undefined);
-    if (keyFigureOnly.length > 0) {
-      throw new Error(`InfoObject '${nameUpper}' is not a Key Figure — ${keyFigureOnly.join(', ')} appl${keyFigureOnly.length === 1 ? 'ies' : 'y'} to Key Figures (KYF) only.`);
-    }
-
-    const own = parseInfoObjectFacts(nameUpper, xml);
-    // The server serves a compounded attribute with its compounding parents as child elements.
-    // Those are derived and are not accepted back, so an attribute is kept as its opening tag
-    // only; the parents are remembered for the dependency rules below.
-    const existingAttributes = new Map<string, string>();
-    const existingParents = new Map<string, string[]>();
-    for (const m of xml.matchAll(ATTRIBUTE_ELEMENT)) {
-      const open = m[0].match(/^<attributeN\b[^>]*>/)?.[0] ?? m[0];
-      const name = open.match(/\bname="([^"]+)"/)?.[1] ?? '';
-      existingAttributes.set(name, open.endsWith('/>') ? open : open.replace(/>$/, '/>'));
-      existingParents.set(name, [...m[0].matchAll(/<compoundParent\b[^>]*\bname="([^"]+)"/g)].map((p) => p[1].toUpperCase()));
-    }
-
-    // Step 3: Master data, texts, hierarchies
-    const withMasterDataNow = openTagAttr(xml, 'masterDataProperties', 'withMasterData') === 'true';
-    if (args.with_master_data === false) {
-      const remaining = replaceAttributes ? requested.length : existingAttributes.size;
-      if (remaining > 0) {
-        throw new Error(
-          `InfoObject '${nameUpper}' has ${remaining} attribute(s), which need master data. ` +
-          'Pass attributes: [] in the same call to remove them with the master data.',
-        );
-      }
-    }
-    const props = applyCharacteristicProperties(xml, args);
-    xml = props.xml;
-    notes.push(...props.notes);
-
-    // Step 4: Build the attribute elements.
-    const attrXmlParts: string[] = [];
-    if (replaceAttributes) {
-      const changesList =
-        requested.length !== existingAttributes.size || requested.some((a) => !existingAttributes.has(a.name));
-      if (own.referencedInfoObject && changesList) {
-        throw new Error(
-          `InfoObject '${nameUpper}' references ${own.referencedInfoObject} and takes its attributes from there; ` +
-          'attributes cannot be added or removed here. Change them on the referenced InfoObject.',
-        );
-      }
-
-      // The modeling tools bring along what an attribute cannot stand without.
-      const facts = new Map<string, InfoObjectFacts>();
-      const readFacts = async (name: string): Promise<InfoObjectFacts> => {
-        let f = facts.get(name);
-        if (!f) {
-          const got = await freshClient.get(`/sap/bw/modeling/iobj/${bwSeg(name.toLowerCase())}/a`, MEDIA_TYPES['iobj']);
-          f = parseInfoObjectFacts(name, got.body);
-          facts.set(name, f);
-        }
-        return f;
-      };
-      const listed = new Set(requested.map((a) => a.name));
-      const complete: AttributeDef[] = [];
-      const parentsOf = async (name: string): Promise<string[]> =>
-        existingParents.get(name) ?? (await readFacts(name)).compoundParents;
-      for (const attr of requested) {
-        const dependencies: Array<[string, string]> =
-          (await parentsOf(attr.name)).map((p) => [p, 'compounding parent'] as [string, string]);
-        if (!existingAttributes.has(attr.name)) {
-          const f = await readFacts(attr.name);
-          if (f.objectType === 'KYF' && f.unitInfoObject) dependencies.push([f.unitInfoObject, 'unit or currency']);
-        }
-        for (const [dependency, as] of dependencies) {
-          if (listed.has(dependency) || dependency === nameUpper) continue;
-          // The compounding parent of a navigation attribute has to navigate as well.
-          complete.push({ name: dependency, type: as === 'compounding parent' && attr.type === 'NAV' ? 'NAV' : 'DIS' });
-          listed.add(dependency);
-          addedDependencies.push({ attribute: dependency, needed_by: attr.name, as });
-        }
-        complete.push(attr);
-      }
-      attributes = complete;
-      for (const attr of attributes.filter((a) => a.type === 'NAV')) {
-        const displayParents = (await parentsOf(attr.name)).filter((p) =>
-          p !== nameUpper && attributes.find((a) => a.name === p)?.type !== 'NAV');
-        if (displayParents.length > 0) {
-          throw new Error(
-            `${attr.name} is compounded to ${displayParents.join(', ')}: a navigation attribute needs its compounding ` +
-            `parent as navigation attribute too. List ${displayParents.join(', ')} with type "NAV" as well.`,
-          );
-        }
-      }
-
-      for (const attr of attributes) {
-        const attrLower = attr.name.toLowerCase();
-        const existing = existingAttributes.get(attr.name);
-        const existingType = existing?.match(/\btype="([^"]+)"/)?.[1] ?? (existing ? 'DIS' : undefined);
-
-        if (attr.type === 'NAV' && existingType !== 'NAV') {
-          const f = await readFacts(attr.name);
-          if (f.objectType !== 'CHA' && f.objectType !== 'TIM') {
-            throw new Error(
-              `${attr.name} cannot be a navigation attribute: it is a ${f.objectType} InfoObject, and only ` +
-              'characteristics and time characteristics navigate. Use type "DIS".',
-            );
-          }
-          if (f.attributeOnly) {
-            throw new Error(
-              `${attr.name} cannot be a navigation attribute: the InfoObject is defined as attribute only. Use type "DIS".`,
-            );
-          }
-        }
-
-        const navigationOnly = [
-          ['navigation_description', attr.navigationDescription],
-          ['navigation_short_description', attr.navigationShortDescription],
-          ['authorization_relevant', attr.authorizationRelevant],
-        ].filter(([, value]) => value !== undefined).map(([key]) => key as string);
-        if (attr.type !== 'NAV' && navigationOnly.length > 0) {
-          throw new Error(`${attr.name} is a display attribute — ${navigationOnly.join(', ')} appl${navigationOnly.length === 1 ? 'ies' : 'y'} to navigation attributes (type "NAV") only.`);
-        }
-        if ((attr.navigationShortDescription?.length ?? 0) > 20) {
-          throw new Error(`The short description of navigation attribute ${attr.name} can have 20 characters, not ${attr.navigationShortDescription?.length}.`);
-        }
-        if (attr.f4HelpOrder !== undefined && (!Number.isInteger(attr.f4HelpOrder) || attr.f4HelpOrder < 0 || attr.f4HelpOrder > 99)) {
-          throw new Error(`f4_help_order of ${attr.name} is a whole number from 0 to 99.`);
-        }
-        // An own description replaces the text of the characteristic, as the editor's switch does.
-        const ownText = attr.navigationDescription !== undefined || attr.navigationShortDescription !== undefined;
-        const useOriginalText = attr.useTextOfOriginalCharacteristic ?? (ownText ? false : undefined);
-        if (ownText && useOriginalText === true) {
-          throw new Error(`${attr.name}: a navigation description of its own does not go with use_text_of_original_characteristic true.`);
-        }
-        const escAttr = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-        const detail: Array<[string, string | undefined]> = [
-          ['navigationAttributeDescription', attr.navigationDescription === undefined ? undefined : escAttr(attr.navigationDescription)],
-          ['navigationAttributeShortDescription', attr.navigationShortDescription === undefined ? undefined : escAttr(attr.navigationShortDescription)],
-          ['shortDescriptionSet', attr.navigationShortDescription === undefined ? undefined : 'true'],
-          ['authorizationRelevant', attr.authorizationRelevant === undefined ? undefined : String(attr.authorizationRelevant)],
-          ['f4HelpOrder', attr.f4HelpOrder === undefined ? undefined : String(attr.f4HelpOrder)],
-        ];
-        const overridden =
-          attr.displayInQuery !== undefined ||
-          useOriginalText !== undefined ||
-          attr.timeDependent !== undefined ||
-          detail.some(([, value]) => value !== undefined);
-        if (existing && existingType === attr.type && !overridden) {
-          attrXmlParts.push(existing.replace(/\bref="[^"]*"/, `ref="${bwEscapeName(attr.name)}.iobj#//"`));
-          continue;
-        }
-        if (existing && existingType === attr.type) {
-          // Same attribute, same type: only the properties named change.
-          let patched = existing.replace(/\bref="[^"]*"/, `ref="${bwEscapeName(attr.name)}.iobj#//"`);
-          const set = (key: string, value: boolean | undefined) => {
-            if (value === undefined) return;
-            patched = new RegExp(`\\b${key}="[^"]*"`).test(patched)
-              ? patched.replace(new RegExp(`\\b${key}="[^"]*"`), `${key}="${value}"`)
-              : patched.replace(/^<attributeN\b/, `<attributeN ${key}="${value}"`);
-          };
-          set('timeDependent', attr.timeDependent);
-          set('displayInQuery', attr.displayInQuery);
-          if (attr.type === 'NAV') set('useTextOfOriginalCharacteristic', useOriginalText);
-          for (const [key, value] of detail) {
-            if (value === undefined) continue;
-            patched = new RegExp(`\\b${key}="[^"]*"`).test(patched)
-              ? patched.replace(new RegExp(`\\b${key}="[^"]*"`), `${key}="${value}"`)
-              : patched.replace(/^<attributeN\b/, `<attributeN ${key}="${value}"`);
-          }
-          attrXmlParts.push(patched);
-          continue;
-        }
-
-        const f = await readFacts(attr.name);
-        const propsOfAttr = parseInfoObjectProps(f.xml);
-        const esc = (s: string) => s.replace(/"/g, '&quot;');
-        const description = f.xml.match(/<longDescription>([^<]+)<\/longDescription>/)?.[1] ?? propsOfAttr.label;
-        const lengthAttr = /<length>[^<]+<\/length>/.test(f.xml) ? ` length="${propsOfAttr.length}"` : '';
-        attrXmlParts.push(
-          `<attributeN` +
-          ` description="${esc(description)}"` +
-          ` infoObjectType="${f.objectType}"` +
-          ` name="${attr.name}"` +
-          ` ref="../../${bwEscapeName(attrLower)}/a/model.iobj#//"` +
-          ` shortDescription="${esc(propsOfAttr.label)}"` +
-          ` dataType="${propsOfAttr.dataType}"` +
-          ` displayInQuery="${attr.displayInQuery ?? true}"` +
-          ` f4HelpOrder="${attr.f4HelpOrder ?? 0}"` +
-          detail.filter(([key, value]) => key !== 'f4HelpOrder' && value !== undefined).map(([key, value]) => ` ${key}="${value}"`).join('') +
-          ` hasAttributes="false"` +
-          lengthAttr +
-          ` partOfIndex="false"` +
-          ` sidKeyFigure="false"` +
-          (attr.timeDependent ? ` timeDependent="true"` : '') +
-          ` type="${attr.type}"` +
-          ` useTextOfOriginalCharacteristic="${useOriginalText ?? true}"/>`
-        );
-      }
-
-      if (attributes.length > 0 && args.with_master_data === undefined && !withMasterDataNow) {
-        xml = patchOpenTag(xml, 'masterDataProperties', { withMasterData: 'true' });
-        notes.push('Master data was switched on, since attributes need it.');
-      }
-
-      // Step 5: Remove all existing attribute elements
-      xml = xml.replace(new RegExp(`\\s*${ATTRIBUTE_ELEMENT.source}`, 'g'), '');
-
-      // Step 6: The server keeps one hanaAttributeMapping type="02" block per attribute and
-      // adds the blocks of new attributes itself on activation, as BWMT relies on. A single
-      // block listing several attributes, as this tool used to write, fails the save; only
-      // the blocks of dropped attributes are removed here.
-      const kept = new Set(attributes.map((a) => a.name));
-      xml = xml.replace(/\s*<hanaAttributeMapping type="02">([\s\S]*?)<\/hanaAttributeMapping>/g, (block, body: string) => {
-        const name = body.match(/<sourceField\b[^>]*\bname="([^"]+)"/)?.[1];
-        return name && kept.has(name) ? block : '';
-      });
-
-      // Step 7: Insert new attributeN elements before <runtimeProperties
-      if (attrXmlParts.length > 0) {
-        const attrBlock = attrXmlParts.join('\n') + '\n';
-        xml = xml.replace(/(<runtimeProperties)/, attrBlock + '$1');
-      }
-    }
-
-    if (args.lower_case !== undefined) {
-      xml = setLowerCase(xml, args.lower_case);
-    }
-    const general = applyCharacteristicGeneralProperties(xml, args);
-    const onlyAttribute = applyAttributeOnly(general.xml, args.attribute_only);
-    const asProvider = applyInfoProvider(onlyAttribute.xml, args.usable_as_infoprovider);
-    const xxl = applyXxlAttributes(asProvider.xml, args.xxl_attributes);
-    xml = xxl.xml;
-    propertyChanges.push(...general.changes, ...onlyAttribute.changes, ...asProvider.changes, ...xxl.changes);
-
-    if (args.compound_infoobjects !== undefined) {
-      const parents = args.compound_infoobjects.map((p) => p.trim().toUpperCase()).filter(Boolean);
-      if (parents.includes(nameUpper)) throw new Error(`InfoObject '${nameUpper}' cannot be compounded to itself.`);
-      const twice = parents.find((p, i) => parents.indexOf(p) !== i);
-      if (twice) throw new Error(`Compounding parent ${twice} is listed twice.`);
-      // The compounding parents of the InfoObject itself are the ones outside its attributes;
-      // a compounded attribute carries its own parents as child elements.
-      const attributeRanges = [...xml.matchAll(new RegExp(ATTRIBUTE_ELEMENT.source, 'g'))].map((m) => [m.index ?? 0, (m.index ?? 0) + m[0].length]);
-      const own = [...xml.matchAll(/<compoundParent\b(?:[^>\/]|\/(?!>))*(?:\/>|>[\s\S]*?<\/compoundParent>)/g)]
-        .filter((m) => !attributeRanges.some(([from, to]) => (m.index ?? 0) >= from && (m.index ?? 0) < to));
-      const now = own.map((m) => m[0].match(/\bname="([^"]+)"/)?.[1]?.toUpperCase() ?? '');
-      if (now.length !== parents.length || now.some((p, i) => p !== parents[i])) {
-        const elements: string[] = [];
-        for (const parent of parents) {
-          const got = await freshClient.get(`/sap/bw/modeling/iobj/${bwSeg(parent.toLowerCase())}/a`, MEDIA_TYPES['iobj']);
-          const type = got.body.match(/<infoObjectType>([^<]+)<\/infoObjectType>/)?.[1] ?? '';
-          if (type !== 'CHA' && type !== 'TIM' && type !== 'UNI') {
-            throw new Error(`${parent} cannot be a compounding parent: it is a ${type || 'unknown'} InfoObject, not a characteristic.`);
-          }
-          if (/<iobj:infoObject\b[^>]*\sattributeOnly="true"/.test(got.body)) {
-            throw new Error(`${parent} cannot be a compounding parent: the InfoObject is defined as attribute only.`);
-          }
-          const props = parseInfoObjectProps(got.body);
-          const text = (got.body.match(/<longDescription>([^<]+)<\/longDescription>/)?.[1] ?? props.label).replace(/"/g, '&quot;');
-          elements.push(
-            `<compoundParent description="${text}" infoObjectType="${type}" name="${parent}" ` +
-            `ref="../../${bwEscapeName(parent.toLowerCase())}/a/model.iobj#//" dataType="${props.dataType}" length="${props.length}">` +
-            `<referencedCharacteristic xsi:type="iobj:ReferencedInfoObject" description=""/></compoundParent>`,
-          );
-        }
-        for (const m of [...own].reverse()) xml = xml.slice(0, m.index ?? 0) + xml.slice((m.index ?? 0) + m[0].length);
-        const point = ['<attributeN', '<externalSAPHANAView', '<runtimeProperties', '<sidTable', '</iobj:infoObject>'].find((p) => xml.includes(p));
-        if (!point) throw new Error('Could not find the place of the compounding in the InfoObject document.');
-        xml = xml.replace(point, elements.join('') + point);
-        propertyChanges.push(parents.length > 0 ? `compounded to ${parents.join(', ')}` : 'compounding removed');
-      }
-    }
-
-    // Patch description if provided
-    if (args.description) {
-      xml = patchDescriptionInLogonLanguage(xml, args.description);
-    }
-
-    // Step 8: PUT full XML — same fresh session as GET
-    await freshClient.put('iobj', nameLower, lockHandle, xml, timestamp, args.transport);
-
-    // Step 9: Activate — another fresh session (mirrors TRFN pattern)
-    let outcome = await activateInfoObject(nameLower, lockHandle);
-    // A changed compounding rebuilds the master data tables. Together with other table changes
-    // the first activation can stop at a field the rebuild has not created yet, and the next
-    // one goes through, so it is tried once more before the failure is reported.
-    if (!outcome.ok && propertyChanges.some((change) => change.startsWith('compound'))) {
-      outcome = await activateInfoObject(nameLower, lockHandle);
-      if (outcome.ok) notes.push('The activation took two runs, as BW rebuilt the master data tables for the new compounding.');
-    }
-    if (!outcome.ok) return notActivated(nameUpper, outcome);
-
-    // BW derives the output length for some data types, so the stored one is reported.
-    if (args.output_length !== undefined) {
-      const active = await createClientFromEnv().get(`/sap/bw/modeling/iobj/${bwSeg(nameLower)}/a`, MEDIA_TYPES['iobj']);
-      const stored = active.body.match(/<iobj:infoObject\b[^>]*\soutputLength="(\d+)"/)?.[1];
-      if (stored !== undefined && stored !== String(args.output_length)) {
-        notes.push(`BW set the output length to ${stored}, not ${args.output_length}: it derives it from the data type and the length.`);
-      }
-    }
+    if (isKyf) return await updateKeyFigure(c, getResult.body);
+    return await updateCharacteristic(c, getResult.body);
   } finally {
     // Unlock with the original lock-session client
     await client.unlock('iobj', nameLower).catch(() => undefined);
   }
-
-  const changes: string[] = [];
-  if (replaceAttributes) changes.push(`${attributes.length} attribute(s)`);
-  if (args.lower_case !== undefined) changes.push(`lowerCase=${args.lower_case}`);
-  if (args.description) changes.push('description');
-  changes.push(...propertyChanges);
-  if (args.with_master_data !== undefined) changes.push(`master data ${args.with_master_data ? 'on' : 'off'}`);
-  if ([args.with_texts, args.short_text, args.medium_text, args.long_text, args.extra_long_text,
-    args.texts_language_dependent, args.texts_time_dependent].some((v) => v !== undefined)) changes.push('text properties');
-  if ([args.with_hierarchies, args.hierarchy_version_dependent, args.hierarchy_time_dependency,
-    args.hierarchy_intervals, args.hierarchy_reverse_sign].some((v) => v !== undefined)) changes.push('hierarchy properties');
-
-  const result: Record<string, unknown> = { success: true, name: nameUpper };
-  if (replaceAttributes) {
-    result['attributeCount'] = attributes.length;
-    result['attributes'] = attributes.map((a) => ({ name: a.name, type: a.type }));
-  }
-  if (addedDependencies.length > 0) {
-    result['added_dependencies'] = addedDependencies;
-    notes.push(
-      'Also added as attributes: ' +
-      addedDependencies.map((d) => `${d.attribute} (${d.as} of ${d.needed_by})`).join(', ') + '.',
-    );
-  }
-  if (args.lower_case !== undefined) result['lowerCase'] = args.lower_case;
-  result['message'] =
-    `InfoObject '${nameUpper}' updated and activated` +
-    (changes.length > 0 ? ` (${changes.join(', ')}).` : '.') +
-    (notes.length > 0 ? ` ${notes.join(' ')}` : '');
-
-  return JSON.stringify(result);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

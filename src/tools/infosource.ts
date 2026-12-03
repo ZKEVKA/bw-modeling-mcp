@@ -326,6 +326,297 @@ function buildInfoObjectElement(infoObject: string, unitField?: string): string 
 
 export type InfoObjectFactsReader = (name: string) => Promise<InfoObjectFacts>;
 
+/** An InfoSource document under change, with what the change has learned on the way. */
+interface InfosourceEdit {
+  doc: TrcsDoc;
+  notes: string[];
+  /** Object type of the InfoObject fields, from the document or from the InfoObject read here. */
+  objectTypes: Map<string, string>;
+  readInfoObject: InfoObjectFactsReader;
+}
+
+const up = (s: string): string => s.trim().toUpperCase();
+
+const fieldIndex = (ed: InfosourceEdit, name: string): number =>
+  ed.doc.elements.findIndex((el) => factsOfElement(el).name === name);
+
+function mustFieldIndex(ed: InfosourceEdit, name: string): number {
+  const i = fieldIndex(ed, name);
+  if (i < 0) throw new Error(`${name} is not a field of the InfoSource.`);
+  return i;
+}
+
+const fieldOfInfoObject = (ed: InfosourceEdit, iobj: string): string | undefined =>
+  ed.doc.elements.map(factsOfElement).find((f) => f.name === iobj || f.infoObject === iobj)?.name;
+
+const rootAttr = (ed: InfosourceEdit, name: string): string | undefined =>
+  attrOf(ed.doc.head.match(/<trcs:infoSource\b[^>]*>/)?.[0] ?? '', name);
+
+function setRootAttr(ed: InfosourceEdit, name: string, value: string): void {
+  ed.doc.head = ed.doc.head.replace(/<trcs:infoSource\b[^>]*>/, (tag) => withAttr(tag, name, value));
+}
+
+function renameRefs(ed: InfosourceEdit, from: string, to: string): void {
+  ed.doc.keys = ed.doc.keys.map((k) => (k === from ? to : k));
+  ed.doc.elements = ed.doc.elements.map((el) =>
+    el.split(`<unitCurrencyElement>#///${from}</unitCurrencyElement>`).join(`<unitCurrencyElement>#///${to}</unitCurrencyElement>`)
+      .split(`<compoundInfoObject>#///${from}</compoundInfoObject>`).join(''));
+}
+
+function assertUnitField(ed: InfosourceEdit, field: string, type: string, unitField: string): void {
+  if (type !== 'CURR' && type !== 'QUAN') {
+    throw new Error(`Field ${field}: only an amount (CURR) or quantity (QUAN) field has a unit or currency field.`);
+  }
+  const unit = factsOfElement(ed.doc.elements[mustFieldIndex(ed, unitField)]);
+  const wanted = type === 'CURR' ? 'CUKY' : 'UNIT';
+  if (unit.dataType && unit.dataType !== wanted) {
+    throw new Error(`Field ${field}: ${unitField} has type ${unit.dataType}; a ${type} field needs a field of type ${wanted}.`);
+  }
+}
+
+/** Add an InfoObject field with what it cannot stand without; returns the field name. */
+async function addInfoObject(ed: InfosourceEdit, iobj: string, asKey: boolean, requestedBy?: string): Promise<string> {
+  const present = fieldOfInfoObject(ed, iobj);
+  if (present) return present;
+  const facts = await ed.readInfoObject(iobj);
+  if (/\binventoryType="(?!0")[^"]+"/.test(facts.xml.match(/<\w+:infoObject\b[^>]*>/)?.[0] ?? '')) {
+    throw new Error(`InfoObject ${iobj} is a non-cumulative key figure; an InfoSource does not take it.`);
+  }
+  ed.objectTypes.set(iobj, facts.objectType);
+  let unitField: string | undefined;
+  if (facts.objectType === 'KYF' && facts.unitInfoObject) {
+    unitField = await addInfoObject(ed, facts.unitInfoObject, false, iobj);
+  }
+  ed.doc.elements.push(buildInfoObjectElement(iobj, unitField));
+  if (asKey && !ed.doc.keys.includes(iobj)) ed.doc.keys.push(iobj);
+  if (requestedBy) ed.notes.push(`${iobj} added because ${requestedBy} needs it.`);
+  if (facts.objectType === 'CHA' || facts.objectType === 'TIM') {
+    await addCompoundParents(ed, facts, iobj, asKey);
+  }
+  return iobj;
+}
+
+async function addCompoundParents(ed: InfosourceEdit, facts: InfoObjectFacts, iobj: string, asKey: boolean): Promise<void> {
+  for (const parent of facts.compoundParents) {
+    const parentField = await addInfoObject(ed, parent, asKey, iobj);
+    if (asKey && !ed.doc.keys.includes(parentField)) ed.doc.keys.push(parentField);
+  }
+}
+
+/** 1. Switches of the InfoSource */
+function applySwitches(ed: InfosourceEdit, o: InfosourceUpdateOptions): void {
+  if (o.description !== undefined) {
+    const tag = `<endUserTexts label="${escapeXmlAttr(o.description)}"/>`;
+    ed.doc.head = /<endUserTexts\b[^>]*\/>/.test(ed.doc.head)
+      ? ed.doc.head.replace(/<endUserTexts\b[^>]*\/>/, () => tag)
+      : ed.doc.head + tag;
+  }
+  if (o.aggregation !== undefined) setRootAttr(ed, 'aggregation', String(o.aggregation));
+  if (o.datastoreLike !== undefined) setRootAttr(ed, 'odsoLike', String(o.datastoreLike));
+}
+
+/** 2. Remove fields */
+function removeFields(ed: InfosourceEdit, o: InfosourceUpdateOptions): void {
+  const removed = (o.removeFields ?? []).map(up);
+  if (removed.length === 0) return;
+  for (const name of removed) mustFieldIndex(ed, name);
+  if (rootAttr(ed, 'odsoLike') === 'true' && removed.includes(RECORD_MODE)) {
+    throw new Error(`${RECORD_MODE} cannot be removed while the InfoSource is DataStore-like; pass datastore_like: false in the same call.`);
+  }
+  assertNoUnitUsers(ed, removed);
+  assertNoCompoundedChildren(ed, removed);
+  ed.doc.elements = ed.doc.elements.filter((el) => !removed.includes(factsOfElement(el).name));
+  ed.doc.keys = ed.doc.keys.filter((k) => !removed.includes(k));
+}
+
+function assertNoUnitUsers(ed: InfosourceEdit, removed: string[]): void {
+  const all = ed.doc.elements.map(factsOfElement);
+  const remaining = all.filter((f) => !removed.includes(f.name));
+  for (const name of removed) {
+    const users = remaining.filter((f) => f.unitField === name).map((f) => f.name);
+    if (users.length > 0) {
+      throw new Error(`${name} is the unit or currency field of ${users.join(', ')}; assign another unit field first or remove ${users.length > 1 ? 'them' : 'it'} too.`);
+    }
+  }
+}
+
+/** A compounding parent stays as long as a characteristic compounded to it does. */
+function assertNoCompoundedChildren(ed: InfosourceEdit, removed: string[]): void {
+  for (const el of ed.doc.elements) {
+    const child = factsOfElement(el).name;
+    if (removed.includes(child)) continue;
+    const hit = compoundParentsOf(el).find((parent) => removed.includes(parent));
+    if (hit) throw new Error(`${hit} is a compounding parent of ${child}; remove ${child} too.`);
+  }
+}
+
+const wantsFieldProperties = (change: InfosourceFieldChange): boolean =>
+  [change.label, change.type, change.length, change.precision, change.scale, change.conversionRoutine, change.unitField]
+    .some((v) => v !== undefined);
+
+/** 3. Change an existing field */
+async function changeField(ed: InfosourceEdit, change: InfosourceFieldChange, keyFieldsGiven: boolean): Promise<void> {
+  let name = up(change.name);
+  const i = mustFieldIndex(ed, name);
+  let facts = factsOfElement(ed.doc.elements[i]);
+  const wantsProperties = wantsFieldProperties(change);
+
+  if (change.infoObjectName !== undefined && up(change.infoObjectName) !== '') {
+    if (wantsProperties || change.newName !== undefined) {
+      throw new Error(`Field ${name}: an InfoObject field takes its name and properties from the InfoObject; pass infoobject_name alone.`);
+    }
+    await rebindField(ed, i, name, facts, up(change.infoObjectName));
+    return;
+  }
+
+  if (change.infoObjectName !== undefined && facts.infoObject) {
+    name = unbindField(ed, i, name, facts, change.newName);
+    facts = factsOfElement(ed.doc.elements[i]);
+  } else if (facts.infoObject) {
+    throw new Error(`Field ${name} is an InfoObject field: its name, type and text come from InfoObject ${facts.infoObject}. Pass infoobject_name: "" to turn it into a plain field, or another InfoObject to rebind it.`);
+  } else if (change.newName !== undefined && up(change.newName) !== name) {
+    const newName = up(change.newName);
+    assertPlainFieldName(newName);
+    if (fieldIndex(ed, newName) >= 0 || fieldOfInfoObject(ed, newName)) throw new Error(`The InfoSource already has a field ${newName}.`);
+    renameRefs(ed, name, newName);
+    name = newName;
+  }
+
+  if (!wantsProperties && name === facts.name) return;
+  rewriteField(ed, i, name, facts, change, keyFieldsGiven);
+}
+
+/** Bind a field to another InfoObject; the new field takes the place of the old one. */
+async function rebindField(ed: InfosourceEdit, i: number, name: string, facts: ElementFacts, iobj: string): Promise<void> {
+  if (facts.infoObject === iobj) return;
+  if (fieldOfInfoObject(ed, iobj)) throw new Error(`InfoObject ${iobj} is already a field of the InfoSource.`);
+  await addInfoObject(ed, iobj, ed.doc.keys.includes(name));
+  // The new field takes the place of the old one.
+  const fresh = ed.doc.elements.splice(fieldIndex(ed, iobj), 1)[0];
+  ed.doc.keys = ed.doc.keys.filter((k) => k !== iobj);
+  ed.doc.elements[i] = fresh;
+  renameRefs(ed, name, iobj);
+  ed.objectTypes.delete(name);
+}
+
+/** An InfoObject field becomes a plain field: type and text stay. Returns the name of the plain field. */
+function unbindField(ed: InfosourceEdit, i: number, name: string, facts: ElementFacts, newName: string | undefined): string {
+  const plainName = plainFieldName(ed, name, newName);
+  assertPlainFieldName(plainName);
+  ed.doc.elements[i] = buildPlainElement({
+    name: plainName, label: facts.label, type: facts.dataType, length: facts.length, precision: facts.precision,
+    scale: facts.scale, conversionRoutine: facts.conversionRoutine, unitField: facts.unitField,
+  });
+  renameRefs(ed, name, plainName);
+  ed.objectTypes.delete(name);
+  if (plainName !== name) ed.notes.push(`${name} is now the plain field ${plainName}.`);
+  return plainName;
+}
+
+function plainFieldName(ed: InfosourceEdit, name: string, newName: string | undefined): string {
+  let plainName = newName !== undefined ? up(newName) : name.replace(/^\d/, '');
+  if (newName === undefined) {
+    const base = plainName;
+    let n = 1;
+    while (plainName !== name && fieldIndex(ed, plainName) >= 0) plainName = `${base}${n++}`;
+  } else if (plainName !== name && fieldIndex(ed, plainName) >= 0) {
+    throw new Error(`The InfoSource already has a field ${plainName}.`);
+  }
+  return plainName;
+}
+
+/** Write a plain field anew with the changed properties. */
+function rewriteField(
+  ed: InfosourceEdit, i: number, name: string, facts: ElementFacts, change: InfosourceFieldChange, keyFieldsGiven: boolean
+): void {
+  const type = (change.type ?? facts.dataType).toUpperCase();
+  // A changed type does not keep the length, precision and scale of the old one.
+  const kept = type !== facts.dataType ? undefined : facts;
+  const requestedUnit = change.unitField !== undefined ? up(change.unitField) || undefined : undefined;
+  if (requestedUnit) assertUnitField(ed, name, type, requestedUnit);
+  ed.doc.elements[i] = buildPlainElement({
+    name,
+    label: change.label ?? facts.label,
+    type,
+    length: change.length ?? kept?.length,
+    precision: change.precision ?? kept?.precision,
+    scale: change.scale ?? kept?.scale,
+    conversionRoutine: change.conversionRoutine ?? facts.conversionRoutine,
+    unitField: changedUnitField(type, change, requestedUnit, facts),
+  });
+  if (NOT_KEYABLE_TYPES.has(type) && ed.doc.keys.includes(name) && !keyFieldsGiven) {
+    ed.doc.keys = ed.doc.keys.filter((k) => k !== name);
+    ed.notes.push(`${name} left the key: a field of type ${type} cannot be a key field.`);
+  }
+}
+
+function changedUnitField(type: string, change: InfosourceFieldChange, requestedUnit: string | undefined, facts: ElementFacts): string | undefined {
+  const hasUnit = type === 'CURR' || type === 'QUAN';
+  if (!hasUnit) return undefined;
+  return change.unitField !== undefined ? requestedUnit : facts.unitField;
+}
+
+/** 4. Add fields */
+async function addFields(ed: InfosourceEdit, o: InfosourceUpdateOptions): Promise<void> {
+  const pendingUnits: Array<{ name: string; type: string; unitField: string }> = [];
+  for (const field of o.fields ?? []) {
+    await addField(ed, field, pendingUnits);
+  }
+  // The unit field of a new field may come later in the same call.
+  for (const p of pendingUnits) assertUnitField(ed, p.name, p.type, p.unitField);
+}
+
+async function addField(
+  ed: InfosourceEdit, field: InfosourceField, pendingUnits: Array<{ name: string; type: string; unitField: string }>
+): Promise<void> {
+  if (field.infoObjectName) {
+    const iobj = up(field.infoObjectName);
+    if (fieldOfInfoObject(ed, iobj)) throw new Error(`InfoObject ${iobj} is already a field of the InfoSource.`);
+    await addInfoObject(ed, iobj, field.isKey === true);
+    return;
+  }
+  if (!field.name) throw new Error('A field needs a name or an infoobject_name.');
+  const name = up(field.name);
+  assertPlainFieldName(name);
+  if (fieldIndex(ed, name) >= 0 || fieldOfInfoObject(ed, name)) {
+    throw new Error(`The InfoSource already has a field ${name}; use change_fields to change it.`);
+  }
+  if (!field.type) throw new Error(`Field ${name} needs a type.`);
+  const unitField = field.unitField ? up(field.unitField) : undefined;
+  ed.doc.elements.push(buildPlainElement({
+    name, label: field.label ?? name, type: field.type, length: field.length, precision: field.precision,
+    scale: field.scale, conversionRoutine: field.conversionRoutine, unitField,
+  }));
+  if (unitField) pendingUnits.push({ name, type: field.type.toUpperCase(), unitField });
+  if (field.isKey && !ed.doc.keys.includes(name)) ed.doc.keys.push(name);
+}
+
+/** 6. Field order */
+function applyFieldOrder(ed: InfosourceEdit, fieldOrder: string[]): void {
+  const order = fieldOrder.map(up);
+  if (new Set(order).size !== order.length) throw new Error('field_order names a field twice.');
+  const first = order.map((name) => ed.doc.elements[mustFieldIndex(ed, name)]);
+  ed.doc.elements = [...first, ...ed.doc.elements.filter((el) => !order.includes(factsOfElement(el).name))];
+}
+
+/** 7. Key */
+function applyKeyFields(ed: InfosourceEdit, keyFields: string[]): void {
+  const keys = keyFields.map(up);
+  if (new Set(keys).size !== keys.length) throw new Error('key_fields names a field twice.');
+  // Key fields lead the field list, in key order.
+  const keyElements = keys.map((k) => ed.doc.elements[mustFieldIndex(ed, k)]);
+  ed.doc.keys = keys;
+  ed.doc.elements = [...keyElements, ...ed.doc.elements.filter((el) => !keys.includes(factsOfElement(el).name))];
+}
+
+function assertKeyFields(ed: InfosourceEdit): void {
+  for (const k of ed.doc.keys) {
+    const f = factsOfElement(ed.doc.elements[mustFieldIndex(ed, k)]);
+    if (ed.objectTypes.get(k) === 'KYF') throw new Error(`${k} is a key figure and cannot be a key field.`);
+    if (NOT_KEYABLE_TYPES.has(f.dataType)) throw new Error(`${k} has type ${f.dataType} and cannot be a key field.`);
+  }
+}
+
 /**
  * Apply the requested changes to an InfoSource document the way the field editor of the
  * modeling tools does. Returns the changed document and what was done beyond the request.
@@ -336,246 +627,38 @@ export async function applyInfosourceUpdate(
   readInfoObject: InfoObjectFactsReader
 ): Promise<{ xml: string; notes: string[] }> {
   const doc = splitDoc(xml);
-  const notes: string[] = [];
-  const up = (s: string): string => s.trim().toUpperCase();
+  const ed: InfosourceEdit = { doc, notes: [], objectTypes: new Map<string, string>(), readInfoObject };
 
-  /** Object type of the InfoObject fields, from the document or from the InfoObject read here. */
-  const objectTypes = new Map<string, string>();
   for (const el of doc.elements) {
     const f = factsOfElement(el);
-    if (f.objectType) objectTypes.set(f.name, f.objectType);
-    else if (f.aggregation && f.aggregation !== 'NONE') objectTypes.set(f.name, 'KYF');
+    if (f.objectType) ed.objectTypes.set(f.name, f.objectType);
+    else if (f.aggregation && f.aggregation !== 'NONE') ed.objectTypes.set(f.name, 'KYF');
   }
   // The read carries server-computed properties the write must not send back.
   doc.elements = doc.elements.map((el) => el.replace(/<consumptionViewProperties\b[^>]*\/>/g, ''));
 
-  const indexOf = (name: string): number => doc.elements.findIndex((el) => factsOfElement(el).name === name);
-  const mustIndex = (name: string): number => {
-    const i = indexOf(name);
-    if (i < 0) throw new Error(`${name} is not a field of the InfoSource.`);
-    return i;
-  };
-  const fieldOfInfoObject = (iobj: string): string | undefined =>
-    doc.elements.map(factsOfElement).find((f) => f.name === iobj || f.infoObject === iobj)?.name;
-  const rootAttr = (name: string): string | undefined => attrOf(doc.head.match(/<trcs:infoSource\b[^>]*>/)?.[0] ?? '', name);
-  const setRootAttr = (name: string, value: string): void => {
-    doc.head = doc.head.replace(/<trcs:infoSource\b[^>]*>/, (tag) => withAttr(tag, name, value));
-  };
-  const renameRefs = (from: string, to: string): void => {
-    doc.keys = doc.keys.map((k) => (k === from ? to : k));
-    doc.elements = doc.elements.map((el) =>
-      el.split(`<unitCurrencyElement>#///${from}</unitCurrencyElement>`).join(`<unitCurrencyElement>#///${to}</unitCurrencyElement>`)
-        .split(`<compoundInfoObject>#///${from}</compoundInfoObject>`).join(''));
-  };
-  const assertUnitField = (field: string, type: string, unitField: string): void => {
-    if (type !== 'CURR' && type !== 'QUAN') {
-      throw new Error(`Field ${field}: only an amount (CURR) or quantity (QUAN) field has a unit or currency field.`);
-    }
-    const unit = factsOfElement(doc.elements[mustIndex(unitField)]);
-    const wanted = type === 'CURR' ? 'CUKY' : 'UNIT';
-    if (unit.dataType && unit.dataType !== wanted) {
-      throw new Error(`Field ${field}: ${unitField} has type ${unit.dataType}; a ${type} field needs a field of type ${wanted}.`);
-    }
-  };
-
-  /** Add an InfoObject field with what it cannot stand without; returns the field name. */
-  const addInfoObject = async (iobj: string, asKey: boolean, requestedBy?: string): Promise<string> => {
-    const present = fieldOfInfoObject(iobj);
-    if (present) return present;
-    const facts = await readInfoObject(iobj);
-    if (/\binventoryType="(?!0")[^"]+"/.test(facts.xml.match(/<\w+:infoObject\b[^>]*>/)?.[0] ?? '')) {
-      throw new Error(`InfoObject ${iobj} is a non-cumulative key figure; an InfoSource does not take it.`);
-    }
-    objectTypes.set(iobj, facts.objectType);
-    let unitField: string | undefined;
-    if (facts.objectType === 'KYF' && facts.unitInfoObject) {
-      unitField = await addInfoObject(facts.unitInfoObject, false, iobj);
-    }
-    doc.elements.push(buildInfoObjectElement(iobj, unitField));
-    if (asKey && !doc.keys.includes(iobj)) doc.keys.push(iobj);
-    if (requestedBy) notes.push(`${iobj} added because ${requestedBy} needs it.`);
-    if (facts.objectType === 'CHA' || facts.objectType === 'TIM') {
-      for (const parent of facts.compoundParents) {
-        const parentField = await addInfoObject(parent, asKey, iobj);
-        if (asKey && !doc.keys.includes(parentField)) doc.keys.push(parentField);
-      }
-    }
-    return iobj;
-  };
-
-  // 1. Switches of the InfoSource
-  if (o.description !== undefined) {
-    const tag = `<endUserTexts label="${escapeXmlAttr(o.description)}"/>`;
-    doc.head = /<endUserTexts\b[^>]*\/>/.test(doc.head)
-      ? doc.head.replace(/<endUserTexts\b[^>]*\/>/, () => tag)
-      : doc.head + tag;
-  }
-  if (o.aggregation !== undefined) setRootAttr('aggregation', String(o.aggregation));
-  if (o.datastoreLike !== undefined) setRootAttr('odsoLike', String(o.datastoreLike));
-
-  // 2. Remove fields
-  const removed = (o.removeFields ?? []).map(up);
-  if (removed.length > 0) {
-    for (const name of removed) mustIndex(name);
-    if (rootAttr('odsoLike') === 'true' && removed.includes(RECORD_MODE)) {
-      throw new Error(`${RECORD_MODE} cannot be removed while the InfoSource is DataStore-like; pass datastore_like: false in the same call.`);
-    }
-    const all = doc.elements.map(factsOfElement);
-    const remaining = all.filter((f) => !removed.includes(f.name));
-    for (const name of removed) {
-      const users = remaining.filter((f) => f.unitField === name).map((f) => f.name);
-      if (users.length > 0) {
-        throw new Error(`${name} is the unit or currency field of ${users.join(', ')}; assign another unit field first or remove ${users.length > 1 ? 'them' : 'it'} too.`);
-      }
-    }
-    // A compounding parent stays as long as a characteristic compounded to it does.
-    for (const el of doc.elements) {
-      const child = factsOfElement(el).name;
-      if (removed.includes(child)) continue;
-      const hit = compoundParentsOf(el).find((parent) => removed.includes(parent));
-      if (hit) throw new Error(`${hit} is a compounding parent of ${child}; remove ${child} too.`);
-    }
-    doc.elements = doc.elements.filter((el) => !removed.includes(factsOfElement(el).name));
-    doc.keys = doc.keys.filter((k) => !removed.includes(k));
-  }
-
-  // 3. Change existing fields
+  applySwitches(ed, o);
+  removeFields(ed, o);
   for (const change of o.changeFields ?? []) {
-    let name = up(change.name);
-    const i = mustIndex(name);
-    let facts = factsOfElement(doc.elements[i]);
-    const wantsProperties = change.label !== undefined || change.type !== undefined || change.length !== undefined ||
-      change.precision !== undefined || change.scale !== undefined || change.conversionRoutine !== undefined || change.unitField !== undefined;
-
-    if (change.infoObjectName !== undefined && up(change.infoObjectName) !== '') {
-      const iobj = up(change.infoObjectName);
-      if (wantsProperties || change.newName !== undefined) {
-        throw new Error(`Field ${name}: an InfoObject field takes its name and properties from the InfoObject; pass infoobject_name alone.`);
-      }
-      if (facts.infoObject === iobj) continue;
-      if (fieldOfInfoObject(iobj)) throw new Error(`InfoObject ${iobj} is already a field of the InfoSource.`);
-      await addInfoObject(iobj, doc.keys.includes(name));
-      // The new field takes the place of the old one.
-      const fresh = doc.elements.splice(indexOf(iobj), 1)[0];
-      doc.keys = doc.keys.filter((k) => k !== iobj);
-      doc.elements[i] = fresh;
-      renameRefs(name, iobj);
-      objectTypes.delete(name);
-      continue;
-    }
-
-    if (change.infoObjectName !== undefined && facts.infoObject) {
-      // An InfoObject field becomes a plain field: type and text stay.
-      let plainName = change.newName !== undefined ? up(change.newName) : name.replace(/^\d/, '');
-      if (change.newName === undefined) {
-        const base = plainName;
-        let n = 1;
-        while (plainName !== name && indexOf(plainName) >= 0) plainName = `${base}${n++}`;
-      } else if (plainName !== name && indexOf(plainName) >= 0) {
-        throw new Error(`The InfoSource already has a field ${plainName}.`);
-      }
-      assertPlainFieldName(plainName);
-      doc.elements[i] = buildPlainElement({
-        name: plainName, label: facts.label, type: facts.dataType, length: facts.length, precision: facts.precision,
-        scale: facts.scale, conversionRoutine: facts.conversionRoutine, unitField: facts.unitField,
-      });
-      renameRefs(name, plainName);
-      objectTypes.delete(name);
-      if (plainName !== name) notes.push(`${name} is now the plain field ${plainName}.`);
-      name = plainName;
-      facts = factsOfElement(doc.elements[i]);
-    } else if (facts.infoObject) {
-      throw new Error(`Field ${name} is an InfoObject field: its name, type and text come from InfoObject ${facts.infoObject}. Pass infoobject_name: "" to turn it into a plain field, or another InfoObject to rebind it.`);
-    } else if (change.newName !== undefined && up(change.newName) !== name) {
-      const newName = up(change.newName);
-      assertPlainFieldName(newName);
-      if (indexOf(newName) >= 0 || fieldOfInfoObject(newName)) throw new Error(`The InfoSource already has a field ${newName}.`);
-      renameRefs(name, newName);
-      name = newName;
-    }
-
-    if (!wantsProperties && name === facts.name) continue;
-    const type = (change.type ?? facts.dataType).toUpperCase();
-    const typeChanged = type !== facts.dataType;
-    const hasUnit = type === 'CURR' || type === 'QUAN';
-    const requestedUnit = change.unitField !== undefined ? up(change.unitField) || undefined : undefined;
-    if (requestedUnit) assertUnitField(name, type, requestedUnit);
-    doc.elements[i] = buildPlainElement({
-      name,
-      label: change.label ?? facts.label,
-      type,
-      length: change.length ?? (typeChanged ? undefined : facts.length),
-      precision: change.precision ?? (typeChanged ? undefined : facts.precision),
-      scale: change.scale ?? (typeChanged ? undefined : facts.scale),
-      conversionRoutine: change.conversionRoutine ?? facts.conversionRoutine,
-      unitField: !hasUnit ? undefined : change.unitField !== undefined ? requestedUnit : facts.unitField,
-    });
-    if (NOT_KEYABLE_TYPES.has(type) && doc.keys.includes(name) && !o.keyFields) {
-      doc.keys = doc.keys.filter((k) => k !== name);
-      notes.push(`${name} left the key: a field of type ${type} cannot be a key field.`);
-    }
+    await changeField(ed, change, o.keyFields !== undefined);
   }
-
-  // 4. Add fields
-  const pendingUnits: Array<{ name: string; type: string; unitField: string }> = [];
-  for (const field of o.fields ?? []) {
-    if (field.infoObjectName) {
-      const iobj = up(field.infoObjectName);
-      if (fieldOfInfoObject(iobj)) throw new Error(`InfoObject ${iobj} is already a field of the InfoSource.`);
-      await addInfoObject(iobj, field.isKey === true);
-      continue;
-    }
-    if (!field.name) throw new Error('A field needs a name or an infoobject_name.');
-    const name = up(field.name);
-    assertPlainFieldName(name);
-    if (indexOf(name) >= 0 || fieldOfInfoObject(name)) {
-      throw new Error(`The InfoSource already has a field ${name}; use change_fields to change it.`);
-    }
-    if (!field.type) throw new Error(`Field ${name} needs a type.`);
-    const unitField = field.unitField ? up(field.unitField) : undefined;
-    doc.elements.push(buildPlainElement({
-      name, label: field.label ?? name, type: field.type, length: field.length, precision: field.precision,
-      scale: field.scale, conversionRoutine: field.conversionRoutine, unitField,
-    }));
-    if (unitField) pendingUnits.push({ name, type: field.type.toUpperCase(), unitField });
-    if (field.isKey && !doc.keys.includes(name)) doc.keys.push(name);
-  }
-  // The unit field of a new field may come later in the same call.
-  for (const p of pendingUnits) assertUnitField(p.name, p.type, p.unitField);
+  await addFields(ed, o);
 
   // 5. A DataStore-like InfoSource carries the record mode
-  if (o.datastoreLike === true && !fieldOfInfoObject(RECORD_MODE)) {
+  if (o.datastoreLike === true && !fieldOfInfoObject(ed, RECORD_MODE)) {
     doc.elements.push(buildInfoObjectElement(RECORD_MODE));
-    objectTypes.set(RECORD_MODE, 'DPA');
-    notes.push(`${RECORD_MODE} added: a DataStore-like InfoSource carries the record mode.`);
+    ed.objectTypes.set(RECORD_MODE, 'DPA');
+    ed.notes.push(`${RECORD_MODE} added: a DataStore-like InfoSource carries the record mode.`);
   }
 
-  // 6. Field order
-  if (o.fieldOrder !== undefined) {
-    const order = o.fieldOrder.map(up);
-    if (new Set(order).size !== order.length) throw new Error('field_order names a field twice.');
-    const first = order.map((name) => doc.elements[mustIndex(name)]);
-    doc.elements = [...first, ...doc.elements.filter((el) => !order.includes(factsOfElement(el).name))];
-  }
-
-  // 7. Key
-  if (o.keyFields !== undefined) {
-    const keys = o.keyFields.map(up);
-    if (new Set(keys).size !== keys.length) throw new Error('key_fields names a field twice.');
-    // Key fields lead the field list, in key order.
-    const keyElements = keys.map((k) => doc.elements[mustIndex(k)]);
-    doc.keys = keys;
-    doc.elements = [...keyElements, ...doc.elements.filter((el) => !keys.includes(factsOfElement(el).name))];
-  }
-  for (const k of doc.keys) {
-    const f = factsOfElement(doc.elements[mustIndex(k)]);
-    if (objectTypes.get(k) === 'KYF') throw new Error(`${k} is a key figure and cannot be a key field.`);
-    if (NOT_KEYABLE_TYPES.has(f.dataType)) throw new Error(`${k} has type ${f.dataType} and cannot be a key field.`);
-  }
+  if (o.fieldOrder !== undefined) applyFieldOrder(ed, o.fieldOrder);
+  if (o.keyFields !== undefined) applyKeyFields(ed, o.keyFields);
+  assertKeyFields(ed);
 
   doc.tail = doc.tail.replace(/<contentState>[^<]*<\/contentState>/, '<contentState>REV</contentState>');
-  return { xml: joinDoc(doc), notes };
+  return { xml: joinDoc(doc), notes: ed.notes };
 }
+
 
 /**
  * bw_update_infosource — change an InfoSource: description, switches, fields, key and field order.

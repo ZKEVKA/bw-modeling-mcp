@@ -90,6 +90,130 @@ function digitSetting(value: number | 'default', what: string): string | undefin
   return String(value);
 }
 
+/** A key figure document under change, with the values the later rules depend on. */
+interface KeyFigureEdit {
+  out: string;
+  changes: string[];
+  type: string;
+  dataType: string;
+}
+
+function applyKeyFigureDataType(s: KeyFigureEdit, args: KeyFigureProperties): void {
+  if (args.data_type === undefined) return;
+  const wanted = args.data_type.trim().toUpperCase();
+  const allowed = KEY_FIGURE_DATA_TYPES[s.type] ?? [];
+  if (!allowed.includes(wanted)) {
+    throw new Error(`A key figure of type ${s.type} has the data type ${allowed.join(' or ')}, not ${wanted}.`);
+  }
+  if (wanted === s.dataType) return;
+  s.out = setRootAttribute(setElement(s.out, 'dataType', wanted, ['longDescription']), 'objectSpecificDataType', wanted);
+  s.changes.push(`data type ${s.dataType} → ${wanted}`);
+  s.dataType = wanted;
+  if (!HIGH_PRECISION_DATA_TYPES.includes(wanted) && elementText(s.out, 'highPrecision') === 'true' && args.high_precision === undefined) {
+    s.out = setElement(s.out, 'highPrecision', 'false', ['aggregationType']);
+    s.changes.push('high precision off (not available for this data type)');
+  }
+}
+
+/** Returns the aggregation the key figure has afterwards. */
+function applyKeyFigureAggregation(s: KeyFigureEdit, args: KeyFigureProperties, dateOrTime: boolean): string {
+  const aggregation = elementText(s.out, 'aggregationType') ?? 'SUM';
+  if (args.aggregation === undefined) return aggregation;
+  const wanted = args.aggregation.trim().toUpperCase();
+  const allowed = dateOrTime ? DATE_TIME_AGGREGATIONS : STANDARD_AGGREGATIONS;
+  if (!allowed.includes(wanted)) {
+    throw new Error(
+      `Aggregation ${wanted} is not available for this key figure: ${allowed.join(', ')}` +
+      `${dateOrTime ? ' (a date or time key figure has only the minimum and the maximum)' : ''}.`,
+    );
+  }
+  if (wanted === aggregation) return aggregation;
+  s.out = setElement(s.out, 'aggregationType', wanted, ['exceptionAggregation', 'fixedCurrency', 'fixedUnit', 'unitCurrencyInfoObjectRef']);
+  s.changes.push(`aggregation ${aggregation} → ${wanted}`);
+  return wanted;
+}
+
+function applyExceptionAggregation(s: KeyFigureEdit, args: KeyFigureProperties, aggregation: string): void {
+  const exception = s.out.match(/<exceptionAggregation\b[^>]*>([\s\S]*?)<\/exceptionAggregation>/);
+  const exceptionNow = exception?.[1].match(/<aggregationType>([^<]*)<\/aggregationType>/)?.[1];
+  const referenceNow = exception?.[1].match(/<referencedCharacteristic\b[^>]*\bname="([^"]*)"/)?.[1];
+  const wantsException = args.exception_aggregation !== undefined || args.exception_aggregation_reference !== undefined;
+  if (aggregation === 'NO2' && wantsException && args.exception_aggregation?.trim().toLowerCase() !== 'none') {
+    throw new Error('A key figure with the aggregation NO2 (no aggregation) has no exception aggregation.');
+  }
+  if (aggregation === 'NO2' && exceptionNow) {
+    s.out = removeElement(s.out, 'exceptionAggregation');
+    s.changes.push(`exception aggregation ${exceptionNow} removed (the key figure is not aggregated)`);
+    return;
+  }
+  if (!wantsException) return;
+  const wanted = (args.exception_aggregation ?? exceptionNow ?? '').trim().toUpperCase();
+  if (wanted === 'NONE') {
+    if (args.exception_aggregation_reference) throw new Error('exception_aggregation "none" takes no exception_aggregation_reference.');
+    if (exceptionNow) {
+      s.out = removeElement(s.out, 'exceptionAggregation');
+      s.changes.push(`exception aggregation ${exceptionNow} removed`);
+    }
+    return;
+  }
+  const reference = checkedExceptionReference(args, wanted, aggregation, referenceNow);
+  if (wanted !== exceptionNow || reference !== referenceNow) {
+    const element =
+      `<exceptionAggregation><aggregationType>${wanted}</aggregationType>` +
+      `<referencedCharacteristic name="${reference}"/></exceptionAggregation>`;
+    s.out = removeElement(s.out, 'exceptionAggregation');
+    const at = s.out.indexOf('</aggregationType>') + '</aggregationType>'.length;
+    s.out = s.out.slice(0, at) + element + s.out.slice(at);
+    s.changes.push(`exception aggregation ${wanted} along ${reference}`);
+  }
+}
+
+/** The reference characteristic of a wanted exception aggregation, once the aggregation itself is checked. */
+function checkedExceptionReference(args: KeyFigureProperties, wanted: string, aggregation: string, referenceNow: string | undefined): string {
+  if (!wanted) throw new Error('exception_aggregation_reference needs exception_aggregation, the aggregation along that characteristic.');
+  if (!AGGREGATION_TYPES.includes(wanted)) {
+    throw new Error(`Unknown exception aggregation ${wanted}. Valid values: ${AGGREGATION_TYPES.join(', ')}, or "none".`);
+  }
+  if (wanted === aggregation) {
+    throw new Error(`The exception aggregation has to differ from the standard aggregation ${aggregation}.`);
+  }
+  const reference = (args.exception_aggregation_reference ?? referenceNow ?? '').trim().toUpperCase();
+  if (!reference) {
+    throw new Error('An exception aggregation needs exception_aggregation_reference, the characteristic it aggregates along.');
+  }
+  return reference;
+}
+
+function applyHighPrecision(s: KeyFigureEdit, args: KeyFigureProperties): void {
+  if (args.high_precision === undefined) return;
+  if (args.high_precision && !HIGH_PRECISION_DATA_TYPES.includes(s.dataType)) {
+    throw new Error(`High precision is available for the data types ${HIGH_PRECISION_DATA_TYPES.join(', ')}, not for ${s.dataType}.`);
+  }
+  const value = String(args.high_precision);
+  if ((elementText(s.out, 'highPrecision') ?? 'false') !== value) {
+    s.out = setElement(s.out, 'highPrecision', value, ['aggregationType']);
+    s.changes.push(`high precision ${args.high_precision ? 'on' : 'off'}`);
+  }
+}
+
+function applyDigitSettings(s: KeyFigureEdit, args: KeyFigureProperties): void {
+  for (const [arg, element, what] of [
+    ['decimal_places', 'decimalPlaces', 'decimal places'],
+    ['display_scaling', 'digitsToDisplay', 'display scaling'],
+  ] as const) {
+    const value = args[arg];
+    if (value === undefined) continue;
+    if (s.type === 'DAT' || s.type === 'TIM') throw new Error(`${arg} does not apply to a date or time key figure.`);
+    const wanted = digitSetting(value, arg);
+    const block = s.out.match(/<displayProperties>([\s\S]*?)<\/displayProperties>/)?.[1] ?? '';
+    const now = block.match(new RegExp(`<${element}>([^<]*)</${element}>`))?.[1];
+    if (now !== wanted) {
+      s.out = setDisplayProperty(s.out, element, wanted);
+      s.changes.push(`${what} ${wanted ?? 'default'}`);
+    }
+  }
+}
+
 /**
  * The settings of a key figure the modeling tools offer on its General page, with their rules: a
  * date or time key figure only takes the minimum or the maximum, an exception aggregation differs
@@ -98,116 +222,17 @@ function digitSetting(value: number | 'default', what: string): string | undefin
  * figure type has its data types.
  */
 export function applyKeyFigureProperties(xml: string, args: KeyFigureProperties): { xml: string; changes: string[] } {
-  let out = xml;
-  const changes: string[] = [];
-  const type = rootAttribute(out, 'keyfigureType') ?? '';
-  let dataType = elementText(out, 'dataType') ?? '';
+  const type = rootAttribute(xml, 'keyfigureType') ?? '';
+  const s: KeyFigureEdit = { out: xml, changes: [], type, dataType: elementText(xml, 'dataType') ?? '' };
 
-  if (args.data_type !== undefined) {
-    const wanted = args.data_type.trim().toUpperCase();
-    const allowed = KEY_FIGURE_DATA_TYPES[type] ?? [];
-    if (!allowed.includes(wanted)) {
-      throw new Error(`A key figure of type ${type} has the data type ${allowed.join(' or ')}, not ${wanted}.`);
-    }
-    if (wanted !== dataType) {
-      out = setRootAttribute(setElement(out, 'dataType', wanted, ['longDescription']), 'objectSpecificDataType', wanted);
-      changes.push(`data type ${dataType} → ${wanted}`);
-      dataType = wanted;
-      if (!HIGH_PRECISION_DATA_TYPES.includes(wanted) && elementText(out, 'highPrecision') === 'true' && args.high_precision === undefined) {
-        out = setElement(out, 'highPrecision', 'false', ['aggregationType']);
-        changes.push('high precision off (not available for this data type)');
-      }
-    }
-  }
+  applyKeyFigureDataType(s, args);
+  const dateOrTime = (type === 'DAT' && s.dataType === 'DATS') || (type === 'TIM' && s.dataType === 'TIMS');
+  const aggregation = applyKeyFigureAggregation(s, args, dateOrTime);
+  applyExceptionAggregation(s, args, aggregation);
+  applyHighPrecision(s, args);
+  applyDigitSettings(s, args);
 
-  const dateOrTime = (type === 'DAT' && dataType === 'DATS') || (type === 'TIM' && dataType === 'TIMS');
-  let aggregation = elementText(out, 'aggregationType') ?? 'SUM';
-  if (args.aggregation !== undefined) {
-    const wanted = args.aggregation.trim().toUpperCase();
-    const allowed = dateOrTime ? DATE_TIME_AGGREGATIONS : STANDARD_AGGREGATIONS;
-    if (!allowed.includes(wanted)) {
-      throw new Error(
-        `Aggregation ${wanted} is not available for this key figure: ${allowed.join(', ')}` +
-        `${dateOrTime ? ' (a date or time key figure has only the minimum and the maximum)' : ''}.`,
-      );
-    }
-    if (wanted !== aggregation) {
-      out = setElement(out, 'aggregationType', wanted, ['exceptionAggregation', 'fixedCurrency', 'fixedUnit', 'unitCurrencyInfoObjectRef']);
-      changes.push(`aggregation ${aggregation} → ${wanted}`);
-      aggregation = wanted;
-    }
-  }
-
-  const exception = out.match(/<exceptionAggregation\b[^>]*>([\s\S]*?)<\/exceptionAggregation>/);
-  const exceptionNow = exception?.[1].match(/<aggregationType>([^<]*)<\/aggregationType>/)?.[1];
-  const referenceNow = exception?.[1].match(/<referencedCharacteristic\b[^>]*\bname="([^"]*)"/)?.[1];
-  const wantsException = args.exception_aggregation !== undefined || args.exception_aggregation_reference !== undefined;
-  if (aggregation === 'NO2' && (wantsException ? args.exception_aggregation?.trim().toLowerCase() !== 'none' : false)) {
-    throw new Error('A key figure with the aggregation NO2 (no aggregation) has no exception aggregation.');
-  }
-  if (aggregation === 'NO2' && exceptionNow) {
-    out = removeElement(out, 'exceptionAggregation');
-    changes.push(`exception aggregation ${exceptionNow} removed (the key figure is not aggregated)`);
-  } else if (wantsException) {
-    const wanted = (args.exception_aggregation ?? exceptionNow ?? '').trim().toUpperCase();
-    if (wanted === 'NONE') {
-      if (args.exception_aggregation_reference) throw new Error('exception_aggregation "none" takes no exception_aggregation_reference.');
-      if (exceptionNow) {
-        out = removeElement(out, 'exceptionAggregation');
-        changes.push(`exception aggregation ${exceptionNow} removed`);
-      }
-    } else {
-      if (!wanted) throw new Error('exception_aggregation_reference needs exception_aggregation, the aggregation along that characteristic.');
-      if (!AGGREGATION_TYPES.includes(wanted)) {
-        throw new Error(`Unknown exception aggregation ${wanted}. Valid values: ${AGGREGATION_TYPES.join(', ')}, or "none".`);
-      }
-      if (wanted === aggregation) {
-        throw new Error(`The exception aggregation has to differ from the standard aggregation ${aggregation}.`);
-      }
-      const reference = (args.exception_aggregation_reference ?? referenceNow ?? '').trim().toUpperCase();
-      if (!reference) {
-        throw new Error('An exception aggregation needs exception_aggregation_reference, the characteristic it aggregates along.');
-      }
-      if (wanted !== exceptionNow || reference !== referenceNow) {
-        const element =
-          `<exceptionAggregation><aggregationType>${wanted}</aggregationType>` +
-          `<referencedCharacteristic name="${reference}"/></exceptionAggregation>`;
-        out = removeElement(out, 'exceptionAggregation');
-        const at = out.indexOf('</aggregationType>') + '</aggregationType>'.length;
-        out = out.slice(0, at) + element + out.slice(at);
-        changes.push(`exception aggregation ${wanted} along ${reference}`);
-      }
-    }
-  }
-
-  if (args.high_precision !== undefined) {
-    if (args.high_precision && !HIGH_PRECISION_DATA_TYPES.includes(dataType)) {
-      throw new Error(`High precision is available for the data types ${HIGH_PRECISION_DATA_TYPES.join(', ')}, not for ${dataType}.`);
-    }
-    const value = String(args.high_precision);
-    if ((elementText(out, 'highPrecision') ?? 'false') !== value) {
-      out = setElement(out, 'highPrecision', value, ['aggregationType']);
-      changes.push(`high precision ${args.high_precision ? 'on' : 'off'}`);
-    }
-  }
-
-  for (const [arg, element, what] of [
-    ['decimal_places', 'decimalPlaces', 'decimal places'],
-    ['display_scaling', 'digitsToDisplay', 'display scaling'],
-  ] as const) {
-    const value = args[arg];
-    if (value === undefined) continue;
-    if (type === 'DAT' || type === 'TIM') throw new Error(`${arg} does not apply to a date or time key figure.`);
-    const wanted = digitSetting(value, arg);
-    const block = out.match(/<displayProperties>([\s\S]*?)<\/displayProperties>/)?.[1] ?? '';
-    const now = block.match(new RegExp(`<${element}>([^<]*)</${element}>`))?.[1];
-    if (now !== wanted) {
-      out = setDisplayProperty(out, element, wanted);
-      changes.push(`${what} ${wanted ?? 'default'}`);
-    }
-  }
-
-  return { xml: out, changes };
+  return { xml: s.out, changes: s.changes };
 }
 
 export interface CharacteristicProperties {
@@ -254,91 +279,87 @@ function setBooleanElement(xml: string, name: string, value: boolean, anchors: s
   return { xml: setElement(xml, name, String(value), anchors), changed: true };
 }
 
-/**
- * The settings of a characteristic on the General and BI Clients pages: data type, length, output
- * length and conversion routine, high cardinality, authorization relevance, the display in a
- * query and where the filter values of a query come from. The output length follows a longer
- * length, as in the editor; whether a data type or length change is possible with the data that
- * exists is decided by the activation.
- */
-export function applyCharacteristicProperties(xml: string, args: CharacteristicProperties): { xml: string; changes: string[] } {
-  let out = xml;
-  const changes: string[] = [];
+/** A characteristic document under change. */
+interface CharacteristicEdit {
+  out: string;
+  changes: string[];
+}
 
-  if (args.data_type !== undefined) {
-    const wanted = args.data_type.trim().toUpperCase();
-    if (!CHARACTERISTIC_DATA_TYPES.includes(wanted)) {
-      throw new Error(`A characteristic has one of the data types ${CHARACTERISTIC_DATA_TYPES.join(', ')}, not ${wanted}.`);
-    }
-    const now = elementText(out, 'dataType') ?? '';
-    if (wanted !== now) {
-      out = setRootAttribute(setElement(out, 'dataType', wanted, ['longDescription']), 'objectSpecificDataType', wanted);
-      changes.push(`data type ${now} → ${wanted}`);
-    }
+function applyCharacteristicDataType(s: CharacteristicEdit, dataType: string | undefined): void {
+  if (dataType === undefined) return;
+  const wanted = dataType.trim().toUpperCase();
+  if (!CHARACTERISTIC_DATA_TYPES.includes(wanted)) {
+    throw new Error(`A characteristic has one of the data types ${CHARACTERISTIC_DATA_TYPES.join(', ')}, not ${wanted}.`);
   }
-
-  if (args.length !== undefined) {
-    if (!Number.isInteger(args.length) || args.length < 1 || args.length > 250) throw new Error('length is a whole number from 1 to 250.');
-    const now = Number(elementText(out, 'length') ?? 0);
-    if (args.length !== now) {
-      out = setElement(out, 'length', String(args.length), ['displayProperties']);
-      changes.push(`length ${now} → ${args.length}`);
-      const output = Number(rootAttribute(out, 'outputLength') ?? 0);
-      if (args.output_length === undefined && args.length > output) {
-        out = setRootAttribute(out, 'outputLength', String(args.length));
-        changes.push(`output length ${output} → ${args.length}`);
-      }
-    }
+  const now = elementText(s.out, 'dataType') ?? '';
+  if (wanted !== now) {
+    s.out = setRootAttribute(setElement(s.out, 'dataType', wanted, ['longDescription']), 'objectSpecificDataType', wanted);
+    s.changes.push(`data type ${now} → ${wanted}`);
   }
+}
 
-  if (args.output_length !== undefined) {
-    if (!Number.isInteger(args.output_length) || args.output_length < 0 || args.output_length > 250) {
-      throw new Error('output_length is a whole number from 0 to 250.');
-    }
-    const now = rootAttribute(out, 'outputLength') ?? '0';
-    if (String(args.output_length) !== now) {
-      out = setRootAttribute(out, 'outputLength', String(args.output_length));
-      changes.push(`output length ${now} → ${args.output_length}`);
-    }
+function applyLength(s: CharacteristicEdit, args: CharacteristicProperties): void {
+  if (args.length === undefined) return;
+  if (!Number.isInteger(args.length) || args.length < 1 || args.length > 250) throw new Error('length is a whole number from 1 to 250.');
+  const now = Number(elementText(s.out, 'length') ?? 0);
+  if (args.length === now) return;
+  s.out = setElement(s.out, 'length', String(args.length), ['displayProperties']);
+  s.changes.push(`length ${now} → ${args.length}`);
+  const output = Number(rootAttribute(s.out, 'outputLength') ?? 0);
+  if (args.output_length === undefined && args.length > output) {
+    s.out = setRootAttribute(s.out, 'outputLength', String(args.length));
+    s.changes.push(`output length ${output} → ${args.length}`);
   }
+}
 
-  if (args.conversion_routine !== undefined) {
-    const wanted = args.conversion_routine.trim().toUpperCase();
-    if (!/^[A-Z0-9_/]{0,5}$/.test(wanted)) throw new Error('conversion_routine is the name of a conversion exit of up to five characters, such as "ALPHA".');
-    const now = rootAttribute(out, 'conversionRoutine') ?? '';
-    if (wanted !== now) {
-      out = wanted
-        ? setRootAttribute(out, 'conversionRoutine', wanted)
-        : out.replace(/<iobj:infoObject\b[^>]*>/, (root) => root.replace(/\sconversionRoutine="[^"]*"/, ''));
-      changes.push(wanted ? `conversion routine ${now || '(none)'} → ${wanted}` : `conversion routine ${now} removed`);
-    }
+function applyOutputLength(s: CharacteristicEdit, outputLength: number | undefined): void {
+  if (outputLength === undefined) return;
+  if (!Number.isInteger(outputLength) || outputLength < 0 || outputLength > 250) {
+    throw new Error('output_length is a whole number from 0 to 250.');
   }
-
-  if (args.authorization_relevant !== undefined) {
-    const set = setBooleanElement(out, 'authorizationRelevant', args.authorization_relevant, ['documentProperty', 'displayProperties']);
-    out = set.xml;
-    if (set.changed) changes.push(`authorization relevant ${args.authorization_relevant ? 'on' : 'off'}`);
+  const now = rootAttribute(s.out, 'outputLength') ?? '0';
+  if (String(outputLength) !== now) {
+    s.out = setRootAttribute(s.out, 'outputLength', String(outputLength));
+    s.changes.push(`output length ${now} → ${outputLength}`);
   }
+}
 
-  if (args.high_cardinality !== undefined) {
-    const set = setBooleanElement(out, 'highCardinality', args.high_cardinality, ['bexMap', 'compoundParent', 'attributeN', 'runtimeProperties']);
-    out = set.xml;
-    if (set.changed) changes.push(`high cardinality ${args.high_cardinality ? 'on' : 'off'}`);
+function applyConversionRoutine(s: CharacteristicEdit, conversionRoutine: string | undefined): void {
+  if (conversionRoutine === undefined) return;
+  const wanted = conversionRoutine.trim().toUpperCase();
+  if (!/^[A-Z0-9_/]{0,5}$/.test(wanted)) throw new Error('conversion_routine is the name of a conversion exit of up to five characters, such as "ALPHA".');
+  const now = rootAttribute(s.out, 'conversionRoutine') ?? '';
+  if (wanted === now) return;
+  if (wanted) {
+    s.out = setRootAttribute(s.out, 'conversionRoutine', wanted);
+    s.changes.push(`conversion routine ${now || '(none)'} → ${wanted}`);
+  } else {
+    s.out = s.out.replace(/<iobj:infoObject\b[^>]*>/, (root) => root.replace(/\sconversionRoutine="[^"]*"/, ''));
+    s.changes.push(`conversion routine ${now} removed`);
   }
+}
 
-  if (args.display !== undefined) {
-    const code = codeOf(DISPLAY_CODES, args.display, 'display');
-    const block = out.match(/<displayProperties>([\s\S]*?)<\/displayProperties>/)?.[1] ?? '';
-    if (block.match(/<display>([^<]*)<\/display>/)?.[1] !== code) {
-      const inner = /<display>[^<]*<\/display>/.test(block)
-        ? block.replace(/<display>[^<]*<\/display>/, `<display>${code}</display>`)
-        : block.replace(/(<selection>|$)/, `<display>${code}</display>$1`);
-      out = out.replace(/<displayProperties>[\s\S]*?<\/displayProperties>/, `<displayProperties>${inner}</displayProperties>`);
-      changes.push(`display ${args.display.trim().toLowerCase()}`);
-    }
-  }
+function applyBooleanSetting(s: CharacteristicEdit, value: boolean | undefined, name: string, anchors: string[], what: string): void {
+  if (value === undefined) return;
+  const set = setBooleanElement(s.out, name, value, anchors);
+  s.out = set.xml;
+  if (set.changed) s.changes.push(`${what} ${value ? 'on' : 'off'}`);
+}
 
-  const filter = out.match(/<queryFilterValue\b[^>]*\/>/)?.[0];
+function applyDisplay(s: CharacteristicEdit, display: string | undefined): void {
+  if (display === undefined) return;
+  const code = codeOf(DISPLAY_CODES, display, 'display');
+  const block = s.out.match(/<displayProperties>([\s\S]*?)<\/displayProperties>/)?.[1] ?? '';
+  if (block.match(/<display>([^<]*)<\/display>/)?.[1] === code) return;
+  const inner = /<display>[^<]*<\/display>/.test(block)
+    ? block.replace(/<display>[^<]*<\/display>/, `<display>${code}</display>`)
+    : block.replace(/(<selection>|$)/, `<display>${code}</display>$1`);
+  s.out = s.out.replace(/<displayProperties>[\s\S]*?<\/displayProperties>/, `<displayProperties>${inner}</displayProperties>`);
+  s.changes.push(`display ${display.trim().toLowerCase()}`);
+}
+
+function applyQueryFilterValues(s: CharacteristicEdit, args: CharacteristicProperties): void {
+  const filter = s.out.match(/<queryFilterValue\b[^>]*\/>/)?.[0];
   let newFilter = filter;
   for (const [arg, attribute, table] of [
     ['filter_values_query_definition', 'forQueryDefinition', FILTER_DEFINITION_CODES],
@@ -353,11 +374,31 @@ export function applyCharacteristicProperties(xml: string, args: CharacteristicP
     newFilter = new RegExp(`\\s${attribute}="[^"]*"`).test(newFilter)
       ? newFilter.replace(new RegExp(`\\s${attribute}="[^"]*"`), ` ${attribute}="${code}"`)
       : newFilter.replace(/\/>$/, ` ${attribute}="${code}"/>`);
-    changes.push(`${arg.replace(/_/g, ' ')} ${value.trim().toLowerCase()}`);
+    s.changes.push(`${arg.replace(/_/g, ' ')} ${value.trim().toLowerCase()}`);
   }
-  if (filter && newFilter && newFilter !== filter) out = out.replace(filter, newFilter);
+  if (filter && newFilter && newFilter !== filter) s.out = s.out.replace(filter, newFilter);
+}
 
-  return { xml: out, changes };
+/**
+ * The settings of a characteristic on the General and BI Clients pages: data type, length, output
+ * length and conversion routine, high cardinality, authorization relevance, the display in a
+ * query and where the filter values of a query come from. The output length follows a longer
+ * length, as in the editor; whether a data type or length change is possible with the data that
+ * exists is decided by the activation.
+ */
+export function applyCharacteristicProperties(xml: string, args: CharacteristicProperties): { xml: string; changes: string[] } {
+  const s: CharacteristicEdit = { out: xml, changes: [] };
+
+  applyCharacteristicDataType(s, args.data_type);
+  applyLength(s, args);
+  applyOutputLength(s, args.output_length);
+  applyConversionRoutine(s, args.conversion_routine);
+  applyBooleanSetting(s, args.authorization_relevant, 'authorizationRelevant', ['documentProperty', 'displayProperties'], 'authorization relevant');
+  applyBooleanSetting(s, args.high_cardinality, 'highCardinality', ['bexMap', 'compoundParent', 'attributeN', 'runtimeProperties'], 'high cardinality');
+  applyDisplay(s, args.display);
+  applyQueryFilterValues(s, args);
+
+  return { xml: s.out, changes: s.changes };
 }
 
 /**
