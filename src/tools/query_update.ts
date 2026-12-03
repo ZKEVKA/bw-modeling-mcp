@@ -663,27 +663,11 @@ export async function readForSave(
     if (diff && diff.missing.length > 0) {
       const logonName = logon ? `the logon language ${logon}` : 'the logon language';
       if (diff.lost.length > 0) {
-        const reason = purpose === 'copy'
-          ? `cannot be copied without losing texts. A copy takes over the texts of one language only and leaves ` +
-            `every element without a text in it empty.`
-          : `cannot be saved without losing texts. A save rewrites the texts of one ` +
-            `language and marks every element without a text in it as empty.`;
-        throw new Error(
-          `${objectName.toUpperCase()} ${reason} ${diff.missing.length} element(s) have ` +
-          `a text in the master language ${master} and none in ${logonName} (${listNames(diff.missing)}); ` +
-          `${diff.lost.length} element(s) have a text in ${logonName} and none in ${master} (${listNames(diff.lost)}). ` +
-          `Connect in ${master} and give the second group a description, then repeat the ${purpose === 'copy' ? 'copy' : 'edit'}.`
-        );
+        throw new Error(lostTextsMessage(objectName, purpose, diff, master, logonName));
       }
       result = inMaster;
       saveLanguage = master;
-      note = purpose === 'copy'
-        ? `Copied in ${master}, the master language of ${objectName.toUpperCase()}: ${diff.missing.length} element(s) ` +
-          `have no text in ${logonName} (${listNames(diff.missing)}), and a copy in that language would have left ` +
-          `them without a text. The description of the copy is stored in ${master}.`
-        : `Saved in ${master}, the master language of ${objectName.toUpperCase()}: ${diff.missing.length} element(s) ` +
-          `have no text in ${logonName} (${listNames(diff.missing)}), and a save in that language would have stored ` +
-          `them as empty. Descriptions set by this call are ${master} texts.`;
+      note = masterLanguageNote(objectName, purpose, diff.missing, master, logonName);
     }
   }
 
@@ -692,6 +676,44 @@ export async function readForSave(
     throw new Error(`No timestamp header on GET ${path} — cannot do optimistic locking.`);
   }
   return { body: result.body, timestamp, saveLanguage, language: saveLanguage ?? logon, note };
+}
+
+/** Error text of readForSave when neither the logon nor the master language keeps all texts. */
+function lostTextsMessage(
+  objectName: string,
+  purpose: 'save' | 'copy',
+  diff: { missing: string[]; lost: string[] },
+  master: string,
+  logonName: string,
+): string {
+  const reason = purpose === 'copy'
+    ? `cannot be copied without losing texts. A copy takes over the texts of one language only and leaves ` +
+      `every element without a text in it empty.`
+    : `cannot be saved without losing texts. A save rewrites the texts of one ` +
+      `language and marks every element without a text in it as empty.`;
+  return (
+    `${objectName.toUpperCase()} ${reason} ${diff.missing.length} element(s) have ` +
+    `a text in the master language ${master} and none in ${logonName} (${listNames(diff.missing)}); ` +
+    `${diff.lost.length} element(s) have a text in ${logonName} and none in ${master} (${listNames(diff.lost)}). ` +
+    `Connect in ${master} and give the second group a description, then repeat the ${purpose === 'copy' ? 'copy' : 'edit'}.`
+  );
+}
+
+/** Note of readForSave when the document is read and saved in the master language. */
+function masterLanguageNote(
+  objectName: string,
+  purpose: 'save' | 'copy',
+  missing: string[],
+  master: string,
+  logonName: string,
+): string {
+  return purpose === 'copy'
+    ? `Copied in ${master}, the master language of ${objectName.toUpperCase()}: ${missing.length} element(s) ` +
+      `have no text in ${logonName} (${listNames(missing)}), and a copy in that language would have left ` +
+      `them without a text. The description of the copy is stored in ${master}.`
+    : `Saved in ${master}, the master language of ${objectName.toUpperCase()}: ${missing.length} element(s) ` +
+      `have no text in ${logonName} (${listNames(missing)}), and a save in that language would have stored ` +
+      `them as empty. Descriptions set by this call are ${master} texts.`;
 }
 
 /**
@@ -834,6 +856,166 @@ export interface UpdateQueryLayoutArgs {
   transport?: string;
 }
 
+const LAYOUT_VALIDATORS = new Map<string, (op: LayoutOperation) => void>([
+  ['add', (op) => {
+    if (!op.infoobject) throw new Error('add requires an infoobject.');
+    if (!op.target || !['rows', 'columns', 'free'].includes(op.target)) {
+      throw new Error(`add requires a target of rows, columns, or free.`);
+    }
+  }],
+  ['remove', (op) => {
+    if (!op.infoobject) throw new Error('remove requires an infoobject.');
+  }],
+  ['add_structure', (op) => {
+    if (!op.structure_name) throw new Error('add_structure requires a structure_name.');
+    if (!op.target || !['rows', 'columns'].includes(op.target)) {
+      throw new Error('add_structure requires a target of rows or columns.');
+    }
+  }],
+  ['remove_structure', (op) => {
+    if (!op.structure_name) throw new Error('remove_structure requires a structure_name.');
+  }],
+]);
+
+function validateLayoutOperation(op: LayoutOperation): void {
+  const validate = LAYOUT_VALIDATORS.get(op.action);
+  if (!validate) {
+    throw new Error(`Invalid action '${op.action}' (expected add, remove, add_structure, or remove_structure).`);
+  }
+  validate(op);
+}
+
+function applyLayoutAdd(doc: string, op: LayoutOperation, summary: string[]): string {
+  const iobj = op.infoobject!.toUpperCase();
+  if (matchDimensionElement(doc, iobj)) {
+    throw new Error(
+      `InfoObject '${iobj}' is already present in the query layout (rows/columns/free).`
+    );
+  }
+  const descEsc = escapeXml(op.description ?? iobj);
+  const vid = allocateVirtualId(doc);
+  const dimFragment = buildLayoutDimension(op.target!, vid, iobj, descEsc, op.description !== undefined);
+  doc = spliceBefore(doc, '<Qry:runtimeProperties', dimFragment, 'layout add: dimension insertion point');
+  const selFragment =
+    `<Qry:selections xsi:type="Qry:StandardFilterSelection" dimension="${vid}" infoObject="${iobj}" usageType="asStartValue"/>`;
+  doc = insertIntoFilter(doc, selFragment, 'layout add: filter bookkeeping entry');
+  summary.push(`add ${iobj} to ${op.target}`);
+  return doc;
+}
+
+function applyLayoutRemove(doc: string, op: LayoutOperation, summary: string[]): string {
+  const iobj = op.infoobject!.toUpperCase();
+  const dim = matchDimensionElement(doc, iobj);
+  if (!dim) {
+    throw new Error(`InfoObject '${iobj}' is not present in the query layout (rows/columns/free).`);
+  }
+  doc = doc.slice(0, dim.start) + doc.slice(dim.end);
+  if (dim.id) {
+    doc = removeFilterSelectionsMatching(
+      doc,
+      (ot) => ot.includes(`dimension="${dim.id}"`) && ot.includes('usageType="asStartValue"')
+    );
+  }
+  summary.push(`remove ${iobj} from ${dim.container}`);
+  return doc;
+}
+
+function applyLayoutAddStructure(
+  doc: string,
+  op: LayoutOperation,
+  summary: string[],
+  resolvedStructures: Map<string, ResolvedStructure>,
+): string {
+  const resolved = resolvedStructures.get(`${op.target}:${op.structure_name!.toLowerCase()}`)!;
+  if (findContainerByStructureId(doc, resolved.structureId)) {
+    throw new Error(`Structure '${resolved.technicalName}' is already present in the query layout.`);
+  }
+  const isKeyFigureStructure = resolved.infoObjectName === '1KYFNM';
+  if (isKeyFigureStructure && findKeyFigureStructure(doc)) {
+    throw new Error(
+      `The query already has a key figure structure (1KYFNM); it can carry at most one. ` +
+      `Remove the existing one before adding '${resolved.technicalName}'.`
+    );
+  }
+  // Carry the structure's referenced CKFs/RKFs into the document (dedup by id).
+  for (const extra of resolved.extraSubComponents) {
+    if (!hasSubComponentId(doc, extra.id)) {
+      doc = insertSubComponent(doc, extra.xml);
+    }
+  }
+  // Insert the container element (keeps the structure's own identity).
+  doc = spliceBefore(doc, '<Qry:runtimeProperties', resolved.containerXml, 'add_structure: container insertion');
+  if (isKeyFigureStructure && !mainComponentHasFirstCustomDimension(doc)) {
+    doc = setFirstCustomDimension(doc, resolved.structureId);
+    const selFragment =
+      `<Qry:selections xsi:type="Qry:StandardFilterSelection" dimension="${resolved.structureId}" infoObject="1KYFNM" usageType="asStartValue"/>`;
+    doc = insertIntoFilter(doc, selFragment, 'add_structure: key figure bookkeeping entry');
+  }
+  summary.push(`add structure ${resolved.technicalName} to ${op.target}`);
+  return doc;
+}
+
+/** Refuse if any remaining formula operand references one of the structure's members. */
+function assertStructureMembersUnreferenced(doc: string, struct: { start: number; end: number; element: string }, nameUpper: string): void {
+  const memberIds = new Set<string>();
+  const idRe = /<Qry:(?:members|childMembers)\b[^>]*?\bid="([^"]+)"/g;
+  let im: RegExpExecArray | null;
+  while ((im = idRe.exec(struct.element)) !== null) memberIds.add(im[1]);
+  const rest = doc.slice(0, struct.start) + doc.slice(struct.end);
+  const referencedBy = [...memberIds].filter((id) => new RegExp(`\\bmember="${escapeRegex(id)}"`).test(rest));
+  if (referencedBy.length > 0) {
+    throw new Error(
+      `Cannot remove structure '${nameUpper}': its members are referenced by remaining formula ` +
+      `operands (member ids: ${referencedBy.join(', ')}). Remove those formulas first.`
+    );
+  }
+}
+
+/**
+ * Collect the CKF/RKF component ids the structure referenced, for cleanup:
+ * the SelectionTokenForComponent tokens (component="…") and every CINLink
+ * defaultHint value (order-independent — the GET form lists value before type).
+ */
+function structureComponentRefs(element: string): Set<string> {
+  const refIds = new Set<string>();
+  for (const cm of element.matchAll(/\bcomponent="([^"]+)"/g)) refIds.add(cm[1]);
+  for (const dh of element.matchAll(/<Qry:defaultHint>[\s\S]*?<\/Qry:defaultHint>/g)) {
+    if (dh[0].includes('<Qry:type>CINLink</Qry:type>')) {
+      const v = dh[0].match(/<Qry:value>([^<]+)<\/Qry:value>/)?.[1];
+      if (v) refIds.add(v);
+    }
+  }
+  return refIds;
+}
+
+function applyLayoutRemoveStructure(doc: string, op: LayoutOperation, summary: string[]): string {
+  const nameUpper = op.structure_name!.toUpperCase();
+  const struct = findReusableStructureContainer(doc, nameUpper);
+  if (!struct) {
+    throw new Error(`Reusable structure '${nameUpper}' is not present in the query layout.`);
+  }
+  assertStructureMembersUnreferenced(doc, struct, nameUpper);
+  const refIds = structureComponentRefs(struct.element);
+  // Remove the container, its bookkeeping selection, and firstCustomDimension.
+  doc = doc.slice(0, struct.start) + doc.slice(struct.end);
+  if (struct.id) {
+    doc = removeFilterSelectionsMatching(
+      doc,
+      (ot) => ot.includes(`dimension="${struct.id}"`) && ot.includes('usageType="asStartValue"')
+    );
+    doc = clearFirstCustomDimension(doc, struct.id);
+  }
+  // Drop now-unreferenced subComponents.
+  for (const id of refIds) {
+    const stillUsed =
+      new RegExp(`\\bcomponent="${escapeRegex(id)}"`).test(doc) ||
+      doc.includes(`<Qry:value>${id}</Qry:value>`);
+    if (!stillUsed) doc = removeSubComponentById(doc, id);
+  }
+  summary.push(`remove structure ${nameUpper} from ${struct.container}`);
+  return doc;
+}
+
 /**
  * bw_update_query_layout — add or remove characteristics in the rows, columns, or
  * free-characteristics area of an existing BW Query, and add or remove references
@@ -848,25 +1030,7 @@ export async function bwUpdateQueryLayout(
   if (!Array.isArray(ops) || ops.length === 0) {
     throw new Error('operations must be a non-empty array.');
   }
-  for (const op of ops) {
-    if (op.action === 'add') {
-      if (!op.infoobject) throw new Error('add requires an infoobject.');
-      if (!op.target || !['rows', 'columns', 'free'].includes(op.target)) {
-        throw new Error(`add requires a target of rows, columns, or free.`);
-      }
-    } else if (op.action === 'remove') {
-      if (!op.infoobject) throw new Error('remove requires an infoobject.');
-    } else if (op.action === 'add_structure') {
-      if (!op.structure_name) throw new Error('add_structure requires a structure_name.');
-      if (!op.target || !['rows', 'columns'].includes(op.target)) {
-        throw new Error('add_structure requires a target of rows or columns.');
-      }
-    } else if (op.action === 'remove_structure') {
-      if (!op.structure_name) throw new Error('remove_structure requires a structure_name.');
-    } else {
-      throw new Error(`Invalid action '${op.action}' (expected add, remove, add_structure, or remove_structure).`);
-    }
-  }
+  for (const op of ops) validateLayoutOperation(op);
 
   // Resolve every referenced structure up front: the mutate callback is synchronous
   // but structure resolution needs HTTP GETs. Each distinct structure is fetched once.
@@ -885,108 +1049,13 @@ export async function bwUpdateQueryLayout(
     let doc = xml;
     for (const op of ops) {
       if (op.action === 'add') {
-        const iobj = op.infoobject!.toUpperCase();
-        if (matchDimensionElement(doc, iobj)) {
-          throw new Error(
-            `InfoObject '${iobj}' is already present in the query layout (rows/columns/free).`
-          );
-        }
-        const descEsc = escapeXml(op.description ?? iobj);
-        const vid = allocateVirtualId(doc);
-        const dimFragment = buildLayoutDimension(op.target!, vid, iobj, descEsc, op.description !== undefined);
-        doc = spliceBefore(doc, '<Qry:runtimeProperties', dimFragment, 'layout add: dimension insertion point');
-        const selFragment =
-          `<Qry:selections xsi:type="Qry:StandardFilterSelection" dimension="${vid}" infoObject="${iobj}" usageType="asStartValue"/>`;
-        doc = insertIntoFilter(doc, selFragment, 'layout add: filter bookkeeping entry');
-        summary.push(`add ${iobj} to ${op.target}`);
+        doc = applyLayoutAdd(doc, op, summary);
       } else if (op.action === 'remove') {
-        const iobj = op.infoobject!.toUpperCase();
-        const dim = matchDimensionElement(doc, iobj);
-        if (!dim) {
-          throw new Error(`InfoObject '${iobj}' is not present in the query layout (rows/columns/free).`);
-        }
-        doc = doc.slice(0, dim.start) + doc.slice(dim.end);
-        if (dim.id) {
-          doc = removeFilterSelectionsMatching(
-            doc,
-            (ot) => ot.includes(`dimension="${dim.id}"`) && ot.includes('usageType="asStartValue"')
-          );
-        }
-        summary.push(`remove ${iobj} from ${dim.container}`);
+        doc = applyLayoutRemove(doc, op, summary);
       } else if (op.action === 'add_structure') {
-        const resolved = resolvedStructures.get(`${op.target}:${op.structure_name!.toLowerCase()}`)!;
-        if (findContainerByStructureId(doc, resolved.structureId)) {
-          throw new Error(`Structure '${resolved.technicalName}' is already present in the query layout.`);
-        }
-        const isKeyFigureStructure = resolved.infoObjectName === '1KYFNM';
-        if (isKeyFigureStructure && findKeyFigureStructure(doc)) {
-          throw new Error(
-            `The query already has a key figure structure (1KYFNM); it can carry at most one. ` +
-            `Remove the existing one before adding '${resolved.technicalName}'.`
-          );
-        }
-        // Carry the structure's referenced CKFs/RKFs into the document (dedup by id).
-        for (const extra of resolved.extraSubComponents) {
-          if (!hasSubComponentId(doc, extra.id)) {
-            doc = insertSubComponent(doc, extra.xml);
-          }
-        }
-        // Insert the container element (keeps the structure's own identity).
-        doc = spliceBefore(doc, '<Qry:runtimeProperties', resolved.containerXml, 'add_structure: container insertion');
-        if (isKeyFigureStructure && !mainComponentHasFirstCustomDimension(doc)) {
-          doc = setFirstCustomDimension(doc, resolved.structureId);
-          const selFragment =
-            `<Qry:selections xsi:type="Qry:StandardFilterSelection" dimension="${resolved.structureId}" infoObject="1KYFNM" usageType="asStartValue"/>`;
-          doc = insertIntoFilter(doc, selFragment, 'add_structure: key figure bookkeeping entry');
-        }
-        summary.push(`add structure ${resolved.technicalName} to ${op.target}`);
+        doc = applyLayoutAddStructure(doc, op, summary, resolvedStructures);
       } else if (op.action === 'remove_structure') {
-        const nameUpper = op.structure_name!.toUpperCase();
-        const struct = findReusableStructureContainer(doc, nameUpper);
-        if (!struct) {
-          throw new Error(`Reusable structure '${nameUpper}' is not present in the query layout.`);
-        }
-        // Refuse if any remaining formula operand references one of the structure's members.
-        const memberIds = new Set<string>();
-        const idRe = /<Qry:(?:members|childMembers)\b[^>]*?\bid="([^"]+)"/g;
-        let im: RegExpExecArray | null;
-        while ((im = idRe.exec(struct.element)) !== null) memberIds.add(im[1]);
-        const rest = doc.slice(0, struct.start) + doc.slice(struct.end);
-        const referencedBy = [...memberIds].filter((id) => new RegExp(`\\bmember="${escapeRegex(id)}"`).test(rest));
-        if (referencedBy.length > 0) {
-          throw new Error(
-            `Cannot remove structure '${nameUpper}': its members are referenced by remaining formula ` +
-            `operands (member ids: ${referencedBy.join(', ')}). Remove those formulas first.`
-          );
-        }
-        // Collect the CKF/RKF component ids the structure referenced, for cleanup:
-        // the SelectionTokenForComponent tokens (component="…") and every CINLink
-        // defaultHint value (order-independent — the GET form lists value before type).
-        const refIds = new Set<string>();
-        for (const cm of struct.element.matchAll(/\bcomponent="([^"]+)"/g)) refIds.add(cm[1]);
-        for (const dh of struct.element.matchAll(/<Qry:defaultHint>[\s\S]*?<\/Qry:defaultHint>/g)) {
-          if (dh[0].includes('<Qry:type>CINLink</Qry:type>')) {
-            const v = dh[0].match(/<Qry:value>([^<]+)<\/Qry:value>/)?.[1];
-            if (v) refIds.add(v);
-          }
-        }
-        // Remove the container, its bookkeeping selection, and firstCustomDimension.
-        doc = doc.slice(0, struct.start) + doc.slice(struct.end);
-        if (struct.id) {
-          doc = removeFilterSelectionsMatching(
-            doc,
-            (ot) => ot.includes(`dimension="${struct.id}"`) && ot.includes('usageType="asStartValue"')
-          );
-          doc = clearFirstCustomDimension(doc, struct.id);
-        }
-        // Drop now-unreferenced subComponents.
-        for (const id of refIds) {
-          const stillUsed =
-            new RegExp(`\\bcomponent="${escapeRegex(id)}"`).test(doc) ||
-            doc.includes(`<Qry:value>${id}</Qry:value>`);
-          if (!stillUsed) doc = removeSubComponentById(doc, id);
-        }
-        summary.push(`remove structure ${nameUpper} from ${struct.container}`);
+        doc = applyLayoutRemoveStructure(doc, op, summary);
       }
     }
     return doc;
@@ -1250,6 +1319,87 @@ export async function resolveVariable(client: BwClient, variableName: string): P
   return { componentId, characteristic, subComponentXml, extraSubComponents };
 }
 
+const FILTER_VALIDATORS = new Map<string, (op: FilterOperation) => void>([
+  ['set_values', (op) => {
+    if (!op.infoobject) throw new Error('set_values requires an infoobject.');
+    if (!Array.isArray(op.values) || op.values.length === 0) {
+      throw new Error(`set_values on '${op.infoobject}' requires a non-empty values array.`);
+    }
+  }],
+  ['set_variable', (op) => {
+    if (!op.variable_name) throw new Error('set_variable requires a variable_name.');
+  }],
+  ['remove', (op) => {
+    if (!op.infoobject) throw new Error('remove requires an infoobject.');
+  }],
+]);
+
+function validateFilterOperation(op: FilterOperation): void {
+  const validate = FILTER_VALIDATORS.get(op.action);
+  if (!validate) {
+    throw new Error(`Invalid action '${op.action}' (expected set_values, set_variable, or remove).`);
+  }
+  validate(op);
+}
+
+function applyFilterSetValues(doc: string, op: FilterOperation, summary: string[]): string {
+  const iobj = op.infoobject!.toUpperCase();
+  const tokens = op.values!.map(buildFilterToken).join('\n  ');
+  doc = upsertFilterSelection(doc, iobj, tokens);
+  summary.push(`set ${op.values!.length} value(s) on ${iobj}`);
+  return doc;
+}
+
+function applyFilterSetVariable(
+  doc: string,
+  op: FilterOperation,
+  summary: string[],
+  resolvedVars: Map<string, ResolvedVariable>,
+): string {
+  const resolved = resolvedVars.get(op.variable_name!.toLowerCase())!;
+  // A provider with field-based names carries the characteristic under another name than
+  // the variable's reference characteristic, so a given infoobject wins.
+  const iobj = (op.infoobject ?? resolved.characteristic).toUpperCase();
+  // Embed the variable definition (and its transitive references) as
+  // subComponents before mainComponent, skipping any already present.
+  if (!hasSubComponentId(doc, resolved.componentId)) {
+    doc = insertSubComponent(doc, resolved.subComponentXml);
+  }
+  for (const extra of resolved.extraSubComponents) {
+    if (!hasSubComponentId(doc, extra.id)) {
+      doc = insertSubComponent(doc, extra.xml);
+    }
+  }
+  const tokens = buildVariableToken(resolved.componentId);
+  doc = upsertFilterSelection(doc, iobj, tokens);
+  summary.push(`set variable ${op.variable_name!.toUpperCase()} on ${iobj}`);
+  return doc;
+}
+
+function applyFilterRemove(doc: string, op: FilterOperation, summary: string[]): string {
+  const iobj = op.infoobject!.toUpperCase();
+  const found = findFilterSelection(
+    doc,
+    (ot) => ot.includes(`infoObject="${iobj}"`) && ot.includes('usageType="asFilter"')
+  );
+  if (!found) {
+    throw new Error(`No asFilter selection found for InfoObject '${iobj}'.`);
+  }
+  // Capture variable ids referenced by this selection before removing it.
+  const varIds = [...found.full.matchAll(/\bvariable="([^"]+)"/g)].map((m) => m[1]);
+  doc = doc.slice(0, found.start) + doc.slice(found.end);
+  // Drop the variable subComponent when no remaining token references it.
+  // This scan stays document-wide on purpose: member groups elsewhere can
+  // also reference a variable by id.
+  for (const varId of varIds) {
+    if (!new RegExp(`\\bvariable="${escapeRegex(varId)}"`).test(doc)) {
+      doc = removeSubComponentById(doc, varId);
+    }
+  }
+  summary.push(`remove filter on ${iobj}`);
+  return doc;
+}
+
 /**
  * bw_update_query_filter — set or remove fixed restrictions (single values,
  * intervals, exclusions) and variable references on characteristics of an
@@ -1264,20 +1414,7 @@ export async function bwUpdateQueryFilter(
   if (!Array.isArray(ops) || ops.length === 0) {
     throw new Error('operations must be a non-empty array.');
   }
-  for (const op of ops) {
-    if (op.action === 'set_values') {
-      if (!op.infoobject) throw new Error('set_values requires an infoobject.');
-      if (!Array.isArray(op.values) || op.values.length === 0) {
-        throw new Error(`set_values on '${op.infoobject}' requires a non-empty values array.`);
-      }
-    } else if (op.action === 'set_variable') {
-      if (!op.variable_name) throw new Error('set_variable requires a variable_name.');
-    } else if (op.action === 'remove') {
-      if (!op.infoobject) throw new Error('remove requires an infoobject.');
-    } else {
-      throw new Error(`Invalid action '${op.action}' (expected set_values, set_variable, or remove).`);
-    }
-  }
+  for (const op of ops) validateFilterOperation(op);
 
   // Resolve every referenced variable up front: the mutate callback is synchronous
   // but variable resolution needs HTTP GETs. Each distinct variable is fetched once.
@@ -1296,49 +1433,11 @@ export async function bwUpdateQueryFilter(
     let doc = xml;
     for (const op of ops) {
       if (op.action === 'set_values') {
-        const iobj = op.infoobject!.toUpperCase();
-        const tokens = op.values!.map(buildFilterToken).join('\n  ');
-        doc = upsertFilterSelection(doc, iobj, tokens);
-        summary.push(`set ${op.values!.length} value(s) on ${iobj}`);
+        doc = applyFilterSetValues(doc, op, summary);
       } else if (op.action === 'set_variable') {
-        const resolved = resolvedVars.get(op.variable_name!.toLowerCase())!;
-        // A provider with field-based names carries the characteristic under another name than
-        // the variable's reference characteristic, so a given infoobject wins.
-        const iobj = (op.infoobject ?? resolved.characteristic).toUpperCase();
-        // Embed the variable definition (and its transitive references) as
-        // subComponents before mainComponent, skipping any already present.
-        if (!hasSubComponentId(doc, resolved.componentId)) {
-          doc = insertSubComponent(doc, resolved.subComponentXml);
-        }
-        for (const extra of resolved.extraSubComponents) {
-          if (!hasSubComponentId(doc, extra.id)) {
-            doc = insertSubComponent(doc, extra.xml);
-          }
-        }
-        const tokens = buildVariableToken(resolved.componentId);
-        doc = upsertFilterSelection(doc, iobj, tokens);
-        summary.push(`set variable ${op.variable_name!.toUpperCase()} on ${iobj}`);
+        doc = applyFilterSetVariable(doc, op, summary, resolvedVars);
       } else if (op.action === 'remove') {
-        const iobj = op.infoobject!.toUpperCase();
-        const found = findFilterSelection(
-          doc,
-          (ot) => ot.includes(`infoObject="${iobj}"`) && ot.includes('usageType="asFilter"')
-        );
-        if (!found) {
-          throw new Error(`No asFilter selection found for InfoObject '${iobj}'.`);
-        }
-        // Capture variable ids referenced by this selection before removing it.
-        const varIds = [...found.full.matchAll(/\bvariable="([^"]+)"/g)].map((m) => m[1]);
-        doc = doc.slice(0, found.start) + doc.slice(found.end);
-        // Drop the variable subComponent when no remaining token references it.
-        // This scan stays document-wide on purpose: member groups elsewhere can
-        // also reference a variable by id.
-        for (const varId of varIds) {
-          if (!new RegExp(`\\bvariable="${escapeRegex(varId)}"`).test(doc)) {
-            doc = removeSubComponentById(doc, varId);
-          }
-        }
-        summary.push(`remove filter on ${iobj}`);
+        doc = applyFilterRemove(doc, op, summary);
       }
     }
     return doc;
@@ -1719,12 +1818,8 @@ export function parseQueryHierarchy(xml: string): QueryHierarchyIndex | undefine
   const values: QueryHierarchyNode[] = [];
   const texts: QueryHierarchyNode[] = [];
   for (const m of xml.matchAll(/<node\b([^>]*?)\/?>/g)) {
-    const attr = (n: string) => unescapeXml(m[1].match(new RegExp(`\\b${n}="([^"]*)"`))?.[1] ?? '');
-    const iobj = attr('iobj');
-    if (iobj.startsWith('1HIER_REST')) continue;
-    const node: QueryHierarchyNode = { name: attr('ext'), internal: attr('int'), text: attr('txt'), textNode: iobj === TEXT_NODE };
-    if (!node.name && !node.internal) continue;
-    (node.textNode ? texts : values).push(node);
+    const node = parseHierarchyNode(m[1]);
+    if (node) (node.textNode ? texts : values).push(node);
   }
   const index: QueryHierarchyIndex = new Map();
   for (const n of values) {
@@ -1738,6 +1833,16 @@ export function parseQueryHierarchy(xml: string): QueryHierarchyIndex | undefine
   for (const n of values) for (const k of [n.name, n.internal]) index.set(kindKey('value', k), n);
   for (const n of texts) for (const k of [n.name, n.internal]) index.set(kindKey('text', k), n);
   return index;
+}
+
+/** One <node> of the hierarchy answer; undefined for the rest node and for a node without a name. */
+function parseHierarchyNode(attrs: string): QueryHierarchyNode | undefined {
+  const attr = (n: string) => unescapeXml(attrs.match(new RegExp(`\\b${n}="([^"]*)"`))?.[1] ?? '');
+  const iobj = attr('iobj');
+  if (iobj.startsWith('1HIER_REST')) return undefined;
+  const node: QueryHierarchyNode = { name: attr('ext'), internal: attr('int'), text: attr('txt'), textNode: iobj === TEXT_NODE };
+  if (!node.name && !node.internal) return undefined;
+  return node;
 }
 
 const kindKey = (kind: 'text' | 'value', name: string): string => `${kind}:${name.replace(/^0+(?=.)/, '')}`;
@@ -1796,7 +1901,7 @@ export function switchHierarchyInXml(
     const openTag = full.match(/^<Qry:tokens\b[^>]*?\/?>/)?.[0] ?? full;
     if (!openTag.includes('selectionType="nodes"') || !openTag.includes(`hierarchyName="${fromEsc}"`)) return full;
     count++;
-    let newOpen = openTag.replace(`hierarchyName="${fromEsc}"`, `hierarchyName="${toEsc}"`);
+    const newOpen = openTag.replace(`hierarchyName="${fromEsc}"`, `hierarchyName="${toEsc}"`);
     let body = full.slice(openTag.length);
     // The modeling tools write type before value, the server returns value first.
     body = body.replace(/<Qry:name>[\s\S]*?<\/Qry:name>/, (name) =>
@@ -1813,28 +1918,43 @@ export function switchHierarchyInXml(
     const named = targetIndex ? hierarchyNodesNamed(targetIndex, targetName) : {};
     const wasTextNode = /<Qry:toValue\b/.test(body);
     const target = (wasTextNode ? named.text ?? named.value : named.value ?? named.text) ?? targetIndex?.get(targetName);
-    if (target) {
-      const newFromValue = fromValue
-        .replace(/\binternalValue="[^"]*"/, `internalValue="${escapeXml(target.internal)}"`)
-        .replace(/<Qry:value>[^<]*<\/Qry:value>/, `<Qry:value>${escapeXml(target.name)}</Qry:value>`);
-      body = body.replace(fromValue, newFromValue);
-      body = body.replace(/\s*<Qry:toValue\b[\s\S]*?<\/Qry:toValue>/, '');
-      if (target.textNode) body = body.replace(newFromValue, `${newFromValue}\n      ${TEXT_NODE_TO_VALUE}`);
-      if (renamed !== undefined && renamed !== node) {
-        newOpen = newOpen.replace(/\s*fromValueDesc="[^"]*"/, '');
-        if (target.text) newOpen = newOpen.replace(/ selectionType="nodes"/, `$& fromValueDesc="${escapeXml(target.text)}"`);
-      }
-    } else if (renamed !== undefined && renamed !== node) {
-      const newEsc = escapeXml(renamed);
-      const newFromValue = fromValue
-        .replace(/\binternalValue="[^"]*"/, `internalValue="${newEsc}"`)
-        .replace(/<Qry:value>[^<]*<\/Qry:value>/, `<Qry:value>${newEsc}</Qry:value>`);
-      body = body.replace(fromValue, newFromValue);
-      newOpen = newOpen.replace(/\s*fromValueDesc="[^"]*"/, '');
-    }
+    const isRenamed = renamed !== undefined && renamed !== node;
+    if (target) return retargetNodeToken(newOpen, body, fromValue, target, isRenamed);
+    if (renamed !== undefined && isRenamed) return renameNodeToken(newOpen, body, fromValue, renamed);
     return newOpen + body;
   });
   return { xml: out, count };
+}
+
+/** Point a node token at the node of the target hierarchy: its internal key, name, kind and, when renamed, its text. */
+function retargetNodeToken(
+  openTag: string,
+  body: string,
+  fromValue: string,
+  target: QueryHierarchyNode,
+  isRenamed: boolean
+): string {
+  let newOpen = openTag;
+  const newFromValue = fromValue
+    .replace(/\binternalValue="[^"]*"/, `internalValue="${escapeXml(target.internal)}"`)
+    .replace(/<Qry:value>[^<]*<\/Qry:value>/, `<Qry:value>${escapeXml(target.name)}</Qry:value>`);
+  body = body.replace(fromValue, newFromValue);
+  body = body.replace(/\s*<Qry:toValue\b[\s\S]*?<\/Qry:toValue>/, '');
+  if (target.textNode) body = body.replace(newFromValue, `${newFromValue}\n      ${TEXT_NODE_TO_VALUE}`);
+  if (isRenamed) {
+    newOpen = newOpen.replace(/\s*fromValueDesc="[^"]*"/, '');
+    if (target.text) newOpen = newOpen.replace(/ selectionType="nodes"/, `$& fromValueDesc="${escapeXml(target.text)}"`);
+  }
+  return newOpen + body;
+}
+
+/** Rename a node token without a known target node; the stored text describes the old node and is dropped. */
+function renameNodeToken(openTag: string, body: string, fromValue: string, renamed: string): string {
+  const newEsc = escapeXml(renamed);
+  const newFromValue = fromValue
+    .replace(/\binternalValue="[^"]*"/, `internalValue="${newEsc}"`)
+    .replace(/<Qry:value>[^<]*<\/Qry:value>/, `<Qry:value>${newEsc}</Qry:value>`);
+  return openTag.replace(/\s*fromValueDesc="[^"]*"/, '') + body.replace(fromValue, newFromValue);
 }
 
 /**
@@ -1862,109 +1982,153 @@ async function checkHierarchyNodes(
   const provider = doc.match(/<Qry:mainComponent\b[^>]*?\bproviderName="([^"]+)"/)?.[1] ?? '';
 
   const cache = new Map<string, QueryHierarchyIndex | null>();
-  const key = (cha: string, hierarchy: string) => `${cha}|${hierarchy.toUpperCase()}`;
-  const nodesOf = async (cha: string, hierarchy: string): Promise<QueryHierarchyIndex | null> => {
-    const k = key(cha, hierarchy);
-    if (!cache.has(k)) {
-      let nodes: QueryHierarchyIndex | undefined | null;
-      try {
-        nodes = provider ? await readQueryHierarchy(client, cha, hierarchy, provider) : null;
-      } catch {
-        nodes = null;
-      }
-      if (nodes === undefined) throw new Error(`Characteristic ${cha} has no hierarchy named ${hierarchy.toUpperCase()}.`);
-      cache.set(k, nodes);
-    }
-    return cache.get(k)!;
-  };
-  const checkNode = (
-    nodes: QueryHierarchyIndex, cha: string, hierarchy: string, node: string, nodeType?: 'text' | 'value'
-  ) => {
-    const { text, value } = hierarchyNodesNamed(nodes, node);
-    const where = `Hierarchy ${hierarchy.toUpperCase()} of ${cha}`;
-    if (nodeType === 'text' || nodeType === 'value') {
-      const row = nodeType === 'text' ? text : value;
-      if (!row) {
-        const other = nodeType === 'text' ? value : text;
-        throw new Error(
-          `${where} has no ${nodeType === 'text' ? 'text node' : 'characteristic value'} '${node}'` +
-          (other ? `; '${node}' is a ${nodeType === 'text' ? 'characteristic value' : 'text node'} there.` : '.'),
-        );
-      }
-      return row;
-    }
-    if (text && value) {
-      throw new Error(
-        `${where} has '${node}' twice: as a text node ('${text.text || text.name}') and as a characteristic value ` +
-        `('${value.text || value.name}'). Pass node_type "text" or "value" with the value to say which one is meant.`,
-      );
-    }
-    const row = text ?? value ?? nodes.get(node);
-    if (!row) throw new Error(`${where} has no node '${node}'.`);
-    return row;
-  };
+  const nodesOf = (cha: string, hierarchy: string) => cachedQueryHierarchy(client, provider, cache, cha, hierarchy);
 
   for (const op of ops) {
     for (const r of op.restrictions ?? []) {
-      if (!r.hierarchy) continue;
-      const cha = r.infoobject.toUpperCase();
-      const nodes = await nodesOf(cha, r.hierarchy);
-      if (!nodes) {
-        // Unread hierarchy: the caller's word is all there is to tell the two kinds apart.
-        for (const v of r.values ?? []) if (v.node_type) v.value_node = v.node_type === 'value';
-        continue;
-      }
-      for (const v of r.values ?? []) {
-        const row = checkNode(nodes, cha, r.hierarchy, v.value, v.node_type);
-        v.value = row.name;
-        v.internal_value = row.internal;
-        v.value_node = !row.textNode;
-        if (v.description === undefined && row.text) v.description = row.text;
-      }
+      await resolveRestrictionNodes(r, nodesOf);
     }
   }
 
   for (const op of switches) {
     const to = op.to_hierarchy!;
-    switchTargets.set(op, (cha) => cache.get(key(cha, to)));
-    let scope: string;
-    if (op.member_id || op.description || op.component_name) {
-      // A member added earlier in the same call is not in the stored query yet.
-      try {
-        scope = resolveOneMember(
-          doc,
-          { member_id: op.member_id, description: op.description, component_name: op.component_name },
-          'switch_hierarchy',
-          kind
-        ).member.full;
-      } catch {
-        continue;
-      }
-    } else {
-      scope = findStructure(doc, kind)?.element ?? '';
-    }
-    const from = escapeXml(op.from_hierarchy!.toUpperCase());
-    for (const g of scope.matchAll(GROUPS_RE)) {
-      const cha = g[0].match(/^<Qry:groups\b[^>]*?\binfoObject="([^"]+)"/)?.[1];
-      if (!cha || !g[0].includes(`hierarchyName="${from}"`)) continue;
-      const nodes = await nodesOf(cha, op.to_hierarchy!);
-      if (!nodes) continue;
-      for (const t of g[0].matchAll(/<Qry:tokens\b[^>]*?(\/>|>[\s\S]*?<\/Qry:tokens>)/g)) {
-        const openTag = t[0].match(/^<Qry:tokens\b[^>]*?\/?>/)?.[0] ?? '';
-        if (!openTag.includes(`hierarchyName="${from}"`) || !openTag.includes('xsi:type="Qry:SelectionRange"')) continue;
-        const node = unescapeXml(t[0].match(/<Qry:fromValue\b[^>]*>[\s\S]*?<Qry:value>([^<]*)<\/Qry:value>/)?.[1] ?? '');
-        if (!node) continue;
-        // Existence only: where the target has the name as text node and as value, the switch
-        // keeps the kind the node has now.
-        const target = op.node_map?.[node] ?? node;
-        const named = hierarchyNodesNamed(nodes, target);
-        if (!named.text && !named.value && !nodes.get(target)) {
-          throw new Error(`Hierarchy ${op.to_hierarchy!.toUpperCase()} of ${cha} has no node '${target}'.`);
-        }
-      }
-    }
+    switchTargets.set(op, (cha) => cache.get(hierarchyCacheKey(cha, to)));
+    await checkSwitchTargets(doc, kind, op, nodesOf);
   }
   return switchTargets;
+}
+
+type HierarchyNodesOf = (cha: string, hierarchy: string) => Promise<QueryHierarchyIndex | null>;
+
+const hierarchyCacheKey = (cha: string, hierarchy: string) => `${cha}|${hierarchy.toUpperCase()}`;
+
+/** Read a hierarchy once per call; null when it cannot be read, an error when it does not exist. */
+async function cachedQueryHierarchy(
+  client: BwClient,
+  provider: string,
+  cache: Map<string, QueryHierarchyIndex | null>,
+  cha: string,
+  hierarchy: string
+): Promise<QueryHierarchyIndex | null> {
+  const k = hierarchyCacheKey(cha, hierarchy);
+  if (!cache.has(k)) {
+    let nodes: QueryHierarchyIndex | undefined | null;
+    try {
+      nodes = provider ? await readQueryHierarchy(client, cha, hierarchy, provider) : null;
+    } catch {
+      nodes = null;
+    }
+    if (nodes === undefined) throw new Error(`Characteristic ${cha} has no hierarchy named ${hierarchy.toUpperCase()}.`);
+    cache.set(k, nodes);
+  }
+  return cache.get(k)!;
+}
+
+/** Check the nodes of one restriction and complete them from the hierarchy. */
+async function resolveRestrictionNodes(r: KeyFigureRestriction, nodesOf: HierarchyNodesOf): Promise<void> {
+  if (!r.hierarchy) return;
+  const cha = r.infoobject.toUpperCase();
+  const nodes = await nodesOf(cha, r.hierarchy);
+  if (!nodes) {
+    // Unread hierarchy: the caller's word is all there is to tell the two kinds apart.
+    for (const v of r.values ?? []) if (v.node_type) v.value_node = v.node_type === 'value';
+    return;
+  }
+  for (const v of r.values ?? []) {
+    const row = checkHierarchyNode(nodes, cha, r.hierarchy, v.value, v.node_type);
+    v.value = row.name;
+    v.internal_value = row.internal;
+    v.value_node = !row.textNode;
+    if (v.description === undefined && row.text) v.description = row.text;
+  }
+}
+
+function checkHierarchyNode(
+  nodes: QueryHierarchyIndex, cha: string, hierarchy: string, node: string, nodeType?: 'text' | 'value'
+): QueryHierarchyNode {
+  const named = hierarchyNodesNamed(nodes, node);
+  const where = `Hierarchy ${hierarchy.toUpperCase()} of ${cha}`;
+  if (nodeType === 'text' || nodeType === 'value') return checkTypedHierarchyNode(named, where, node, nodeType);
+  const { text, value } = named;
+  if (text && value) {
+    throw new Error(
+      `${where} has '${node}' twice: as a text node ('${text.text || text.name}') and as a characteristic value ` +
+      `('${value.text || value.name}'). Pass node_type "text" or "value" with the value to say which one is meant.`,
+    );
+  }
+  const row = text ?? value ?? nodes.get(node);
+  if (!row) throw new Error(`${where} has no node '${node}'.`);
+  return row;
+}
+
+/** The node of the kind the caller named, or an error that says whether the other kind exists. */
+function checkTypedHierarchyNode(
+  named: { text?: QueryHierarchyNode; value?: QueryHierarchyNode },
+  where: string,
+  node: string,
+  nodeType: 'text' | 'value'
+): QueryHierarchyNode {
+  const isText = nodeType === 'text';
+  const row = isText ? named.text : named.value;
+  if (row) return row;
+  const other = isText ? named.value : named.text;
+  const wanted = isText ? 'text node' : 'characteristic value';
+  const otherKind = isText ? 'characteristic value' : 'text node';
+  throw new Error(
+    `${where} has no ${wanted} '${node}'` +
+    (other ? `; '${node}' is a ${otherKind} there.` : '.'),
+  );
+}
+
+/** The part of the stored structure a hierarchy switch applies to; undefined for a member not stored yet. */
+function switchScope(doc: string, kind: StructureKind, op: KeyFigureOperation): string | undefined {
+  if (!(op.member_id || op.description || op.component_name)) return findStructure(doc, kind)?.element ?? '';
+  // A member added earlier in the same call is not in the stored query yet.
+  try {
+    return resolveOneMember(
+      doc,
+      { member_id: op.member_id, description: op.description, component_name: op.component_name },
+      'switch_hierarchy',
+      kind
+    ).member.full;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Check that every node a hierarchy switch moves exists in the target hierarchy. */
+async function checkSwitchTargets(
+  doc: string,
+  kind: StructureKind,
+  op: KeyFigureOperation,
+  nodesOf: HierarchyNodesOf
+): Promise<void> {
+  const scope = switchScope(doc, kind, op);
+  if (scope === undefined) return;
+  const from = escapeXml(op.from_hierarchy!.toUpperCase());
+  for (const g of scope.matchAll(GROUPS_RE)) {
+    const cha = g[0].match(/^<Qry:groups\b[^>]*?\binfoObject="([^"]+)"/)?.[1];
+    if (!cha || !g[0].includes(`hierarchyName="${from}"`)) continue;
+    const nodes = await nodesOf(cha, op.to_hierarchy!);
+    if (!nodes) continue;
+    for (const t of g[0].matchAll(/<Qry:tokens\b[^>]*?(\/>|>[\s\S]*?<\/Qry:tokens>)/g)) {
+      checkSwitchToken(t[0], from, nodes, op, cha);
+    }
+  }
+}
+
+function checkSwitchToken(token: string, from: string, nodes: QueryHierarchyIndex, op: KeyFigureOperation, cha: string): void {
+  const openTag = token.match(/^<Qry:tokens\b[^>]*?\/?>/)?.[0] ?? '';
+  if (!openTag.includes(`hierarchyName="${from}"`) || !openTag.includes('xsi:type="Qry:SelectionRange"')) return;
+  const node = unescapeXml(token.match(/<Qry:fromValue\b[^>]*>[\s\S]*?<Qry:value>([^<]*)<\/Qry:value>/)?.[1] ?? '');
+  if (!node) return;
+  // Existence only: where the target has the name as text node and as value, the switch
+  // keeps the kind the node has now.
+  const target = op.node_map?.[node] ?? node;
+  const named = hierarchyNodesNamed(nodes, target);
+  if (!named.text && !named.value && !nodes.get(target)) {
+    throw new Error(`Hierarchy ${op.to_hierarchy!.toUpperCase()} of ${cha} has no node '${target}'.`);
+  }
 }
 
 /** Build a selection member of a characteristic structure, the form the modeling tools write. */
@@ -2185,39 +2349,43 @@ function resolveMemberReference(doc: string, ref: string, context: string): stri
 export function planningEl(memberXml: string, props: MemberProperties, doc: string): string {
   const own = memberXml.slice(0, memberOwnContentEnd(memberXml));
   const current = own.match(/<Qry:planning\b[^>]*?(\/>|>[\s\S]*?<\/Qry:planning>)/)?.[0] ?? '';
-  let inputModeXml = current.match(/<Qry:inputMode\b[^>]*\/>/)?.[0] ?? '<Qry:inputMode default="true"/>';
-  let disaggXml = current.match(/<Qry:disaggregation\b[^>]*\/>/)?.[0] ?? '<Qry:disaggregation default="true"/>';
-
-  if (props.input_mode !== undefined) {
-    if (props.input_mode === false) {
-      inputModeXml = '<Qry:inputMode default="true"/>';
-    } else if (INPUT_MODES.includes(props.input_mode)) {
-      inputModeXml = `<Qry:inputMode default="false" type="${props.input_mode}"/>`;
-    } else {
-      throw new Error(`input_mode must be one of ${INPUT_MODES.join(', ')}, or false.`);
-    }
-  }
-
-  if (props.disaggregation !== undefined) {
-    if (props.disaggregation === false) {
-      disaggXml = '<Qry:disaggregation default="true"/>';
-    } else if (DISAGGREGATIONS.includes(props.disaggregation)) {
-      let refAttr = '';
-      if (props.disaggregation_reference !== undefined) {
-        if (props.disaggregation !== 'absolute') {
-          throw new Error('disaggregation_reference is only meaningful with disaggregation "absolute".');
-        }
-        refAttr = ` reference="${resolveMemberReference(doc, props.disaggregation_reference, 'disaggregation_reference')}"`;
-      }
-      disaggXml = `<Qry:disaggregation default="false" type="${props.disaggregation}"${refAttr}/>`;
-    } else {
-      throw new Error(`disaggregation must be one of ${DISAGGREGATIONS.join(', ')}, or false.`);
-    }
-  } else if (props.disaggregation_reference !== undefined) {
-    throw new Error('disaggregation_reference requires disaggregation to be set as well.');
-  }
-
+  const inputModeXml = inputModeEl(current, props);
+  const disaggXml = disaggregationEl(current, props, doc);
   return `<Qry:planning>${inputModeXml}${disaggXml}</Qry:planning>`;
+}
+
+/** The inputMode element of planningEl: the requested setting, else the current one. */
+function inputModeEl(current: string, props: MemberProperties): string {
+  if (props.input_mode === undefined) {
+    return current.match(/<Qry:inputMode\b[^>]*\/>/)?.[0] ?? '<Qry:inputMode default="true"/>';
+  }
+  if (props.input_mode === false) return '<Qry:inputMode default="true"/>';
+  if (INPUT_MODES.includes(props.input_mode)) {
+    return `<Qry:inputMode default="false" type="${props.input_mode}"/>`;
+  }
+  throw new Error(`input_mode must be one of ${INPUT_MODES.join(', ')}, or false.`);
+}
+
+/** The disaggregation element of planningEl: the requested setting, else the current one. */
+function disaggregationEl(current: string, props: MemberProperties, doc: string): string {
+  if (props.disaggregation === undefined) {
+    if (props.disaggregation_reference !== undefined) {
+      throw new Error('disaggregation_reference requires disaggregation to be set as well.');
+    }
+    return current.match(/<Qry:disaggregation\b[^>]*\/>/)?.[0] ?? '<Qry:disaggregation default="true"/>';
+  }
+  if (props.disaggregation === false) return '<Qry:disaggregation default="true"/>';
+  if (!DISAGGREGATIONS.includes(props.disaggregation)) {
+    throw new Error(`disaggregation must be one of ${DISAGGREGATIONS.join(', ')}, or false.`);
+  }
+  let refAttr = '';
+  if (props.disaggregation_reference !== undefined) {
+    if (props.disaggregation !== 'absolute') {
+      throw new Error('disaggregation_reference is only meaningful with disaggregation "absolute".');
+    }
+    refAttr = ` reference="${resolveMemberReference(doc, props.disaggregation_reference, 'disaggregation_reference')}"`;
+  }
+  return `<Qry:disaggregation default="false" type="${props.disaggregation}"${refAttr}/>`;
 }
 
 /**
@@ -2251,49 +2419,65 @@ function isSelectionMember(memberXml: string): boolean {
   return /xsi:type="Qry:MemberSelection"/.test(openTag);
 }
 
-/** Apply a MemberProperties object to a member XML string (each field replaces its element). */
-export function applyMemberProperties(memberXml: string, props: MemberProperties, doc: string): string {
+function assertKnownMemberProperties(props: MemberProperties): void {
   // An unknown key would otherwise be dropped while the save still reports success.
   const unknown = Object.keys(props).filter((k) => !MEMBER_PROPERTY_KEYS.includes(k));
   if (unknown.length > 0) {
     throw new Error(`Unknown member propert${unknown.length > 1 ? 'ies' : 'y'}: ${unknown.join(', ')}. Known: ${MEMBER_PROPERTY_KEYS.join(', ')}.`);
   }
+}
+
+function memberExcAggEl(memberXml: string, ea: ExceptionAggregation | false): string {
+  if (normalizeExceptionAggregation(ea) && isSelectionMember(memberXml)) {
+    throw new Error(SELECTION_MEMBER_EXC_AGG_ERROR);
+  }
+  return excAggEl(ea);
+}
+
+function scalingEl(scaling: number | false): string {
+  if (scaling === false) return '<Qry:scaling default="true"/>';
+  if (Number.isInteger(scaling) && scaling >= 0 && scaling <= 9) {
+    return `<Qry:scaling default="false" number="${scaling}"/>`;
+  }
+  throw new Error('scaling must be an integer between 0 and 9 (a power of ten), or false.');
+}
+
+function decimalsEl(decimals: number): string {
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 9) {
+    throw new Error('decimals must be an integer between 0 and 9.');
+  }
+  return `<Qry:decimals default="false" number="${decimals}"/>`;
+}
+
+function hiddenEl(hidden: 'hide' | 'showAlways' | 'showNever' | false): string {
+  if (hidden === false) return '<Qry:hidden default="true"/>';
+  if (['hide', 'showAlways', 'showNever'].includes(hidden)) {
+    return `<Qry:hidden default="false" type="${hidden}"/>`;
+  }
+  throw new Error('hidden must be one of "hide", "showAlways", "showNever", or false.');
+}
+
+/** Apply a MemberProperties object to a member XML string (each field replaces its element). */
+export function applyMemberProperties(memberXml: string, props: MemberProperties, doc: string): string {
+  assertKnownMemberProperties(props);
   let out = memberXml;
   if (props.scaling !== undefined) {
-    if (props.scaling === false) {
-      out = setMemberChildElement(out, 'scaling', '<Qry:scaling default="true"/>');
-    } else if (Number.isInteger(props.scaling) && props.scaling >= 0 && props.scaling <= 9) {
-      out = setMemberChildElement(out, 'scaling', `<Qry:scaling default="false" number="${props.scaling}"/>`);
-    } else {
-      throw new Error('scaling must be an integer between 0 and 9 (a power of ten), or false.');
-    }
+    out = setMemberChildElement(out, 'scaling', scalingEl(props.scaling));
   }
   if (props.calculation !== undefined) {
     out = setMemberChildElement(out, 'calculation', calculationEl(out, props.calculation));
   }
   if (props.decimals !== undefined) {
-    if (!Number.isInteger(props.decimals) || props.decimals < 0 || props.decimals > 9) {
-      throw new Error('decimals must be an integer between 0 and 9.');
-    }
-    out = setMemberChildElement(out, 'decimals', `<Qry:decimals default="false" number="${props.decimals}"/>`);
+    out = setMemberChildElement(out, 'decimals', decimalsEl(props.decimals));
   }
   if (props.hidden !== undefined) {
-    if (props.hidden === false) {
-      out = setMemberChildElement(out, 'hidden', '<Qry:hidden default="true"/>');
-    } else if (['hide', 'showAlways', 'showNever'].includes(props.hidden)) {
-      out = setMemberChildElement(out, 'hidden', `<Qry:hidden default="false" type="${props.hidden}"/>`);
-    } else {
-      throw new Error('hidden must be one of "hide", "showAlways", "showNever", or false.');
-    }
+    out = setMemberChildElement(out, 'hidden', hiddenEl(props.hidden));
   }
   if (props.sign_inversion !== undefined) {
     out = setMemberChildElement(out, 'signInversion', `<Qry:signInversion default="false" invert="${props.sign_inversion ? 'true' : 'false'}"/>`);
   }
   if (props.exception_aggregation !== undefined) {
-    if (normalizeExceptionAggregation(props.exception_aggregation) && isSelectionMember(out)) {
-      throw new Error(SELECTION_MEMBER_EXC_AGG_ERROR);
-    }
-    out = setMemberChildElement(out, 'exceptionAggregation', excAggEl(props.exception_aggregation));
+    out = setMemberChildElement(out, 'exceptionAggregation', memberExcAggEl(out, props.exception_aggregation));
   }
   if (props.description !== undefined) {
     out = setMemberChildElement(out, 'description', descriptionEl(escapeXml(props.description), true));
@@ -2533,37 +2717,7 @@ export function renderFormulaNode(
         'structure, constants and formula variables only; key figures come from the key figure structure.'
     );
   }
-  if (type === 'operator') {
-    const rawCode = String(node['code'] ?? '');
-    if (!rawCode) throw new Error('Formula operator node requires a code.');
-    const code = rawCode.toUpperCase();
-    if (code === 'LEAF') {
-      // BW encodes LEAF as a dedicated nullary token, not a prefix operator. Emitting it
-      // as a zero-child prefix operator makes the generator report the calculation function
-      // as blank ("Berechnungsfunktion nicht unterstützt", HTTP 500) and saves the query
-      // inconsistent. Reject client-side until a dedicated LEAF token is implemented.
-      throw new Error(
-        "Formula operator 'LEAF' is not supported by add_formula: BW requires a dedicated " +
-        'nullary token encoding, and a zero-operand prefix operator is rejected by the query generator.'
-      );
-    }
-    const operands = Array.isArray(node['operands']) ? (node['operands'] as FormulaNode[]) : [];
-    const arity = FORMULA_OPERATOR_ARITY[code];
-    if (arity) {
-      const [min, max] = arity;
-      if (operands.length < min || operands.length > max) {
-        const expected = min === max ? `${min}` : `${min}-${max}`;
-        throw new Error(
-          `Formula operator '${code}' expects ${expected} operand(s) but got ${operands.length}.`
-        );
-      }
-    } else if (operands.length === 0) {
-      throw new Error(`Formula operator '${code}' requires at least one operand.`);
-    }
-    const xsiType = ['+', '-', '*', '/'].includes(code) ? 'Qry:FormulaInfixOperator' : 'Qry:FormulaPrefixOperator';
-    const children = operands.map((o) => renderFormulaNode(o, doc, 'Qry:childToken', operand, kind)).join('');
-    return `<${tag} xsi:type="${xsiType}" code="${escapeXml(code)}">${children}</${tag}>`;
-  }
+  if (type === 'operator') return renderFormulaOperator(node, doc, tag, operand, kind);
   if (type === 'member') {
     const { member } = resolveOneMember(
       doc,
@@ -2573,65 +2727,9 @@ export function renderFormulaNode(
     );
     return `<${tag} xsi:type="Qry:FormulaMemberOperand" member="${member.id}" operandType="Member"/>`;
   }
-  if (type === 'component') {
-    const name = node['component_name'];
-    if (!name) throw new Error('Formula component operand requires component_name.');
-    const nameUpper = String(name).toUpperCase();
-    // A query formula must reference a STRUCTURE MEMBER, never a component id
-    // directly (operandType="Formula" is rejected by the query generator, see the
-    // 2026-07-10 addendum). Resolve the component to the member that wraps it.
-    const componentId = findSubComponentIdByTechnicalName(doc, nameUpper);
-    if (!componentId) {
-      throw new Error(
-        `Formula component operand: '${nameUpper}' is not embedded in the query — ` +
-        `add the component as a structure member first.`
-      );
-    }
-    const cd = findKeyFigureStructure(doc);
-    const needle = `component="${componentId}"`;
-    const refs: { id: string; description: string }[] = [];
-    if (cd) {
-      const memberRe = /<Qry:members\b[^>]*?(\/>|>[\s\S]*?<\/Qry:members>)/g;
-      let mm: RegExpExecArray | null;
-      while ((mm = memberRe.exec(cd.element)) !== null) {
-        const full = mm[0];
-        if (full.includes(needle)) {
-          refs.push({
-            id: full.match(/^<Qry:members\b[^>]*?\bid="([^"]+)"/)?.[1] ?? '',
-            description: full.match(/<Qry:description\b[^>]*\bvalue="([^"]*)"/)?.[1] ?? '',
-          });
-        }
-      }
-    }
-    if (refs.length === 0) {
-      throw new Error(
-        `Formula component operand: no structure member references component '${nameUpper}' — ` +
-        `add the component as a structure member first.`
-      );
-    }
-    if (refs.length > 1) {
-      const list = refs.map((r) => `${r.id} (${r.description})`).join('; ');
-      throw new Error(
-        `Formula component operand: component '${nameUpper}' is referenced by ${refs.length} members: ${list}. ` +
-        `Use a { "type": "member", member_id: "..." } operand to pick exactly one.`
-      );
-    }
-    return `<${tag} xsi:type="Qry:FormulaMemberOperand" member="${refs[0].id}" operandType="Member"/>`;
-  }
-  if (type === 'variable') {
-    const nameUpper = String(node['variable_name'] ?? '').toUpperCase();
-    if (!nameUpper) throw new Error('Formula variable operand requires variable_name.');
-    const componentId = findSubComponentIdByTechnicalName(doc, nameUpper);
-    if (!componentId) {
-      throw new Error(`Formula variable operand: variable '${nameUpper}' is not embedded in the query.`);
-    }
-    return `<${tag} xsi:type="Qry:FormulaMemberOperand" member="${componentId}" operandType="Variable"/>`;
-  }
-  if (type === 'key_figure') {
-    const name = node['name'];
-    if (!name) throw new Error('Formula key_figure operand requires name.');
-    return `<${tag} xsi:type="Qry:FormulaIObjectOperand" infoObject="${escapeXml(String(name).toUpperCase())}"/>`;
-  }
+  if (type === 'component') return renderFormulaComponent(node, doc, tag);
+  if (type === 'variable') return renderFormulaVariable(node, doc, tag);
+  if (type === 'key_figure') return renderFormulaKeyFigure(node, tag);
   if (type === 'constant') {
     if (node['value'] === undefined || node['value'] === null) throw new Error('Formula constant operand requires value.');
     return `<${tag} xsi:type="Qry:FormulaConstant" value="${escapeXml(String(node['value']))}"/>`;
@@ -2639,6 +2737,115 @@ export function renderFormulaNode(
   throw new Error(
     `Unknown formula node type '${String(type)}' (expected operator, member, component, variable, key_figure, or constant).`
   );
+}
+
+function renderFormulaVariable(node: FormulaNode, doc: string, tag: string): string {
+  const nameUpper = String(node['variable_name'] ?? '').toUpperCase();
+  if (!nameUpper) throw new Error('Formula variable operand requires variable_name.');
+  const componentId = findSubComponentIdByTechnicalName(doc, nameUpper);
+  if (!componentId) {
+    throw new Error(`Formula variable operand: variable '${nameUpper}' is not embedded in the query.`);
+  }
+  return `<${tag} xsi:type="Qry:FormulaMemberOperand" member="${componentId}" operandType="Variable"/>`;
+}
+
+function renderFormulaKeyFigure(node: FormulaNode, tag: string): string {
+  const name = node['name'];
+  if (!name) throw new Error('Formula key_figure operand requires name.');
+  return `<${tag} xsi:type="Qry:FormulaIObjectOperand" infoObject="${escapeXml(String(name).toUpperCase())}"/>`;
+}
+
+function renderFormulaOperator(
+  node: FormulaNode,
+  doc: string,
+  tag: string,
+  operand: FormulaOperandHook | undefined,
+  kind: StructureKind
+): string {
+  const rawCode = String(node['code'] ?? '');
+  if (!rawCode) throw new Error('Formula operator node requires a code.');
+  const code = rawCode.toUpperCase();
+  if (code === 'LEAF') {
+    // BW encodes LEAF as a dedicated nullary token, not a prefix operator. Emitting it
+    // as a zero-child prefix operator makes the generator report the calculation function
+    // as blank ("Berechnungsfunktion nicht unterstützt", HTTP 500) and saves the query
+    // inconsistent. Reject client-side until a dedicated LEAF token is implemented.
+    throw new Error(
+      "Formula operator 'LEAF' is not supported by add_formula: BW requires a dedicated " +
+      'nullary token encoding, and a zero-operand prefix operator is rejected by the query generator.'
+    );
+  }
+  const operands = Array.isArray(node['operands']) ? (node['operands'] as FormulaNode[]) : [];
+  checkOperatorArity(code, operands.length);
+  const xsiType = ['+', '-', '*', '/'].includes(code) ? 'Qry:FormulaInfixOperator' : 'Qry:FormulaPrefixOperator';
+  const children = operands.map((o) => renderFormulaNode(o, doc, 'Qry:childToken', operand, kind)).join('');
+  return `<${tag} xsi:type="${xsiType}" code="${escapeXml(code)}">${children}</${tag}>`;
+}
+
+function checkOperatorArity(code: string, count: number): void {
+  const arity = FORMULA_OPERATOR_ARITY[code];
+  if (arity) {
+    const [min, max] = arity;
+    if (count < min || count > max) {
+      const expected = min === max ? `${min}` : `${min}-${max}`;
+      throw new Error(
+        `Formula operator '${code}' expects ${expected} operand(s) but got ${count}.`
+      );
+    }
+  } else if (count === 0) {
+    throw new Error(`Formula operator '${code}' requires at least one operand.`);
+  }
+}
+
+function renderFormulaComponent(node: FormulaNode, doc: string, tag: string): string {
+  const name = node['component_name'];
+  if (!name) throw new Error('Formula component operand requires component_name.');
+  const nameUpper = String(name).toUpperCase();
+  // A query formula must reference a STRUCTURE MEMBER, never a component id
+  // directly (operandType="Formula" is rejected by the query generator, see the
+  // 2026-07-10 addendum). Resolve the component to the member that wraps it.
+  const componentId = findSubComponentIdByTechnicalName(doc, nameUpper);
+  if (!componentId) {
+    throw new Error(
+      `Formula component operand: '${nameUpper}' is not embedded in the query — ` +
+      `add the component as a structure member first.`
+    );
+  }
+  const refs = membersReferencingComponent(doc, componentId);
+  if (refs.length === 0) {
+    throw new Error(
+      `Formula component operand: no structure member references component '${nameUpper}' — ` +
+      `add the component as a structure member first.`
+    );
+  }
+  if (refs.length > 1) {
+    const list = refs.map((r) => `${r.id} (${r.description})`).join('; ');
+    throw new Error(
+      `Formula component operand: component '${nameUpper}' is referenced by ${refs.length} members: ${list}. ` +
+      `Use a { "type": "member", member_id: "..." } operand to pick exactly one.`
+    );
+  }
+  return `<${tag} xsi:type="Qry:FormulaMemberOperand" member="${refs[0].id}" operandType="Member"/>`;
+}
+
+/** Top-level members of the key figure structure that reference the component. */
+function membersReferencingComponent(doc: string, componentId: string): { id: string; description: string }[] {
+  const cd = findKeyFigureStructure(doc);
+  const needle = `component="${componentId}"`;
+  const refs: { id: string; description: string }[] = [];
+  if (!cd) return refs;
+  const memberRe = /<Qry:members\b[^>]*?(\/>|>[\s\S]*?<\/Qry:members>)/g;
+  let mm: RegExpExecArray | null;
+  while ((mm = memberRe.exec(cd.element)) !== null) {
+    const full = mm[0];
+    if (full.includes(needle)) {
+      refs.push({
+        id: full.match(/^<Qry:members\b[^>]*?\bid="([^"]+)"/)?.[1] ?? '',
+        description: full.match(/<Qry:description\b[^>]*\bvalue="([^"]*)"/)?.[1] ?? '',
+      });
+    }
+  }
+  return refs;
 }
 
 /**
@@ -3072,100 +3279,175 @@ export async function bwUpdateQueryKeyFigures(
   if (!['key_figures', 'characteristics'].includes(kind)) {
     throw new Error(`Invalid structure '${kind}' (expected key_figures or characteristics).`);
   }
-  for (const op of ops) {
-    if (kind === 'characteristics' && ['add_key_figure', 'add_ckf', 'add_rkf'].includes(op.action)) {
-      throw new Error(
-        `${op.action} adds to the key figure structure; on the characteristic structure use add_selection.`
-      );
-    }
-    if (kind === 'characteristics' && (op.parent !== undefined || op.inverse)) {
-      throw new Error(`${op.action}: parent and inverse apply to the key figure structure only.`);
-    }
-    for (const r of op.restrictions ?? []) checkRestriction(r, op.action === 'set_member_restrictions');
-    if (op.action === 'add_structure') {
-      if (kind !== 'characteristics') {
-        throw new Error(
-          'add_structure creates the characteristic structure: set structure to "characteristics". ' +
-            'The key figure structure is created by its first add operation.'
-        );
-      }
-      checkPosition(op.position);
-      // The server refuses an empty structure but saves the query anyway, inconsistent.
-      if (!ops.slice(ops.indexOf(op) + 1).some((o) => o.action === 'add_selection')) {
-        throw new Error(
-          'add_structure: a structure cannot be saved empty — follow add_structure with at least one ' +
-            'add_selection in the same call.'
-        );
-      }
-      continue;
-    }
-    if (op.action === 'add_selection') {
-      if (kind !== 'characteristics') {
-        throw new Error('add_selection adds to the characteristic structure: set structure to "characteristics".');
-      }
-      if (!op.description) throw new Error('add_selection requires a description.');
-      if (!op.restrictions || op.restrictions.length === 0) throw new Error('add_selection requires restrictions.');
-      continue;
-    }
-    if (op.action === 'set_member_restrictions') {
-      if (!op.member_id && !op.description && !op.component_name) {
-        throw new Error('set_member_restrictions requires member_id, description, or component_name.');
-      }
-      if (!op.restrictions || op.restrictions.length === 0) {
-        throw new Error('set_member_restrictions requires restrictions.');
-      }
-      continue;
-    }
-    if (op.action === 'switch_hierarchy') {
-      if (!op.from_hierarchy || !op.to_hierarchy) {
-        throw new Error('switch_hierarchy requires from_hierarchy and to_hierarchy.');
-      }
-      if (op.node_map !== undefined && (typeof op.node_map !== 'object' || Array.isArray(op.node_map))) {
-        throw new Error('node_map must be an object mapping old node names to new ones.');
-      }
-      continue;
-    }
-    if (
-      (op.action === 'add_key_figure' || op.action === 'add_ckf' || op.action === 'add_rkf') &&
-      (normalizeExceptionAggregation(op.exception_aggregation) ||
-        normalizeExceptionAggregation(op.properties?.exception_aggregation))
-    ) {
-      throw new Error(`${op.action}: ${SELECTION_MEMBER_EXC_AGG_ERROR}`);
-    }
-    if (op.exception_aggregation) excAggEl(op.exception_aggregation);
-    if (op.action === 'add_key_figure') {
-      if (!op.infoobject) throw new Error('add_key_figure requires an infoobject.');
-    } else if (op.action === 'add_ckf' || op.action === 'add_rkf') {
-      if (!op.component_name) throw new Error(`${op.action} requires a component_name.`);
-    } else if (op.action === 'add_formula') {
-      if (!op.description) throw new Error('add_formula requires a description.');
-      if (op.formula === undefined || op.formula === null) throw new Error('add_formula requires a formula.');
-    } else if (op.action === 'remove_member') {
-      if (!op.description && !op.component_name && !op.member_id) {
-        throw new Error('remove_member requires description, component_name, or member_id.');
-      }
-    } else if (op.action === 'set_member_properties') {
-      if (!op.member_id && !op.description && !op.component_name) {
-        throw new Error('set_member_properties requires member_id, description, or component_name.');
-      }
-      if (!op.properties && op.parent === undefined && op.position === undefined && !op.inverse) {
-        throw new Error(
-          'set_member_properties requires at least one of properties, parent, position, or inverse.'
-        );
-      }
-      if (op.properties !== undefined && typeof op.properties !== 'object') {
-        throw new Error('properties must be an object.');
-      }
-    } else {
-      throw new Error(
-        `Invalid action '${op.action}' (expected add_key_figure, add_ckf, add_rkf, add_formula, add_selection, ` +
-        `add_structure, remove_member, set_member_properties, set_member_restrictions, or switch_hierarchy).`
-      );
-    }
-  }
+  for (const op of ops) validateKeyFigureOperation(op, ops, kind);
 
-  // Resolve every referenced CKF/RKF up front: the mutate callback is synchronous
-  // but component resolution needs HTTP GETs. Each distinct component is fetched once.
+  const resolvedComponents = await resolveKeyFigureComponents(client, ops);
+  const formulaVariables = await resolveFormulaVariables(client, ops);
+  const { nodeVariables, nodeVariableDefs } = await resolveNodeVariables(client, ops);
+  const switchTargets = await checkHierarchyNodes(client, args.query_name, kind, ops);
+
+  const touchedCharacteristics = new Set<string>();
+  for (const op of ops) for (const r of op.restrictions ?? []) touchedCharacteristics.add(r.infoobject.toUpperCase());
+
+  const summary: string[] = [];
+  const ctx: KeyFigureContext = { kind, structureTarget, nodeVariables, resolvedComponents, switchTargets, summary };
+  const mutate = (xml: string): string => {
+    let doc = embedVariableDefinitions(xml, [...formulaVariables, ...nodeVariableDefs]);
+    for (const op of ops) {
+      const apply = KEY_FIGURE_APPLIERS.get(op.action);
+      if (apply) doc = apply(doc, op, ctx);
+    }
+    assertNotRestrictedInBothStructures(doc, touchedCharacteristics);
+    return doc;
+  };
+
+  const { messages } = await withQueryDocument(client, args.query_name, mutate, args.transport);
+  return JSON.stringify({
+    success: true,
+    query_name: args.query_name.toUpperCase(),
+    applied_operations: summary,
+    check_messages: messages,
+  });
+}
+
+/** What the per-operation steps of bwUpdateQueryKeyFigures share. */
+interface KeyFigureContext {
+  kind: StructureKind;
+  structureTarget: string;
+  nodeVariables: Map<string, string>;
+  resolvedComponents: Map<string, ResolvedComponent>;
+  switchTargets: Map<KeyFigureOperation, SwitchTargetLookup>;
+  summary: string[];
+}
+
+const hasMemberMatcher = (op: KeyFigureOperation): boolean => !!(op.member_id || op.description || op.component_name);
+
+const memberLabel = (member: MatchedMember): string =>
+  `member ${member.id}${member.description ? ` (${member.description})` : ''}`;
+
+const structureLabel = (kind: StructureKind): string => (kind === 'characteristics' ? 'characteristic' : 'key figure');
+
+function validateKeyFigureOperation(op: KeyFigureOperation, ops: KeyFigureOperation[], kind: StructureKind): void {
+  if (kind === 'characteristics' && ['add_key_figure', 'add_ckf', 'add_rkf'].includes(op.action)) {
+    throw new Error(
+      `${op.action} adds to the key figure structure; on the characteristic structure use add_selection.`
+    );
+  }
+  if (kind === 'characteristics' && (op.parent !== undefined || op.inverse)) {
+    throw new Error(`${op.action}: parent and inverse apply to the key figure structure only.`);
+  }
+  for (const r of op.restrictions ?? []) checkRestriction(r, op.action === 'set_member_restrictions');
+  const validateStructureOp = KEY_FIGURE_STRUCTURE_VALIDATORS.get(op.action);
+  if (validateStructureOp) {
+    validateStructureOp(op, ops, kind);
+    return;
+  }
+  if (
+    (op.action === 'add_key_figure' || op.action === 'add_ckf' || op.action === 'add_rkf') &&
+    (normalizeExceptionAggregation(op.exception_aggregation) ||
+      normalizeExceptionAggregation(op.properties?.exception_aggregation))
+  ) {
+    throw new Error(`${op.action}: ${SELECTION_MEMBER_EXC_AGG_ERROR}`);
+  }
+  if (op.exception_aggregation) excAggEl(op.exception_aggregation);
+  const validateMemberOp = KEY_FIGURE_MEMBER_VALIDATORS.get(op.action);
+  if (!validateMemberOp) {
+    throw new Error(
+      `Invalid action '${op.action}' (expected add_key_figure, add_ckf, add_rkf, add_formula, add_selection, ` +
+      `add_structure, remove_member, set_member_properties, set_member_restrictions, or switch_hierarchy).`
+    );
+  }
+  validateMemberOp(op);
+}
+
+/** Validators of the operations that skip the member-level exception aggregation checks. */
+const KEY_FIGURE_STRUCTURE_VALIDATORS = new Map<
+  string,
+  (op: KeyFigureOperation, ops: KeyFigureOperation[], kind: StructureKind) => void
+>([
+  ['add_structure', (op, ops, kind) => {
+    if (kind !== 'characteristics') {
+      throw new Error(
+        'add_structure creates the characteristic structure: set structure to "characteristics". ' +
+          'The key figure structure is created by its first add operation.'
+      );
+    }
+    checkPosition(op.position);
+    // The server refuses an empty structure but saves the query anyway, inconsistent.
+    if (!ops.slice(ops.indexOf(op) + 1).some((o) => o.action === 'add_selection')) {
+      throw new Error(
+        'add_structure: a structure cannot be saved empty — follow add_structure with at least one ' +
+          'add_selection in the same call.'
+      );
+    }
+  }],
+  ['add_selection', (op, _ops, kind) => {
+    if (kind !== 'characteristics') {
+      throw new Error('add_selection adds to the characteristic structure: set structure to "characteristics".');
+    }
+    if (!op.description) throw new Error('add_selection requires a description.');
+    if (!op.restrictions || op.restrictions.length === 0) throw new Error('add_selection requires restrictions.');
+  }],
+  ['set_member_restrictions', (op) => {
+    if (!op.member_id && !op.description && !op.component_name) {
+      throw new Error('set_member_restrictions requires member_id, description, or component_name.');
+    }
+    if (!op.restrictions || op.restrictions.length === 0) {
+      throw new Error('set_member_restrictions requires restrictions.');
+    }
+  }],
+  ['switch_hierarchy', (op) => {
+    if (!op.from_hierarchy || !op.to_hierarchy) {
+      throw new Error('switch_hierarchy requires from_hierarchy and to_hierarchy.');
+    }
+    if (op.node_map !== undefined && (typeof op.node_map !== 'object' || Array.isArray(op.node_map))) {
+      throw new Error('node_map must be an object mapping old node names to new ones.');
+    }
+  }],
+]);
+
+const validateComponentOp = (op: KeyFigureOperation): void => {
+  if (!op.component_name) throw new Error(`${op.action} requires a component_name.`);
+};
+
+const KEY_FIGURE_MEMBER_VALIDATORS = new Map<string, (op: KeyFigureOperation) => void>([
+  ['add_key_figure', (op) => {
+    if (!op.infoobject) throw new Error('add_key_figure requires an infoobject.');
+  }],
+  ['add_ckf', validateComponentOp],
+  ['add_rkf', validateComponentOp],
+  ['add_formula', (op) => {
+    if (!op.description) throw new Error('add_formula requires a description.');
+    if (op.formula === undefined || op.formula === null) throw new Error('add_formula requires a formula.');
+  }],
+  ['remove_member', (op) => {
+    if (!op.description && !op.component_name && !op.member_id) {
+      throw new Error('remove_member requires description, component_name, or member_id.');
+    }
+  }],
+  ['set_member_properties', (op) => {
+    if (!op.member_id && !op.description && !op.component_name) {
+      throw new Error('set_member_properties requires member_id, description, or component_name.');
+    }
+    if (!op.properties && op.parent === undefined && op.position === undefined && !op.inverse) {
+      throw new Error(
+        'set_member_properties requires at least one of properties, parent, position, or inverse.'
+      );
+    }
+    if (op.properties !== undefined && typeof op.properties !== 'object') {
+      throw new Error('properties must be an object.');
+    }
+  }],
+]);
+
+/**
+ * Resolve every referenced CKF/RKF up front: the mutate callback is synchronous
+ * but component resolution needs HTTP GETs. Each distinct component is fetched once.
+ */
+async function resolveKeyFigureComponents(
+  client: BwClient,
+  ops: KeyFigureOperation[]
+): Promise<Map<string, ResolvedComponent>> {
   const resolvedComponents = new Map<string, ResolvedComponent>();
   for (const op of ops) {
     if (op.action === 'add_ckf' || op.action === 'add_rkf') {
@@ -3176,9 +3458,14 @@ export async function bwUpdateQueryKeyFigures(
       }
     }
   }
+  return resolvedComponents;
+}
 
-  // A variable in a query formula is embedded as a subComponent, like a filter variable,
-  // and referenced by that id.
+/**
+ * A variable in a query formula is embedded as a subComponent, like a filter variable,
+ * and referenced by that id.
+ */
+async function resolveFormulaVariables(client: BwClient, ops: KeyFigureOperation[]): Promise<ResolvedVariable[]> {
   const formulaVariableNames = new Set<string>();
   for (const op of ops) {
     collectFormulaVariables(op.formula, formulaVariableNames);
@@ -3190,8 +3477,14 @@ export async function bwUpdateQueryKeyFigures(
     assertFormulaVariable(name, resolved.characteristic);
     formulaVariables.push(resolved);
   }
+  return formulaVariables;
+}
 
-  // A node variable in a member restriction is embedded as a subComponent too.
+/** A node variable in a member restriction is embedded as a subComponent too. */
+async function resolveNodeVariables(
+  client: BwClient,
+  ops: KeyFigureOperation[]
+): Promise<{ nodeVariables: Map<string, string>; nodeVariableDefs: ResolvedVariable[] }> {
   const nodeVariables = new Map<string, string>();
   const nodeVariableDefs: ResolvedVariable[] = [];
   for (const op of ops) {
@@ -3200,247 +3493,283 @@ export async function bwUpdateQueryKeyFigures(
       const name = r.node_variable.toUpperCase();
       if (nodeVariables.has(name)) continue;
       const resolved = await resolveVariable(client, name);
-      if (!/<Qry:type>HierarchyNodes<\/Qry:type>/.test(resolved.subComponentXml)) {
-        throw new Error(`Variable '${name}' is not a hierarchy node variable; node_variable needs one.`);
-      }
-      if (resolved.characteristic !== r.infoobject.toUpperCase()) {
-        throw new Error(
-          `Variable '${name}' is defined on '${resolved.characteristic}', not on '${r.infoobject.toUpperCase()}'.`
-        );
-      }
+      assertNodeVariable(name, resolved, r);
       nodeVariables.set(name, resolved.componentId);
       nodeVariableDefs.push(resolved);
     }
   }
-  const switchTargets = await checkHierarchyNodes(client, args.query_name, kind, ops);
+  return { nodeVariables, nodeVariableDefs };
+}
 
-  const touchedCharacteristics = new Set<string>();
-  for (const op of ops) for (const r of op.restrictions ?? []) touchedCharacteristics.add(r.infoobject.toUpperCase());
+function assertNodeVariable(name: string, resolved: ResolvedVariable, r: KeyFigureRestriction): void {
+  if (!/<Qry:type>HierarchyNodes<\/Qry:type>/.test(resolved.subComponentXml)) {
+    throw new Error(`Variable '${name}' is not a hierarchy node variable; node_variable needs one.`);
+  }
+  if (resolved.characteristic !== r.infoobject.toUpperCase()) {
+    throw new Error(
+      `Variable '${name}' is defined on '${resolved.characteristic}', not on '${r.infoobject.toUpperCase()}'.`
+    );
+  }
+}
 
-  const summary: string[] = [];
-  const mutate = (xml: string): string => {
-    let doc = xml;
-    for (const v of [...formulaVariables, ...nodeVariableDefs]) {
-      if (!hasSubComponentId(doc, v.componentId)) doc = insertSubComponent(doc, v.subComponentXml);
-      for (const extra of v.extraSubComponents) {
-        if (!hasSubComponentId(doc, extra.id)) doc = insertSubComponent(doc, extra.xml);
-      }
-    }
-    for (const op of ops) {
-      if (op.action === 'add_key_figure') {
-        const kyf = op.infoobject!.toUpperCase();
-        const descEsc = escapeXml(op.description ?? kyf);
-        const restrictionGroups = buildRestrictionGroups(op.restrictions, nodeVariables);
-        const vid = allocateVirtualId(doc);
-        let memberXml = buildKeyFigureMember(vid, kyf, descEsc, op.description !== undefined, restrictionGroups);
-        if (op.properties) memberXml = applyMemberProperties(memberXml, op.properties, doc);
-        doc = insertKeyFigureMember(doc, memberXml, structureTarget, { parent: op.parent, position: op.position });
-        summary.push(`add key figure ${kyf}`);
-      } else if (op.action === 'add_ckf' || op.action === 'add_rkf') {
-        const kind = op.action === 'add_ckf' ? 'ckf' : 'rkf';
-        const resolved = resolvedComponents.get(`${kind}:${op.component_name!.toLowerCase()}`)!;
-        // Embed the component definition (and its transitive references) as
-        // subComponents before mainComponent, skipping any already present.
-        if (!hasSubComponentId(doc, resolved.componentId)) {
-          doc = insertSubComponent(doc, resolved.subComponentXml);
-        }
-        for (const extra of resolved.extraSubComponents) {
-          if (!hasSubComponentId(doc, extra.id)) {
-            doc = insertSubComponent(doc, extra.xml);
-          }
-        }
-        const descEsc = escapeXml(op.description ?? resolved.description);
-        const restrictionGroups = buildRestrictionGroups(op.restrictions, nodeVariables);
-        // Warn (but still append — the server allows it) if the component is
-        // already referenced by an existing member.
-        const dupMemberId = findMemberReferencingComponent(doc, resolved.componentId);
-        const vid = allocateVirtualId(doc);
-        let memberXml = buildComponentMember(vid, resolved.componentId, descEsc, op.description !== undefined, restrictionGroups);
-        if (op.properties) memberXml = applyMemberProperties(memberXml, op.properties, doc);
-        doc = insertKeyFigureMember(doc, memberXml, structureTarget, { parent: op.parent, position: op.position });
-        let entry = `add ${kind.toUpperCase()} ${op.component_name!.toUpperCase()}`;
-        if (dupMemberId) {
-          entry = `WARNING: component already referenced by member ${dupMemberId} — duplicate mapname — ${entry}`;
-        }
-        summary.push(entry);
-      } else if (op.action === 'add_formula') {
-        // Operands resolve against the current document, so members referenced by
-        // the formula must already exist (added earlier in this batch or before).
-        const formulaXml = renderFormulaNode(op.formula!, doc, 'Qry:formulaToken', undefined, kind);
-        const descEsc = escapeXml(op.description!);
-        const vid = allocateVirtualId(doc);
-        let memberXml = buildFormulaMember(vid, descEsc, formulaXml);
-        if (op.exception_aggregation !== undefined) {
-          memberXml = setMemberChildElement(memberXml, 'exceptionAggregation', excAggEl(op.exception_aggregation));
-        }
-        if (op.properties) memberXml = applyMemberProperties(memberXml, op.properties, doc);
-        if (op.inverse) {
-          memberXml = withInverseFormula(memberXml, ...inverseFor(doc, op.inverse, vid));
-        }
-        doc =
-          kind === 'characteristics'
-            ? insertCharacteristicMember(doc, memberXml, op.position, 'add_formula')
-            : insertKeyFigureMember(doc, memberXml, structureTarget, { parent: op.parent, position: op.position });
-        summary.push(`add formula member '${op.description}'`);
-      } else if (op.action === 'remove_member') {
-        // resolveOneMember matches both MemberSelection and MemberFormula members.
-        const { member, cdStart } = resolveOneMember(
-          doc,
-          { member_id: op.member_id, description: op.description, component_name: op.component_name },
-          'remove_member',
-          kind
-        );
-        const removedMember = member.full;
-        doc = doc.slice(0, cdStart + member.start) + doc.slice(cdStart + member.end);
-        // Drop subComponents the removed member referenced when nothing else in the
-        // document still uses them (scanning component="..." and CINLink values).
-        const refIds = new Set<string>();
-        for (const cm of removedMember.matchAll(/\bcomponent="([^"]+)"/g)) refIds.add(cm[1]);
-        const cin = cinLinkValue(removedMember);
-        if (cin) refIds.add(cin);
-        for (const id of refIds) {
-          const stillUsed =
-            new RegExp(`\\bcomponent="${escapeRegex(id)}"`).test(doc) ||
-            doc.includes(`<Qry:value>${id}</Qry:value>`);
-          if (!stillUsed) doc = removeSubComponentById(doc, id);
-        }
-        summary.push(`remove member ${member.id}${member.description ? ` (${member.description})` : ''}`);
-      } else if (op.action === 'set_member_properties') {
-        const { member, cdStart } = resolveOneMember(
-          doc,
-          { member_id: op.member_id, description: op.description, component_name: op.component_name },
-          'set_member_properties',
-          kind
-        );
-        let updated = op.properties ? applyMemberProperties(member.full, op.properties, doc) : member.full;
-        if (op.inverse) {
-          updated = withInverseFormula(updated, ...inverseFor(doc, op.inverse, member.id));
-        }
-        const label = `member ${member.id}${member.description ? ` (${member.description})` : ''}`;
-        if (op.parent !== undefined || op.position !== undefined) {
-          // Moving means removing the member first so the re-insert offsets are
-          // computed against a document that no longer contains it. Without an
-          // explicit parent the member stays on its current level.
-          const targetParent = op.parent !== undefined ? op.parent || undefined : member.parentId;
-          // Lifting a nested member back to the top level is the one move the
-          // backend refuses: the save fails with "PARSE_CUSTDIMENSION cannot
-          // process XML element childMembers" even though the document is
-          // well-formed. Nesting, re-parenting and reordering all work.
-          if (member.parentId !== undefined && targetParent === undefined) {
-            throw new Error(
-              `set_member_properties: member ${member.id}` +
-              `${member.description ? ` (${member.description})` : ''} cannot be moved out of its parent ` +
-              `to the top level — the backend rejects that save. Remove the member and add it again ` +
-              `instead. Moving it to a different parent, or reordering it within its parent, does work.`
-            );
-          }
-          doc = doc.slice(0, cdStart + member.start) + doc.slice(cdStart + member.end);
-          doc =
-            kind === 'characteristics'
-              ? insertCharacteristicMember(doc, asTopLevelMember(updated), op.position, 'set_member_properties')
-              : insertKeyFigureMember(doc, asTopLevelMember(updated), structureTarget, {
-                  parent: targetParent,
-                  position: op.position,
-                });
-          summary.push(
-            kind === 'characteristics'
-              ? `move ${label} to position ${op.position}`
-              : `move ${label}${targetParent ? ` under ${targetParent}` : ' to the top level'}`
-          );
-        } else {
-          doc = doc.slice(0, cdStart + member.start) + updated + doc.slice(cdStart + member.end);
-          summary.push(`set properties on ${label}`);
-        }
-      } else if (op.action === 'add_structure') {
-        const created = addCharacteristicStructure(doc, structureTarget, op.position, op.description);
-        doc = created.doc;
-        summary.push(
-          `add characteristic structure in ${structureTarget}${op.position !== undefined ? ` at position ${op.position}` : ''}`
-        );
-      } else if (op.action === 'add_selection') {
-        const vid = allocateVirtualId(doc);
-        let memberXml = buildSelectionMember(vid, escapeXml(op.description!), op.restrictions!, nodeVariables);
-        if (op.properties) memberXml = applyMemberProperties(memberXml, op.properties, doc);
-        doc = insertCharacteristicMember(doc, memberXml, op.position, 'add_selection');
-        summary.push(`add selection member '${op.description}'`);
-      } else if (op.action === 'set_member_restrictions') {
-        const { member, cdStart } = resolveOneMember(
-          doc,
-          { member_id: op.member_id, description: op.description, component_name: op.component_name },
-          'set_member_restrictions',
-          kind
-        );
-        if (!isSelectionMember(member.full)) {
-          throw new Error(`set_member_restrictions: member ${member.id} is a formula and carries no restrictions.`);
-        }
-        let updated = member.full;
-        const changes: string[] = [];
-        for (const r of op.restrictions!) {
-          const iobj = r.infoobject.toUpperCase();
-          const remove = checkRestriction(r, true);
-          updated = setMemberRestrictionGroup(updated, iobj, remove ? '' : buildRestrictionGroup(r, nodeVariables));
-          changes.push(remove ? `remove ${iobj}` : `${iobj}${r.hierarchy ? ` in hierarchy ${r.hierarchy.toUpperCase()}` : ''}`);
-        }
-        doc = doc.slice(0, cdStart + member.start) + updated + doc.slice(cdStart + member.end);
-        summary.push(
-          `set restrictions on member ${member.id}${member.description ? ` (${member.description})` : ''}: ${changes.join(', ')}`
-        );
-      } else if (op.action === 'switch_hierarchy') {
-        const from = op.from_hierarchy!.toUpperCase();
-        const to = op.to_hierarchy!.toUpperCase();
-        let start: number;
-        let end: number;
-        let scope: string;
-        if (op.member_id || op.description || op.component_name) {
-          const { member, cdStart } = resolveOneMember(
-            doc,
-            { member_id: op.member_id, description: op.description, component_name: op.component_name },
-            'switch_hierarchy',
-            kind
-          );
-          start = cdStart + member.start;
-          end = cdStart + member.end;
-          scope = `member ${member.id}${member.description ? ` (${member.description})` : ''}`;
-        } else {
-          const cd = findStructure(doc, kind);
-          if (!cd) throw new Error(`switch_hierarchy: query has no ${kind === 'characteristics' ? 'characteristic' : 'key figure'} structure.`);
-          start = cd.start;
-          end = cd.end;
-          scope = `the ${kind === 'characteristics' ? 'characteristic' : 'key figure'} structure`;
-        }
-        const switched = switchHierarchyInXml(doc.slice(start, end), from, to, op.node_map, switchTargets.get(op));
-        if (switched.count === 0) {
-          throw new Error(`switch_hierarchy: no node restriction on hierarchy '${from}' found in ${scope}.`);
-        }
-        doc = doc.slice(0, start) + switched.xml + doc.slice(end);
-        summary.push(`switch ${switched.count} node restriction(s) in ${scope} from ${from} to ${to}`);
-      }
-    }
-    // The modeling tools refuse a characteristic restricted in both structures.
-    const keyFigures = findKeyFigureStructure(doc);
-    const characteristics = findCharacteristicStructure(doc);
-    if (keyFigures && characteristics && touchedCharacteristics.size > 0) {
-      const inKeyFigures = restrictedCharacteristics(keyFigures.element);
-      const both = [...restrictedCharacteristics(characteristics.element)].filter(
-        (c) => inKeyFigures.has(c) && touchedCharacteristics.has(c)
-      );
-      if (both.length > 0) {
-        throw new Error(
-          `${both.join(', ')} would be restricted in both structures of the query. A characteristic can be ` +
-          `used in only one of the two structures.`
-        );
-      }
-    }
-    return doc;
-  };
+/** Embed a definition and its transitive references as subComponents, skipping any already present. */
+function embedSubComponents(doc: string, def: { componentId: string; subComponentXml: string; extraSubComponents: { id: string; xml: string }[] }): string {
+  if (!hasSubComponentId(doc, def.componentId)) doc = insertSubComponent(doc, def.subComponentXml);
+  for (const extra of def.extraSubComponents) {
+    if (!hasSubComponentId(doc, extra.id)) doc = insertSubComponent(doc, extra.xml);
+  }
+  return doc;
+}
 
-  const { messages } = await withQueryDocument(client, args.query_name, mutate, args.transport);
-  return JSON.stringify({
-    success: true,
-    query_name: args.query_name.toUpperCase(),
-    applied_operations: summary,
-    check_messages: messages,
-  });
+function embedVariableDefinitions(doc: string, defs: ResolvedVariable[]): string {
+  for (const v of defs) doc = embedSubComponents(doc, v);
+  return doc;
+}
+
+function applyAddKeyFigure(doc: string, op: KeyFigureOperation, ctx: KeyFigureContext): string {
+  const kyf = op.infoobject!.toUpperCase();
+  const descEsc = escapeXml(op.description ?? kyf);
+  const restrictionGroups = buildRestrictionGroups(op.restrictions, ctx.nodeVariables);
+  const vid = allocateVirtualId(doc);
+  let memberXml = buildKeyFigureMember(vid, kyf, descEsc, op.description !== undefined, restrictionGroups);
+  if (op.properties) memberXml = applyMemberProperties(memberXml, op.properties, doc);
+  doc = insertKeyFigureMember(doc, memberXml, ctx.structureTarget, { parent: op.parent, position: op.position });
+  ctx.summary.push(`add key figure ${kyf}`);
+  return doc;
+}
+
+function applyAddComponent(doc: string, op: KeyFigureOperation, ctx: KeyFigureContext): string {
+  const kind = op.action === 'add_ckf' ? 'ckf' : 'rkf';
+  const resolved = ctx.resolvedComponents.get(`${kind}:${op.component_name!.toLowerCase()}`)!;
+  // Embed the component definition (and its transitive references) as
+  // subComponents before mainComponent, skipping any already present.
+  doc = embedSubComponents(doc, resolved);
+  const descEsc = escapeXml(op.description ?? resolved.description);
+  const restrictionGroups = buildRestrictionGroups(op.restrictions, ctx.nodeVariables);
+  // Warn (but still append — the server allows it) if the component is
+  // already referenced by an existing member.
+  const dupMemberId = findMemberReferencingComponent(doc, resolved.componentId);
+  const vid = allocateVirtualId(doc);
+  let memberXml = buildComponentMember(vid, resolved.componentId, descEsc, op.description !== undefined, restrictionGroups);
+  if (op.properties) memberXml = applyMemberProperties(memberXml, op.properties, doc);
+  doc = insertKeyFigureMember(doc, memberXml, ctx.structureTarget, { parent: op.parent, position: op.position });
+  let entry = `add ${kind.toUpperCase()} ${op.component_name!.toUpperCase()}`;
+  if (dupMemberId) {
+    entry = `WARNING: component already referenced by member ${dupMemberId} — duplicate mapname — ${entry}`;
+  }
+  ctx.summary.push(entry);
+  return doc;
+}
+
+function applyAddFormula(doc: string, op: KeyFigureOperation, ctx: KeyFigureContext): string {
+  // Operands resolve against the current document, so members referenced by
+  // the formula must already exist (added earlier in this batch or before).
+  const formulaXml = renderFormulaNode(op.formula!, doc, 'Qry:formulaToken', undefined, ctx.kind);
+  const descEsc = escapeXml(op.description!);
+  const vid = allocateVirtualId(doc);
+  let memberXml = buildFormulaMember(vid, descEsc, formulaXml);
+  if (op.exception_aggregation !== undefined) {
+    memberXml = setMemberChildElement(memberXml, 'exceptionAggregation', excAggEl(op.exception_aggregation));
+  }
+  if (op.properties) memberXml = applyMemberProperties(memberXml, op.properties, doc);
+  if (op.inverse) {
+    memberXml = withInverseFormula(memberXml, ...inverseFor(doc, op.inverse, vid));
+  }
+  doc =
+    ctx.kind === 'characteristics'
+      ? insertCharacteristicMember(doc, memberXml, op.position, 'add_formula')
+      : insertKeyFigureMember(doc, memberXml, ctx.structureTarget, { parent: op.parent, position: op.position });
+  ctx.summary.push(`add formula member '${op.description}'`);
+  return doc;
+}
+
+function applyRemoveMember(doc: string, op: KeyFigureOperation, ctx: KeyFigureContext): string {
+  // resolveOneMember matches both MemberSelection and MemberFormula members.
+  const { member, cdStart } = resolveOneMember(
+    doc,
+    { member_id: op.member_id, description: op.description, component_name: op.component_name },
+    'remove_member',
+    ctx.kind
+  );
+  const removedMember = member.full;
+  doc = doc.slice(0, cdStart + member.start) + doc.slice(cdStart + member.end);
+  // Drop subComponents the removed member referenced when nothing else in the
+  // document still uses them (scanning component="..." and CINLink values).
+  const refIds = new Set<string>();
+  for (const cm of removedMember.matchAll(/\bcomponent="([^"]+)"/g)) refIds.add(cm[1]);
+  const cin = cinLinkValue(removedMember);
+  if (cin) refIds.add(cin);
+  for (const id of refIds) {
+    const stillUsed =
+      new RegExp(`\\bcomponent="${escapeRegex(id)}"`).test(doc) ||
+      doc.includes(`<Qry:value>${id}</Qry:value>`);
+    if (!stillUsed) doc = removeSubComponentById(doc, id);
+  }
+  ctx.summary.push(`remove ${memberLabel(member)}`);
+  return doc;
+}
+
+function applySetMemberProperties(doc: string, op: KeyFigureOperation, ctx: KeyFigureContext): string {
+  const { member, cdStart } = resolveOneMember(
+    doc,
+    { member_id: op.member_id, description: op.description, component_name: op.component_name },
+    'set_member_properties',
+    ctx.kind
+  );
+  let updated = op.properties ? applyMemberProperties(member.full, op.properties, doc) : member.full;
+  if (op.inverse) {
+    updated = withInverseFormula(updated, ...inverseFor(doc, op.inverse, member.id));
+  }
+  const label = memberLabel(member);
+  if (op.parent !== undefined || op.position !== undefined) {
+    return moveMember(doc, op, ctx, { member, cdStart }, updated, label);
+  }
+  doc = doc.slice(0, cdStart + member.start) + updated + doc.slice(cdStart + member.end);
+  ctx.summary.push(`set properties on ${label}`);
+  return doc;
+}
+
+function moveMember(
+  doc: string,
+  op: KeyFigureOperation,
+  ctx: KeyFigureContext,
+  { member, cdStart }: { member: MatchedMember; cdStart: number },
+  updated: string,
+  label: string
+): string {
+  // Moving means removing the member first so the re-insert offsets are
+  // computed against a document that no longer contains it. Without an
+  // explicit parent the member stays on its current level.
+  const targetParent = op.parent !== undefined ? op.parent || undefined : member.parentId;
+  // Lifting a nested member back to the top level is the one move the
+  // backend refuses: the save fails with "PARSE_CUSTDIMENSION cannot
+  // process XML element childMembers" even though the document is
+  // well-formed. Nesting, re-parenting and reordering all work.
+  if (member.parentId !== undefined && targetParent === undefined) {
+    throw new Error(
+      `set_member_properties: member ${member.id}` +
+      `${member.description ? ` (${member.description})` : ''} cannot be moved out of its parent ` +
+      `to the top level — the backend rejects that save. Remove the member and add it again ` +
+      `instead. Moving it to a different parent, or reordering it within its parent, does work.`
+    );
+  }
+  doc = doc.slice(0, cdStart + member.start) + doc.slice(cdStart + member.end);
+  doc =
+    ctx.kind === 'characteristics'
+      ? insertCharacteristicMember(doc, asTopLevelMember(updated), op.position, 'set_member_properties')
+      : insertKeyFigureMember(doc, asTopLevelMember(updated), ctx.structureTarget, {
+          parent: targetParent,
+          position: op.position,
+        });
+  ctx.summary.push(
+    ctx.kind === 'characteristics'
+      ? `move ${label} to position ${op.position}`
+      : `move ${label}${targetParent ? ` under ${targetParent}` : ' to the top level'}`
+  );
+  return doc;
+}
+
+function applyAddStructure(doc: string, op: KeyFigureOperation, ctx: KeyFigureContext): string {
+  const created = addCharacteristicStructure(doc, ctx.structureTarget, op.position, op.description);
+  ctx.summary.push(
+    `add characteristic structure in ${ctx.structureTarget}${op.position !== undefined ? ` at position ${op.position}` : ''}`
+  );
+  return created.doc;
+}
+
+function applyAddSelection(doc: string, op: KeyFigureOperation, ctx: KeyFigureContext): string {
+  const vid = allocateVirtualId(doc);
+  let memberXml = buildSelectionMember(vid, escapeXml(op.description!), op.restrictions!, ctx.nodeVariables);
+  if (op.properties) memberXml = applyMemberProperties(memberXml, op.properties, doc);
+  doc = insertCharacteristicMember(doc, memberXml, op.position, 'add_selection');
+  ctx.summary.push(`add selection member '${op.description}'`);
+  return doc;
+}
+
+function applySetMemberRestrictions(doc: string, op: KeyFigureOperation, ctx: KeyFigureContext): string {
+  const { member, cdStart } = resolveOneMember(
+    doc,
+    { member_id: op.member_id, description: op.description, component_name: op.component_name },
+    'set_member_restrictions',
+    ctx.kind
+  );
+  if (!isSelectionMember(member.full)) {
+    throw new Error(`set_member_restrictions: member ${member.id} is a formula and carries no restrictions.`);
+  }
+  let updated = member.full;
+  const changes: string[] = [];
+  for (const r of op.restrictions!) {
+    const iobj = r.infoobject.toUpperCase();
+    const remove = checkRestriction(r, true);
+    updated = setMemberRestrictionGroup(updated, iobj, remove ? '' : buildRestrictionGroup(r, ctx.nodeVariables));
+    changes.push(remove ? `remove ${iobj}` : `${iobj}${r.hierarchy ? ` in hierarchy ${r.hierarchy.toUpperCase()}` : ''}`);
+  }
+  doc = doc.slice(0, cdStart + member.start) + updated + doc.slice(cdStart + member.end);
+  ctx.summary.push(`set restrictions on ${memberLabel(member)}: ${changes.join(', ')}`);
+  return doc;
+}
+
+/** The part of the document a hierarchy switch rewrites: the matched member, else the whole structure. */
+function switchHierarchyRange(
+  doc: string,
+  op: KeyFigureOperation,
+  kind: StructureKind
+): { start: number; end: number; scope: string } {
+  if (hasMemberMatcher(op)) {
+    const { member, cdStart } = resolveOneMember(
+      doc,
+      { member_id: op.member_id, description: op.description, component_name: op.component_name },
+      'switch_hierarchy',
+      kind
+    );
+    return { start: cdStart + member.start, end: cdStart + member.end, scope: memberLabel(member) };
+  }
+  const cd = findStructure(doc, kind);
+  if (!cd) throw new Error(`switch_hierarchy: query has no ${structureLabel(kind)} structure.`);
+  return { start: cd.start, end: cd.end, scope: `the ${structureLabel(kind)} structure` };
+}
+
+function applySwitchHierarchy(doc: string, op: KeyFigureOperation, ctx: KeyFigureContext): string {
+  const from = op.from_hierarchy!.toUpperCase();
+  const to = op.to_hierarchy!.toUpperCase();
+  const { start, end, scope } = switchHierarchyRange(doc, op, ctx.kind);
+  const switched = switchHierarchyInXml(doc.slice(start, end), from, to, op.node_map, ctx.switchTargets.get(op));
+  if (switched.count === 0) {
+    throw new Error(`switch_hierarchy: no node restriction on hierarchy '${from}' found in ${scope}.`);
+  }
+  doc = doc.slice(0, start) + switched.xml + doc.slice(end);
+  ctx.summary.push(`switch ${switched.count} node restriction(s) in ${scope} from ${from} to ${to}`);
+  return doc;
+}
+
+const KEY_FIGURE_APPLIERS = new Map<string, (doc: string, op: KeyFigureOperation, ctx: KeyFigureContext) => string>([
+  ['add_key_figure', applyAddKeyFigure],
+  ['add_ckf', applyAddComponent],
+  ['add_rkf', applyAddComponent],
+  ['add_formula', applyAddFormula],
+  ['remove_member', applyRemoveMember],
+  ['set_member_properties', applySetMemberProperties],
+  ['add_structure', applyAddStructure],
+  ['add_selection', applyAddSelection],
+  ['set_member_restrictions', applySetMemberRestrictions],
+  ['switch_hierarchy', applySwitchHierarchy],
+]);
+
+/** The modeling tools refuse a characteristic restricted in both structures. */
+function assertNotRestrictedInBothStructures(doc: string, touchedCharacteristics: Set<string>): void {
+  const keyFigures = findKeyFigureStructure(doc);
+  const characteristics = findCharacteristicStructure(doc);
+  if (!keyFigures || !characteristics || touchedCharacteristics.size === 0) return;
+  const inKeyFigures = restrictedCharacteristics(keyFigures.element);
+  const both = [...restrictedCharacteristics(characteristics.element)].filter(
+    (c) => inKeyFigures.has(c) && touchedCharacteristics.has(c)
+  );
+  if (both.length > 0) {
+    throw new Error(
+      `${both.join(', ')} would be restricted in both structures of the query. A characteristic can be ` +
+      `used in only one of the two structures.`
+    );
+  }
 }
 
 // ── Query-level settings ─────────────────────────────────────────────────────
@@ -3627,6 +3956,119 @@ export function settingLiteral(parameter: string, value: string, literals: strin
   return hit;
 }
 
+const boolAttr = (b: boolean) => (b ? 'true' : 'false');
+
+function applyHierarchy(doc: string, tag: string, h: HierarchyDisplay, context: string): string {
+  const attrs: Record<string, string> = {};
+  if (h.active !== undefined) attrs['active'] = boolAttr(h.active);
+  if (h.level !== undefined) {
+    if (!Number.isInteger(h.level) || h.level < 0) throw new Error(`${context}: level must be a non-negative integer.`);
+    attrs['level'] = String(h.level).padStart(2, '0');
+  }
+  if (Object.keys(attrs).length === 0) throw new Error(`${context}: provide active and/or level.`);
+  return setSettingElementAttrs(doc, tag, attrs, context);
+}
+
+/** Description, zero suppression, result position and zero presentation. */
+function applyQueryPresentationSettings(doc: string, args: UpdateQuerySettingsArgs, applied: string[]): string {
+  if (args.description !== undefined) {
+    doc = setQueryDescription(doc, escapeXml(args.description));
+    applied.push('description');
+  }
+
+  const zs: Record<string, string> = {};
+  if (args.zero_suppression_rows !== undefined) zs['rows'] = boolAttr(args.zero_suppression_rows);
+  if (args.zero_suppression_columns !== undefined) zs['columns'] = boolAttr(args.zero_suppression_columns);
+  if (Object.keys(zs).length > 0) {
+    doc = setSettingElementAttrs(doc, 'zeroSuppression', zs, 'zero suppression');
+    applied.push('zero_suppression');
+  }
+
+  const rp: Record<string, string> = {};
+  if (args.result_position_top !== undefined) rp['onTop'] = boolAttr(args.result_position_top);
+  if (args.result_position_left !== undefined) rp['onLeft'] = boolAttr(args.result_position_left);
+  if (Object.keys(rp).length > 0) {
+    doc = setSettingElementAttrs(doc, 'resultPosition', rp, 'result position');
+    applied.push('result_position');
+  }
+
+  const zp: Record<string, string> = {};
+  if (args.zero_presentation_kind !== undefined) zp['kind'] = settingLiteral('zero_presentation_kind', args.zero_presentation_kind, ZERO_PRESENTATION_KINDS);
+  if (args.zero_presentation_custom_value !== undefined) zp['customValue'] = escapeXml(args.zero_presentation_custom_value);
+  if (Object.keys(zp).length > 0) {
+    doc = setSettingElementAttrs(doc, 'zeroPresentation', zp, 'zero presentation');
+    applied.push('zero_presentation');
+  }
+  return doc;
+}
+
+function applyHierarchyAndLinkSettings(doc: string, args: UpdateQuerySettingsArgs, applied: string[]): string {
+  if (args.hierarchy_display_rows) {
+    doc = applyHierarchy(doc, 'uniDispHierRows', args.hierarchy_display_rows, 'hierarchy display rows');
+    applied.push('hierarchy_display_rows');
+  }
+  if (args.hierarchy_display_columns) {
+    doc = applyHierarchy(doc, 'uniDispHierCols', args.hierarchy_display_columns, 'hierarchy display columns');
+    applied.push('hierarchy_display_columns');
+  }
+
+  if (args.document_links) {
+    const dl: Record<string, string> = {};
+    if (args.document_links.info_provider !== undefined) dl['infoProvider'] = boolAttr(args.document_links.info_provider);
+    if (args.document_links.master_data !== undefined) dl['masterData'] = boolAttr(args.document_links.master_data);
+    if (args.document_links.meta_data !== undefined) dl['metaData'] = boolAttr(args.document_links.meta_data);
+    if (Object.keys(dl).length > 0) {
+      doc = setSettingElementAttrs(doc, 'documentLinks', dl, 'document links');
+      applied.push('document_links');
+    }
+  }
+  return doc;
+}
+
+function applyMainComponentSettings(doc: string, args: UpdateQuerySettingsArgs, applied: string[]): string {
+  if (args.sign_presentation !== undefined) {
+    doc = setMainComponentAttr(doc, 'signPresentation', settingLiteral('sign_presentation', args.sign_presentation, SIGN_PRESENTATIONS));
+    applied.push('sign_presentation');
+  }
+  if (args.suppress_repeated_key_values !== undefined) {
+    doc = setMainComponentAttr(doc, 'suppressRepeatedKeyValues', boolAttr(args.suppress_repeated_key_values));
+    applied.push('suppress_repeated_key_values');
+  }
+  if (args.show_scaling_factor !== undefined) {
+    doc = setMainComponentAttr(doc, 'showScalingFactor', boolAttr(args.show_scaling_factor));
+    applied.push('show_scaling_factor');
+  }
+  if (args.adjust_formatting !== undefined) {
+    doc = setMainComponentAttr(doc, 'adjustFormatting', boolAttr(args.adjust_formatting));
+    applied.push('adjust_formatting');
+  }
+  if (args.used_as_infoprovider !== undefined) {
+    doc = setSettingElementAttrs(doc, 'runtimeProperties', { infoProviderSupport: boolAttr(args.used_as_infoprovider) }, 'runtime properties');
+    applied.push('used_as_infoprovider');
+  }
+  return doc;
+}
+
+function applyPlanningAndVariableSettings(doc: string, args: UpdateQuerySettingsArgs, applied: string[]): string {
+  const pl: Record<string, string> = {};
+  if (args.planning_input_mode !== undefined) pl['inputMode'] = boolAttr(args.planning_input_mode);
+  if (args.planning_new_lines !== undefined) pl['newLines'] = boolAttr(args.planning_new_lines);
+  if (args.planning_read_posted !== undefined) pl['readPosted'] = boolAttr(args.planning_read_posted);
+  if (Object.keys(pl).length > 0) {
+    doc = setQueryPlanningAttrs(doc, pl);
+    applied.push('planning');
+  }
+
+  if (args.variable_order !== undefined) {
+    if (!Array.isArray(args.variable_order) || args.variable_order.length === 0) {
+      throw new Error('variable_order must name at least one variable.');
+    }
+    doc = reorderQueryVariables(doc, args.variable_order);
+    applied.push('variable_order');
+  }
+  return doc;
+}
+
 export async function bwUpdateQuerySettings(
   client: BwClient,
   args: UpdateQuerySettingsArgs
@@ -3638,111 +4080,12 @@ export async function bwUpdateQuerySettings(
     throw new Error('bw_update_query_settings requires at least one setting to change.');
   }
 
-  const bool = (b: boolean) => (b ? 'true' : 'false');
   const applied: string[] = [];
-
-  const applyHierarchy = (doc: string, tag: string, h: HierarchyDisplay, context: string): string => {
-    const attrs: Record<string, string> = {};
-    if (h.active !== undefined) attrs['active'] = bool(h.active);
-    if (h.level !== undefined) {
-      if (!Number.isInteger(h.level) || h.level < 0) throw new Error(`${context}: level must be a non-negative integer.`);
-      attrs['level'] = String(h.level).padStart(2, '0');
-    }
-    if (Object.keys(attrs).length === 0) throw new Error(`${context}: provide active and/or level.`);
-    return setSettingElementAttrs(doc, tag, attrs, context);
-  };
-
   const mutate = (xml: string): string => {
-    let doc = xml;
-
-    if (args.description !== undefined) {
-      doc = setQueryDescription(doc, escapeXml(args.description));
-      applied.push('description');
-    }
-
-    const zs: Record<string, string> = {};
-    if (args.zero_suppression_rows !== undefined) zs['rows'] = bool(args.zero_suppression_rows);
-    if (args.zero_suppression_columns !== undefined) zs['columns'] = bool(args.zero_suppression_columns);
-    if (Object.keys(zs).length > 0) {
-      doc = setSettingElementAttrs(doc, 'zeroSuppression', zs, 'zero suppression');
-      applied.push('zero_suppression');
-    }
-
-    const rp: Record<string, string> = {};
-    if (args.result_position_top !== undefined) rp['onTop'] = bool(args.result_position_top);
-    if (args.result_position_left !== undefined) rp['onLeft'] = bool(args.result_position_left);
-    if (Object.keys(rp).length > 0) {
-      doc = setSettingElementAttrs(doc, 'resultPosition', rp, 'result position');
-      applied.push('result_position');
-    }
-
-    const zp: Record<string, string> = {};
-    if (args.zero_presentation_kind !== undefined) zp['kind'] = settingLiteral('zero_presentation_kind', args.zero_presentation_kind, ZERO_PRESENTATION_KINDS);
-    if (args.zero_presentation_custom_value !== undefined) zp['customValue'] = escapeXml(args.zero_presentation_custom_value);
-    if (Object.keys(zp).length > 0) {
-      doc = setSettingElementAttrs(doc, 'zeroPresentation', zp, 'zero presentation');
-      applied.push('zero_presentation');
-    }
-
-    if (args.hierarchy_display_rows) {
-      doc = applyHierarchy(doc, 'uniDispHierRows', args.hierarchy_display_rows, 'hierarchy display rows');
-      applied.push('hierarchy_display_rows');
-    }
-    if (args.hierarchy_display_columns) {
-      doc = applyHierarchy(doc, 'uniDispHierCols', args.hierarchy_display_columns, 'hierarchy display columns');
-      applied.push('hierarchy_display_columns');
-    }
-
-    if (args.document_links) {
-      const dl: Record<string, string> = {};
-      if (args.document_links.info_provider !== undefined) dl['infoProvider'] = bool(args.document_links.info_provider);
-      if (args.document_links.master_data !== undefined) dl['masterData'] = bool(args.document_links.master_data);
-      if (args.document_links.meta_data !== undefined) dl['metaData'] = bool(args.document_links.meta_data);
-      if (Object.keys(dl).length > 0) {
-        doc = setSettingElementAttrs(doc, 'documentLinks', dl, 'document links');
-        applied.push('document_links');
-      }
-    }
-
-    if (args.sign_presentation !== undefined) {
-      doc = setMainComponentAttr(doc, 'signPresentation', settingLiteral('sign_presentation', args.sign_presentation, SIGN_PRESENTATIONS));
-      applied.push('sign_presentation');
-    }
-    if (args.suppress_repeated_key_values !== undefined) {
-      doc = setMainComponentAttr(doc, 'suppressRepeatedKeyValues', bool(args.suppress_repeated_key_values));
-      applied.push('suppress_repeated_key_values');
-    }
-    if (args.show_scaling_factor !== undefined) {
-      doc = setMainComponentAttr(doc, 'showScalingFactor', bool(args.show_scaling_factor));
-      applied.push('show_scaling_factor');
-    }
-    if (args.adjust_formatting !== undefined) {
-      doc = setMainComponentAttr(doc, 'adjustFormatting', bool(args.adjust_formatting));
-      applied.push('adjust_formatting');
-    }
-    if (args.used_as_infoprovider !== undefined) {
-      doc = setSettingElementAttrs(doc, 'runtimeProperties', { infoProviderSupport: bool(args.used_as_infoprovider) }, 'runtime properties');
-      applied.push('used_as_infoprovider');
-    }
-
-    const pl: Record<string, string> = {};
-    if (args.planning_input_mode !== undefined) pl['inputMode'] = bool(args.planning_input_mode);
-    if (args.planning_new_lines !== undefined) pl['newLines'] = bool(args.planning_new_lines);
-    if (args.planning_read_posted !== undefined) pl['readPosted'] = bool(args.planning_read_posted);
-    if (Object.keys(pl).length > 0) {
-      doc = setQueryPlanningAttrs(doc, pl);
-      applied.push('planning');
-    }
-
-    if (args.variable_order !== undefined) {
-      if (!Array.isArray(args.variable_order) || args.variable_order.length === 0) {
-        throw new Error('variable_order must name at least one variable.');
-      }
-      doc = reorderQueryVariables(doc, args.variable_order);
-      applied.push('variable_order');
-    }
-
-    return doc;
+    let doc = applyQueryPresentationSettings(xml, args, applied);
+    doc = applyHierarchyAndLinkSettings(doc, args, applied);
+    doc = applyMainComponentSettings(doc, args, applied);
+    return applyPlanningAndVariableSettings(doc, args, applied);
   };
 
   const { messages } = await withQueryDocument(client, args.query_name, mutate, args.transport);
