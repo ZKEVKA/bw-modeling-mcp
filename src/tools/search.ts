@@ -266,17 +266,21 @@ export function annotateXref(
     for (const end of [h.source, h.target]) {
       if (end && !end.type) end.type = typeByName.get(end.name);
     }
-    if (h.target && sameEnd(h.target, queriedType, queriedName, sourceSystem)) h.direction = 'upstream';
-    else if (h.source && sameEnd(h.source, queriedType, queriedName, sourceSystem)) h.direction = 'downstream';
-    // An analysis process can only read a query, never write to one, so the where-used index
-    // listing it under a query already says which way it points.
-    else if (queriedType === 'ELEM' && h.objectType === 'ANPR') {
-      h.direction = 'downstream';
-      h.source = { type: 'ELEM', name: queriedName };
-      h.target = { type: 'ANPR', name: h.objectName };
-    }
+    assignDirection(h, queriedType, queriedName, sourceSystem);
   }
   return hits;
+}
+
+function assignDirection(h: XrefHit, queriedType: string, queriedName: string, sourceSystem?: string): void {
+  if (h.target && sameEnd(h.target, queriedType, queriedName, sourceSystem)) h.direction = 'upstream';
+  else if (h.source && sameEnd(h.source, queriedType, queriedName, sourceSystem)) h.direction = 'downstream';
+  // An analysis process can only read a query, never write to one, so the where-used index
+  // listing it under a query already says which way it points.
+  else if (queriedType === 'ELEM' && h.objectType === 'ANPR') {
+    h.direction = 'downstream';
+    h.source = { type: 'ELEM', name: queriedName };
+    h.target = { type: 'ANPR', name: h.objectName };
+  }
 }
 
 function endLabel(end: FlowEnd): string {
@@ -634,19 +638,49 @@ export async function bwXref(
   const notes: string[] = [];
 
   if (platform === 'classic' && APD_PROVIDER_TYPES.has(type)) {
-    const apds = await analysisProcessesOf(client, type, name);
-    if (apds === undefined) {
-      notes.push(
-        'Analysis processes not checked — the ADT DataPreview service is not available for this ' +
-          'user. On classic SAP BW they are not part of the where-used index, so an analysis ' +
-          'process reading from or writing to this object would not appear above.',
-      );
-    } else {
-      const listed = new Set(hits.filter((h) => h.objectType === 'ANPR').map((h) => h.objectName));
-      hits.push(...apds.filter((a) => !listed.has(a.objectName)));
-    }
+    await addAnalysisProcesses(client, type, name, hits, notes);
   }
 
+  await addPlanningHits(client, type, name, platform, hits, notes);
+
+  // The where-used index lists analysis processes without a status (seen under queries).
+  if (platform === 'classic') await fillAnalysisProcessStatus(client, hits);
+
+  if (type === 'MPRO') {
+    notes.push(
+      'The part providers of a MultiProvider are not where-used hits — they come with their type ' +
+        'from bw_read_metadata_tables object_type="MPRO".',
+    );
+  }
+
+  const header = `Where-used (xref): ${type} ${name}${lsys ? ` (${lsys})` : ''}`;
+  return formatXref(hits, header, notes);
+}
+
+/** On a classic release: the analysis processes that read from or write to a provider. */
+async function addAnalysisProcesses(client: BwClient, type: string, name: string, hits: XrefHit[], notes: string[]): Promise<void> {
+  const apds = await analysisProcessesOf(client, type, name);
+  if (apds === undefined) {
+    notes.push(
+      'Analysis processes not checked — the ADT DataPreview service is not available for this ' +
+        'user. On classic SAP BW they are not part of the where-used index, so an analysis ' +
+        'process reading from or writing to this object would not appear above.',
+    );
+  } else {
+    const listed = new Set(hits.filter((h) => h.objectType === 'ANPR').map((h) => h.objectName));
+    hits.push(...apds.filter((a) => !listed.has(a.objectName)));
+  }
+}
+
+/** The aggregation levels on a provider, or the provider and planning functions of a level. */
+async function addPlanningHits(
+  client: BwClient,
+  type: string,
+  name: string,
+  platform: Platform | undefined,
+  hits: XrefHit[],
+  notes: string[],
+): Promise<void> {
   if (ALVL_PROVIDER_TYPES.has(type)) {
     const levels = await aggregationLevelsOn(client, type, name);
     if (levels === undefined) {
@@ -670,17 +704,4 @@ export async function bwXref(
       mergeXrefHits(hits, ends);
     }
   }
-
-  // The where-used index lists analysis processes without a status (seen under queries).
-  if (platform === 'classic') await fillAnalysisProcessStatus(client, hits);
-
-  if (type === 'MPRO') {
-    notes.push(
-      'The part providers of a MultiProvider are not where-used hits — they come with their type ' +
-        'from bw_read_metadata_tables object_type="MPRO".',
-    );
-  }
-
-  const header = `Where-used (xref): ${type} ${name}${lsys ? ` (${lsys})` : ''}`;
-  return formatXref(hits, header, notes);
 }

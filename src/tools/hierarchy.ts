@@ -178,6 +178,23 @@ export interface GetHierarchyArgs {
 const titleOf = (h: HierarchyHeader & { txtmd?: string }) => h.txtlg || h.txtmd || h.txtsh || '';
 const date = (d: string | undefined) => (!d || /^0{4}-0{2}-0{2}$/.test(d) ? '' : d);
 
+function hierarchyListLine(h: HierarchyHeader): string {
+  const validity = date(h.datefrom) || h.dateto !== '9999-12-31' ? `  valid ${date(h.datefrom) || '…'} – ${h.dateto}` : '';
+  return (
+    `  ${h.hienm.padEnd(30)} ${h.objvers === 'A' ? 'active' : 'revised (M)'}${h.version ? `  version ${h.version}` : ''}` +
+      `${validity}  levels ${Number(h.numberlevel ?? 0)}  nodes ${Number(h.maxnodeid ?? 0)}  ${titleOf(h)}`
+  );
+}
+
+function hierarchyHeaderLines(header: HierarchyHeader, cha: string): string[] {
+  return [
+    `Hierarchy:      ${header.hienm}${titleOf(header) ? ` — ${titleOf(header)}` : ''}`,
+    `Characteristic: ${cha}`,
+    `Version:        ${header.objvers === 'A' ? 'active' : 'revised (M)'}${header.version ? `, hierarchy version ${header.version}` : ''}`,
+    ...(date(header.datefrom) || header.dateto !== '9999-12-31' ? [`Valid:          ${date(header.datefrom) || '…'} – ${header.dateto}`] : []),
+  ];
+}
+
 export async function bwGetHierarchy(client: BwClient, args: GetHierarchyArgs): Promise<string> {
   if (!args.characteristic) throw new Error('characteristic is required.');
   const cha = args.characteristic.toUpperCase();
@@ -186,15 +203,7 @@ export async function bwGetHierarchy(client: BwClient, args: GetHierarchyArgs): 
     const list = await listHierarchies(client, cha);
     if (args.format === 'raw') return JSON.stringify(list, null, 2);
     if (list.length === 0) return `Characteristic ${cha} has no hierarchies.`;
-    const lines = [`Hierarchies of ${cha} (${list.length}):`, ''];
-    for (const h of list) {
-      const validity = date(h.datefrom) || h.dateto !== '9999-12-31' ? `  valid ${date(h.datefrom) || '…'} – ${h.dateto}` : '';
-      lines.push(
-        `  ${h.hienm.padEnd(30)} ${h.objvers === 'A' ? 'active' : 'revised (M)'}${h.version ? `  version ${h.version}` : ''}` +
-          `${validity}  levels ${Number(h.numberlevel ?? 0)}  nodes ${Number(h.maxnodeid ?? 0)}  ${titleOf(h)}`,
-      );
-    }
-    return lines.join('\n');
+    return [`Hierarchies of ${cha} (${list.length}):`, '', ...list.map(hierarchyListLine)].join('\n');
   }
 
   const header = await findHierarchy(client, cha, args.hierarchy_name, args.version);
@@ -207,10 +216,7 @@ export async function bwGetHierarchy(client: BwClient, args: GetHierarchyArgs): 
 
   const nodes = rows ?? [];
   const lines = [
-    `Hierarchy:      ${header.hienm}${titleOf(header) ? ` — ${titleOf(header)}` : ''}`,
-    `Characteristic: ${cha}`,
-    `Version:        ${header.objvers === 'A' ? 'active' : 'revised (M)'}${header.version ? `, hierarchy version ${header.version}` : ''}`,
-    ...(date(header.datefrom) || header.dateto !== '9999-12-31' ? [`Valid:          ${date(header.datefrom) || '…'} – ${header.dateto}`] : []),
+    ...hierarchyHeaderLines(header, cha),
     `Nodes:          ${nodes.length}`,
     `Hierarchy id:   ${header.hieid}`,
     '',

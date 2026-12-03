@@ -199,19 +199,7 @@ export async function bwGetProcessChainRunDetail(
   lines.push('');
 
   lines.push(`── Steps (${steps.length}) ──`);
-  for (const step of steps) {
-    const s = step as Record<string, unknown>;
-    lines.push(`  Step: ${s['processId'] ?? ''}`);
-    lines.push(`    Type:    ${s['processTypeText'] ?? s['processType'] ?? ''}`);
-    lines.push(`    Variant: ${s['variantText'] ?? s['processVariant'] ?? ''}`);
-    lines.push(`    Status:  ${s['statusText'] ?? s['status'] ?? ''} [${criticalityLabel(s['statusCriticality'])}]`);
-    lines.push(`    Start:   ${odataDateToIso(s['startTimestamp'] as string | undefined) ?? ''}`);
-    lines.push(`    End:     ${odataDateToIso(s['endTimestamp'] as string | undefined) ?? ''}`);
-    if (s['predecessorProcessId']) {
-      lines.push(`    Parent:  ${s['predecessorProcessId']}`);
-    }
-    lines.push('');
-  }
+  for (const step of steps) pushStep(lines, step as Record<string, unknown>);
 
   // The message line of a failed step is often generic ("runtime error while executing the
   // rule -> long text"); the actual error, the rule and the program location are only in the
@@ -248,14 +236,45 @@ export async function bwGetProcessChainRunDetail(
   const notable = messages.filter((m) => ['E', 'W', 'A', 'X'].includes(severityOf(m)));
   const shown = notable.length > 0 ? notable : messages;
 
-  // The same message repeats once per affected object or package — six identical warnings
-  // about one DataStore is the normal shape of this log. Collapsed to one line with a count,
-  // which is what a reader can act on; the first occurrence keeps its timestamp. The long text
-  // is part of the key: it carries the message variables, and two messages with the same text
-  // but different variables are different errors.
-  const collapsed = new Map<string, {
-    severity: string; ts: string; text: string; number: string; detail: string[]; count: number;
-  }>();
+  const collapsed = collapseMessages(shown, instancesWithStepLog, includeWarnings);
+
+  pushMessages(lines, messages, notable, collapsed);
+
+  lines.push(...await stepLogLines());
+
+  return lines.join('\n');
+}
+
+function pushStep(lines: string[], s: Record<string, unknown>): void {
+  lines.push(`  Step: ${s['processId'] ?? ''}`);
+  lines.push(`    Type:    ${s['processTypeText'] ?? s['processType'] ?? ''}`);
+  lines.push(`    Variant: ${s['variantText'] ?? s['processVariant'] ?? ''}`);
+  lines.push(`    Status:  ${s['statusText'] ?? s['status'] ?? ''} [${criticalityLabel(s['statusCriticality'])}]`);
+  lines.push(`    Start:   ${odataDateToIso(s['startTimestamp'] as string | undefined) ?? ''}`);
+  lines.push(`    End:     ${odataDateToIso(s['endTimestamp'] as string | undefined) ?? ''}`);
+  if (s['predecessorProcessId']) {
+    lines.push(`    Parent:  ${s['predecessorProcessId']}`);
+  }
+  lines.push('');
+}
+
+interface CollapsedMessage {
+  severity: string; ts: string; text: string; number: string; detail: string[]; count: number;
+}
+
+/**
+ * The same message repeats once per affected object or package — six identical warnings
+ * about one DataStore is the normal shape of this log. Collapsed to one line with a count,
+ * which is what a reader can act on; the first occurrence keeps its timestamp. The long text
+ * is part of the key: it carries the message variables, and two messages with the same text
+ * but different variables are different errors.
+ */
+function collapseMessages(
+  shown: unknown[],
+  instancesWithStepLog: Set<string>,
+  includeWarnings: boolean,
+): Map<string, CollapsedMessage> {
+  const collapsed = new Map<string, CollapsedMessage>();
   for (const msg of shown) {
     const m = msg as Record<string, unknown>;
     const severity = String(m['messageType'] ?? '');
@@ -282,7 +301,10 @@ export async function bwGetProcessChainRunDetail(
       count: 1,
     });
   }
+  return collapsed;
+}
 
+function pushMessages(lines: string[], messages: unknown[], notable: unknown[], collapsed: Map<string, CollapsedMessage>): void {
   lines.push(`── Messages (${messages.length}) ──`);
   if (messages.length === 0) lines.push('  (none)');
   for (const m of [...collapsed.values()].slice(0, MESSAGE_LIMIT)) {
@@ -300,10 +322,6 @@ export async function bwGetProcessChainRunDetail(
   } else if (notable.length === 0 && messages.length > 0) {
     lines.push('  (no error or warning among them)');
   }
-
-  lines.push(...await stepLogLines());
-
-  return lines.join('\n');
 }
 
 export async function bwListProcessChainLastStatus(

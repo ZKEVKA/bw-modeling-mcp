@@ -1,5 +1,5 @@
 import { BwClient } from '../bw-client.js';
-import { ensurePlatform, hiddenTools, parseDiscoveryCollections, parseSysProps } from '../platform.js';
+import { ensurePlatform, hiddenTools, parseDiscoveryCollections, parseSysProps, type PlatformProfile } from '../platform.js';
 import { CLASSIC_WRITE_HEADINGS, CLASSIC_WRITE_STATUS, type ClassicWriteVerdict } from '../classic-writes.js';
 import { ensureHelper } from '../helper.js';
 
@@ -147,6 +147,27 @@ export async function bwSystemProfile(client: BwClient, toolNames: readonly stri
 
   const { body: sysXml } = await client.get('/sap/bw/modeling/repo/is/systeminfo', 'application/xml');
   const props = parseSysProps(sysXml);
+  const isBw4 = profile.platform === 'bw4';
+
+  systemSection(out, profile, props, sysXml);
+
+  const { body: discXml } = await client.get('/sap/bw/modeling/discovery', 'application/atomsvc+xml');
+  const collections = parseDiscoveryCollections(discXml);
+
+  endpointSection(out, collections);
+
+  const { negotiation, reporting } = await preconditionsSection(client, out, collections, profile);
+
+  hiddenSection(out, hiddenTools(toolNames, profile), toolNames);
+
+  if (!isBw4) classicWritesSection(out, toolNames);
+
+  meaningSection(out, reporting, negotiation, isBw4);
+
+  return out.join('\n');
+}
+
+function systemSection(out: string[], profile: PlatformProfile, props: Record<string, string>, sysXml: string): void {
   const mode = props['bw.b4hanamode'] ?? '';
   const isBw4 = profile.platform === 'bw4';
   const changeable = sysXml.match(/bwChangeable="([^"]*)"/)?.[1] ?? '?';
@@ -162,10 +183,9 @@ export async function bwSystemProfile(client: BwClient, toolNames: readonly stri
   out.push(`Language:        ${props['system.language'] ?? '?'}`);
   out.push(`Changeable:      BW=${changeable}  Basis=${basisChangeable}`);
   out.push(`Planning:        ${props['bw.planning_supported'] === 'X' ? 'supported' : 'not supported'}`);
+}
 
-  const { body: discXml } = await client.get('/sap/bw/modeling/discovery', 'application/atomsvc+xml');
-  const collections = parseDiscoveryCollections(discXml);
-
+function endpointSection(out: string[], collections: Map<string, string | undefined>): void {
   out.push('');
   out.push(`── Published endpoints (${collections.size} collections) ──`);
   for (const { group, collections: needed } of ENDPOINT_GROUPS) {
@@ -176,7 +196,14 @@ export async function bwSystemProfile(client: BwClient, toolNames: readonly stri
         : `unavailable — missing: ${missing.map((a) => a.join('/')).join(', ')}`;
     out.push(`${group.padEnd(28)} ${status}`);
   }
+}
 
+async function preconditionsSection(
+  client: BwClient,
+  out: string[],
+  collections: Map<string, string | undefined>,
+  profile: PlatformProfile,
+): Promise<{ negotiation: Check; reporting: Check }> {
   out.push('');
   out.push('── Preconditions ──');
   const probeAccept = collections.get('adso') ?? 'application/vnd.sap.bw.modeling.adso-v1_0_0+xml';
@@ -205,46 +232,49 @@ export async function bwSystemProfile(client: BwClient, toolNames: readonly stri
       );
     }
   }
+  return { negotiation, reporting };
+}
 
-  const hidden = hiddenTools(toolNames, profile);
-  if (hidden.length > 0) {
+function hiddenSection(out: string[], hidden: ReturnType<typeof hiddenTools>, toolNames: readonly string[]): void {
+  if (hidden.length === 0) return;
+  out.push('');
+  out.push(`── Tools not offered on this platform (${hidden.length} of ${toolNames.length}) ──`);
+  // Grouped by reason, because the reason is what the reader needs and it is shared by
+  // every tool that wants the same resource. The route is per tool and printed with it —
+  // grouping on reason-plus-route would split one missing resource across two headings.
+  const byReason = new Map<string, { name: string; route?: string }[]>();
+  for (const { name, reason, route } of hidden) {
+    byReason.set(reason, [...(byReason.get(reason) ?? []), { name, route }]);
+  }
+  for (const [reason, tools] of byReason) {
+    out.push(`  ${reason}`);
+    const plain = tools.filter((t) => !t.route).map((t) => t.name);
+    if (plain.length > 0) out.push(`    ${plain.join(', ')}`);
+    for (const { name, route } of tools.filter((t) => t.route)) {
+      out.push(`    ${name} → use ${route}`);
+    }
+  }
+}
+
+function classicWritesSection(out: string[], toolNames: readonly string[]): void {
+  const offered = new Set(toolNames);
+  const shown = Object.entries(CLASSIC_WRITE_STATUS).filter(([name]) => offered.size === 0 || offered.has(name));
+  if (shown.length > 0) {
     out.push('');
-    out.push(`── Tools not offered on this platform (${hidden.length} of ${toolNames.length}) ──`);
-    // Grouped by reason, because the reason is what the reader needs and it is shared by
-    // every tool that wants the same resource. The route is per tool and printed with it —
-    // grouping on reason-plus-route would split one missing resource across two headings.
-    const byReason = new Map<string, { name: string; route?: string }[]>();
-    for (const { name, reason, route } of hidden) {
-      byReason.set(reason, [...(byReason.get(reason) ?? []), { name, route }]);
-    }
-    for (const [reason, tools] of byReason) {
-      out.push(`  ${reason}`);
-      const plain = tools.filter((t) => !t.route).map((t) => t.name);
-      if (plain.length > 0) out.push(`    ${plain.join(', ')}`);
-      for (const { name, route } of tools.filter((t) => t.route)) {
-        out.push(`    ${name} → use ${route}`);
+    out.push(`── Write tools on this platform (${shown.length}) ──`);
+    // Silence would read as "everything not hidden works", so each write names its verdict.
+    for (const verdict of ['verified', 'blocked', 'untested'] as ClassicWriteVerdict[]) {
+      const group = shown.filter(([, s]) => s.verdict === verdict);
+      if (group.length === 0) continue;
+      out.push(`  ${CLASSIC_WRITE_HEADINGS[verdict]}`);
+      for (const [name, status] of group) {
+        out.push(status.note ? `    ${name} — ${status.note}` : `    ${name}`);
       }
     }
   }
+}
 
-  if (!isBw4) {
-    const offered = new Set(toolNames);
-    const shown = Object.entries(CLASSIC_WRITE_STATUS).filter(([name]) => offered.size === 0 || offered.has(name));
-    if (shown.length > 0) {
-      out.push('');
-      out.push(`── Write tools on this platform (${shown.length}) ──`);
-      // Silence would read as "everything not hidden works", so each write names its verdict.
-      for (const verdict of ['verified', 'blocked', 'untested'] as ClassicWriteVerdict[]) {
-        const group = shown.filter(([, s]) => s.verdict === verdict);
-        if (group.length === 0) continue;
-        out.push(`  ${CLASSIC_WRITE_HEADINGS[verdict]}`);
-        for (const [name, status] of group) {
-          out.push(status.note ? `    ${name} — ${status.note}` : `    ${name}`);
-        }
-      }
-    }
-  }
-
+function meaningSection(out: string[], reporting: Check, negotiation: Check, isBw4: boolean): void {
   out.push('');
   out.push('── What this means ──');
   if (!reporting.ok && !reporting.unclear) {
@@ -273,6 +303,4 @@ export async function bwSystemProfile(client: BwClient, toolNames: readonly stri
       out.push('Apply the post-exit enhancement described in bw75/BW75-SUPPORT.md first.');
     }
   }
-
-  return out.join('\n');
 }

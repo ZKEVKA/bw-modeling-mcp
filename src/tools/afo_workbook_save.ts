@@ -267,30 +267,8 @@ function messageTexts(rows: SaveMessage[]): string[] {
 }
 
 export async function bwSaveAfoWorkbook(client: BwClient, args: SaveAfoWorkbookArgs, local: boolean): Promise<string> {
-  const name = (args.name ?? '').trim().toUpperCase();
-  if (!name) throw new Error('name is required.');
-  if (!!args.file_path === !!args.content_base64) throw new Error('Pass exactly one of file_path or content_base64.');
-  if (args.file_path && !local) {
-    throw new Error('file_path reads from the disk of the machine the server runs on, which on a hosted server is not yours. Pass content_base64.');
-  }
-  if (args.folder && !args.role) throw new Error('folder needs role.');
-
-  const file = args.file_path ? readFileSync(args.file_path) : Buffer.from(args.content_base64!.replace(/\s+/g, ''), 'base64');
-  if (!isOfficePackage(file)) throw new Error('The content is not an Office document (no ZIP signature).');
-  const names = zipNames(file);
-  const isPowerPoint = names.some((n) => n.startsWith('ppt/'));
-  if (isPowerPoint) throw new Error('Only Excel workbooks can be saved; this is a PowerPoint presentation.');
-  const fileType = names.includes('xl/vbaProject.bin') ? 'xlsm' : 'xlsx';
-
-  const definition = afoDefinition(file);
-  if (!definition) throw new Error('The file holds no Analysis for Office definition; save it from Analysis for Office once first.');
-  const usage = workbookUsage(definition);
-  const unsupported = unsupportedUsage(usage);
-  if (unsupported.length) {
-    throw new Error(
-      `Not saved: the where-used list for ${unsupported.join('; ')} cannot be built yet, and BW would record the workbook without it.`,
-    );
-  }
+  const name = validatedName(args, local);
+  const { file, fileType, usage } = readWorkbook(args);
 
   const existing = (
     await queryTable(client, `SELECT techname, docversion FROM rsaoobj WHERE objvers = 'A' AND objtype = '00' AND techname = '${sqlLiteral(name)}'`, 1)
@@ -298,13 +276,7 @@ export async function bwSaveAfoWorkbook(client: BwClient, args: SaveAfoWorkbookA
   if (existing && !args.overwrite) {
     return `Not saved: workbook ${name} already exists in BW. Pass overwrite: true to replace it, or choose another name.`;
   }
-  let description = (args.description ?? '').trim();
-  if (!description && existing) {
-    const { list } = await collectWorkbooks(client, { name });
-    description = list[0]?.text ?? '';
-  }
-  if (!description) throw new Error('description is required for a new workbook.');
-  if (description.length > 60) throw new Error(`description is ${description.length} characters long; BW keeps at most 60.`);
+  const description = await resolveDescription(client, args, name, !!existing);
 
   // Resolved before the save, so a wrong role or folder leaves BW untouched.
   const roleTarget = args.role ? await resolveRoleTarget(client, args.role, args.folder) : undefined;
@@ -341,37 +313,100 @@ export async function bwSaveAfoWorkbook(client: BwClient, args: SaveAfoWorkbookA
   else if (held > 0) lines.push(`  Warning: the edit lock on ${name} is still held; release it in transaction SM12.`);
 
   if (roleTarget) {
-    const where = [args.role!.trim().toUpperCase(), ...roleTarget.path].join(' › ');
-    if (roleTarget.children.some((n) => n.ISFOLDER !== 'X' && n.OBJ_KEY.trim().toUpperCase() === name)) {
-      lines.push(`  Already in role menu ${where}; no second entry added.`);
-    } else {
-      const roleXml = await callRfc(client, 'RSOBJS_ALTER_NODE_REFS', {
-        I_S_PARAMS: {
-          OBJ_TYPE: 'AAOE',
-          ACTION: 'C',
-          OBJ_VIEW: 'RO',
-          IS_FOLDER: '',
-          ROLE_KEY: roleTarget.target.ROLE_KEY,
-          OBJ_KEY: name,
-          OBJ_TECHNAME: name,
-          OBJ_TEXT: description,
-          OBJ_URL: '',
-          WITH_ALL_REFS: '',
-        },
-        E_T_MESSAGE: [],
-      });
-      const check = rfcStruct(rfcField(roleXml, 'E_S_CHECK_RESULT'));
-      const roleMessages = messageTexts(rfcRows(roleXml, 'E_T_MESSAGE') as unknown as SaveMessage[]);
-      if (check.OVERALL_OK !== 'X') {
-        const reason = check.LOCKED === 'X' ? `the role is locked${check.LOCKUSER ? ` by ${check.LOCKUSER}` : ''}` : check.AUTHORIZED !== 'X' ? 'no authorization to change the role menu' : 'the role menu service refused it';
-        lines.push(`  Workbook saved, but not added to role menu ${where}: ${reason}.${roleMessages.length ? ` ${roleMessages.join(' ')}` : ''}`);
-      } else {
-        lines.push(`  Added to role menu ${where}`);
-      }
-    }
+    lines.push(await addToRoleMenu(client, roleTarget, args.role!, name, description));
   }
 
   // Read back what BW now records, so the answer shows the result rather than the request.
+  await readBack(client, name, lines);
+  return lines.join('\n');
+}
+
+/** The workbook name, after the argument combinations that cannot work are refused. */
+function validatedName(args: SaveAfoWorkbookArgs, local: boolean): string {
+  const name = (args.name ?? '').trim().toUpperCase();
+  if (!name) throw new Error('name is required.');
+  if (!!args.file_path === !!args.content_base64) throw new Error('Pass exactly one of file_path or content_base64.');
+  if (args.file_path && !local) {
+    throw new Error('file_path reads from the disk of the machine the server runs on, which on a hosted server is not yours. Pass content_base64.');
+  }
+  if (args.folder && !args.role) throw new Error('folder needs role.');
+  return name;
+}
+
+/** The workbook file, checked to be an Excel workbook whose where-used list can be built. */
+function readWorkbook(args: SaveAfoWorkbookArgs): { file: Buffer; fileType: string; usage: WorkbookUsage } {
+  const file = args.file_path ? readFileSync(args.file_path) : Buffer.from(args.content_base64!.replace(/\s+/g, ''), 'base64');
+  if (!isOfficePackage(file)) throw new Error('The content is not an Office document (no ZIP signature).');
+  const names = zipNames(file);
+  const isPowerPoint = names.some((n) => n.startsWith('ppt/'));
+  if (isPowerPoint) throw new Error('Only Excel workbooks can be saved; this is a PowerPoint presentation.');
+  const fileType = names.includes('xl/vbaProject.bin') ? 'xlsm' : 'xlsx';
+
+  const definition = afoDefinition(file);
+  if (!definition) throw new Error('The file holds no Analysis for Office definition; save it from Analysis for Office once first.');
+  const usage = workbookUsage(definition);
+  const unsupported = unsupportedUsage(usage);
+  if (unsupported.length) {
+    throw new Error(
+      `Not saved: the where-used list for ${unsupported.join('; ')} cannot be built yet, and BW would record the workbook without it.`,
+    );
+  }
+  return { file, fileType, usage };
+}
+
+/** The description passed, or for a workbook being replaced the one BW already has. */
+async function resolveDescription(client: BwClient, args: SaveAfoWorkbookArgs, name: string, exists: boolean): Promise<string> {
+  let description = (args.description ?? '').trim();
+  if (!description && exists) {
+    const { list } = await collectWorkbooks(client, { name });
+    description = list[0]?.text ?? '';
+  }
+  if (!description) throw new Error('description is required for a new workbook.');
+  if (description.length > 60) throw new Error(`description is ${description.length} characters long; BW keeps at most 60.`);
+  return description;
+}
+
+/** Adds the saved workbook to the role menu, unless it is there already; returns the report line. */
+async function addToRoleMenu(
+  client: BwClient,
+  roleTarget: { target: RoleNode; path: string[]; children: RoleNode[] },
+  role: string,
+  name: string,
+  description: string,
+): Promise<string> {
+  const where = [role.trim().toUpperCase(), ...roleTarget.path].join(' › ');
+  if (roleTarget.children.some((n) => n.ISFOLDER !== 'X' && n.OBJ_KEY.trim().toUpperCase() === name)) {
+    return `  Already in role menu ${where}; no second entry added.`;
+  }
+  const roleXml = await callRfc(client, 'RSOBJS_ALTER_NODE_REFS', {
+    I_S_PARAMS: {
+      OBJ_TYPE: 'AAOE',
+      ACTION: 'C',
+      OBJ_VIEW: 'RO',
+      IS_FOLDER: '',
+      ROLE_KEY: roleTarget.target.ROLE_KEY,
+      OBJ_KEY: name,
+      OBJ_TECHNAME: name,
+      OBJ_TEXT: description,
+      OBJ_URL: '',
+      WITH_ALL_REFS: '',
+    },
+    E_T_MESSAGE: [],
+  });
+  const check = rfcStruct(rfcField(roleXml, 'E_S_CHECK_RESULT'));
+  const roleMessages = messageTexts(rfcRows(roleXml, 'E_T_MESSAGE') as unknown as SaveMessage[]);
+  if (check.OVERALL_OK !== 'X') {
+    return `  Workbook saved, but not added to role menu ${where}: ${roleRefusal(check)}.${roleMessages.length ? ` ${roleMessages.join(' ')}` : ''}`;
+  }
+  return `  Added to role menu ${where}`;
+}
+
+function roleRefusal(check: Record<string, string>): string {
+  if (check.LOCKED === 'X') return `the role is locked${check.LOCKUSER ? ` by ${check.LOCKUSER}` : ''}`;
+  return check.AUTHORIZED !== 'X' ? 'no authorization to change the role menu' : 'the role menu service refused it';
+}
+
+async function readBack(client: BwClient, name: string, lines: string[]): Promise<void> {
   try {
     const { list } = await collectWorkbooks(client, { name });
     const saved = list.find((w) => w.name === name);
@@ -379,5 +414,4 @@ export async function bwSaveAfoWorkbook(client: BwClient, args: SaveAfoWorkbookA
   } catch (err) {
     lines.push(`  Not read back: ${(err as Error).message.split('\n')[0]}`);
   }
-  return lines.join('\n');
 }

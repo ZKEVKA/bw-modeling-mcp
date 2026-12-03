@@ -148,28 +148,33 @@ function normalizeDate(date: string): string {
 function timeXml(time: TimeInput | undefined): string {
   const t: TimeInput = time ?? { kind: 'current_date' };
   const kind = oneOf(t.kind, TIME_KINDS, 'time.kind');
-  if (kind !== 'time_characteristic') {
-    const ref = kind === 'key_date'
-      ? normalizeDate(t.date ?? '')
-      : kind === 'variable'
-        ? (t.variable ?? '').trim().toUpperCase()
-        : '';
-    if (kind === 'variable' && !ref) throw new Error('time "variable" needs variable.');
-    return `<conv:time xsi:type="conv:FixedTime"${attr('refObject', ref)}><conv:type>${FIXED_TIME[kind]}</conv:type></conv:time>`;
-  }
+  if (kind !== 'time_characteristic') return fixedTimeXml(t, kind);
   if (!t.characteristic) throw new Error('time "time_characteristic" needs characteristic.');
   const reference = t.reference ? oneOf(t.reference, TIME_REFERENCES, 'time.reference') : undefined;
   const period = t.period_handling ? oneOf(t.period_handling, PERIOD_HANDLING, 'time.period_handling') : undefined;
   if (t.shift !== undefined && t.shift_variable) throw new Error('time: pass shift or shift_variable, not both.');
-  const shift = t.shift_variable
-    ? `<conv:timeShift type="TimeShiftFromVariable"${attr('varName', t.shift_variable.trim().toUpperCase())}/>`
-    : t.shift !== undefined && t.shift !== 0
-      ? `<conv:timeShift type="TimeShift" shift="${Math.trunc(t.shift)}"/>`
-      : '<conv:timeShift/>';
+  const shift = timeShiftXml(t);
   return (
     `<conv:time xsi:type="conv:VariableTime"${attr('refObject', t.characteristic.trim().toUpperCase())}` +
     `${attr('type', reference)}${attr('periodHandling', period)}>${shift}</conv:time>`
   );
+}
+
+function fixedTimeXml(t: TimeInput, kind: Exclude<TimeKind, 'time_characteristic'>): string {
+  let ref = '';
+  if (kind === 'key_date') ref = normalizeDate(t.date ?? '');
+  else if (kind === 'variable') ref = (t.variable ?? '').trim().toUpperCase();
+  if (kind === 'variable' && !ref) throw new Error('time "variable" needs variable.');
+  return `<conv:time xsi:type="conv:FixedTime"${attr('refObject', ref)}><conv:type>${FIXED_TIME[kind]}</conv:type></conv:time>`;
+}
+
+function timeShiftXml(t: TimeInput): string {
+  if (t.shift_variable) {
+    return `<conv:timeShift type="TimeShiftFromVariable"${attr('varName', t.shift_variable.trim().toUpperCase())}/>`;
+  }
+  return t.shift !== undefined && t.shift !== 0
+    ? `<conv:timeShift type="TimeShift" shift="${Math.trunc(t.shift)}"/>`
+    : '<conv:timeShift/>';
 }
 
 /** The content elements of the object: everything after the entity properties. */
@@ -178,19 +183,22 @@ export function conversionContent(input: ConversionTypeInput): string {
     `<conv:type${input.kind === 'currency' && input.in_transformation_only ? ' useInTransformationOnly="true"' : ''}` +
     `${sideAttrs(input.source, 'source', input.kind)}${sideAttrs(input.target, 'target', input.kind)}/>`;
 
-  if (input.kind === 'unit') {
-    const mode = oneOf(input.factors ?? 'T006', FACTOR_DETERMINATION, 'factors');
-    if (/InfoObject/.test(mode) && !input.factors_infoobject) {
-      throw new Error(`factors "${mode}" needs factors_infoobject, the InfoObject that carries the conversion factors.`);
-    }
-    return (
-      typeEl +
-      `<conv:factors${input.allow_initial_source_value ? ' allowInitialSourceValue="true"' : ''}` +
-      `${input.no_conversion_if_factors_not_found ? ' noConversionIfFactorsNotFound="true"' : ''}>` +
-      `<conv:type determinationMode="${mode}"${attr('refObject', input.factors_infoobject?.trim().toUpperCase())}/></conv:factors>`
-    );
-  }
+  return input.kind === 'unit' ? typeEl + unitContent(input) : typeEl + currencyContent(input);
+}
 
+function unitContent(input: ConversionTypeInput): string {
+  const mode = oneOf(input.factors ?? 'T006', FACTOR_DETERMINATION, 'factors');
+  if (/InfoObject/.test(mode) && !input.factors_infoobject) {
+    throw new Error(`factors "${mode}" needs factors_infoobject, the InfoObject that carries the conversion factors.`);
+  }
+  return (
+    `<conv:factors${input.allow_initial_source_value ? ' allowInitialSourceValue="true"' : ''}` +
+    `${input.no_conversion_if_factors_not_found ? ' noConversionIfFactorsNotFound="true"' : ''}>` +
+    `<conv:type determinationMode="${mode}"${attr('refObject', input.factors_infoobject?.trim().toUpperCase())}/></conv:factors>`
+  );
+}
+
+function currencyContent(input: ConversionTypeInput): string {
   if (!!input.rate_type === !!input.rate_type_variable) {
     throw new Error('A currency translation needs exactly one of rate_type or rate_type_variable.');
   }
@@ -202,7 +210,6 @@ export function conversionContent(input: ConversionTypeInput): string {
     : '<conv:exchangeRate/>';
   const specific = input.rate_specific ? oneOf(input.rate_specific, RATE_SPECIFIC, 'rate_specific') : undefined;
   return (
-    typeEl +
     `<conv:exchange${input.inverse ? ' inverse="true"' : ''} viaFiModules="${input.via_fi_modules === false ? 'false' : 'true'}"` +
     `${specific && specific !== 'No' ? ` exchangeRateTypeSpecific="${specific}"` : ''}>${exchangeType}${exchangeRate}</conv:exchange>` +
     timeXml(input.time)
@@ -373,34 +380,14 @@ export function formatConversionType(xml: string): string {
     `Target: ${describeSide(tagAttr(typeTag, 'target'), tagAttr(typeTag, 'targetName'), tagAttr(typeTag, 'targetQtyAttribute'), 'selected at conversion time')}`,
   ];
   if (unit) {
-    const factors = xml.match(/<conv:factors\b[^>]*>/)?.[0];
-    const det = xml.match(/<conv:factors\b[^>]*>\s*<conv:type\b[^>]*?\/?>/)?.[0];
-    lines.push(
-      `Factors: ${tagAttr(det, 'determinationMode') || '(not set)'}${tagAttr(det, 'refObject') ? ` — InfoObject ${tagAttr(det, 'refObject')}` : ''}`,
-      `Initial source value allowed: ${tagAttr(factors, 'allowInitialSourceValue') === 'true' ? 'yes' : 'no'}`,
-      `No conversion if factors not found: ${tagAttr(factors, 'noConversionIfFactorsNotFound') === 'true' ? 'yes' : 'no'}`,
-    );
+    lines.push(...unitFactorLines(xml));
     return lines.join('\n');
   }
   const exchange = xml.match(/<conv:exchange\b[^>]*>/)?.[0];
   const exType = xml.match(/<conv:exchangeType\b[^>]*?\/?>/)?.[0];
   const exRate = xml.match(/<conv:exchangeRate\b[^>]*?\/?>/)?.[0];
-  const time = xml.match(/<conv:time\b[^>]*>[\s\S]*?<\/conv:time>/)?.[0] ?? '';
-  const timeTag = time.match(/<conv:time\b[^>]*>/)?.[0];
-  const shiftTag = time.match(/<conv:timeShift\b[^>]*?\/?>/)?.[0];
   const rateType = tagAttr(exType, 'type') === 'FromVariable' ? `from variable ${tagAttr(exType, 'refObject')}` : tagAttr(exType, 'refObject');
-  let timeText: string;
-  if (/VariableTime/.test(tagAttr(timeTag, 'xsi:type'))) {
-    const shift = tagAttr(shiftTag, 'type') === 'TimeShiftFromVariable'
-      ? `, shifted by variable ${tagAttr(shiftTag, 'varName')}`
-      : tagAttr(shiftTag, 'shift') ? `, shifted by ${tagAttr(shiftTag, 'shift')}` : '';
-    const period = tagAttr(timeTag, 'periodHandling');
-    timeText = `time characteristic ${tagAttr(timeTag, 'refObject')}, ${tagAttr(timeTag, 'type') || '(no reference)'}${shift}${period ? `, period handling ${period}` : ''}`;
-  } else {
-    const fixed = time.match(/<conv:type>([^<]*)<\/conv:type>/)?.[1] ?? '';
-    const ref = tagAttr(timeTag, 'refObject');
-    timeText = { CurrentDate: 'current date', QueryKeyDate: 'key date of the query', KeyDate: `fixed date ${ref}`, Variable: `date from variable ${ref}` }[fixed] ?? fixed;
-  }
+  const timeText = timeReferenceText(xml);
   lines.push(
     `Exchange rate type: ${rateType || '(not set)'}`,
     `Exchange rate: ${tagAttr(exRate, 'type') === 'FromInfoObject' ? `from InfoObject ${tagAttr(exRate, 'refObject')}` : 'dynamic'}`,
@@ -410,6 +397,32 @@ export function formatConversionType(xml: string): string {
     `Time reference: ${timeText}`,
   );
   return lines.join('\n');
+}
+
+function unitFactorLines(xml: string): string[] {
+  const factors = xml.match(/<conv:factors\b[^>]*>/)?.[0];
+  const det = xml.match(/<conv:factors\b[^>]*>\s*<conv:type\b[^>]*?\/?>/)?.[0];
+  return [
+    `Factors: ${tagAttr(det, 'determinationMode') || '(not set)'}${tagAttr(det, 'refObject') ? ` — InfoObject ${tagAttr(det, 'refObject')}` : ''}`,
+    `Initial source value allowed: ${tagAttr(factors, 'allowInitialSourceValue') === 'true' ? 'yes' : 'no'}`,
+    `No conversion if factors not found: ${tagAttr(factors, 'noConversionIfFactorsNotFound') === 'true' ? 'yes' : 'no'}`,
+  ];
+}
+
+function timeReferenceText(xml: string): string {
+  const time = xml.match(/<conv:time\b[^>]*>[\s\S]*?<\/conv:time>/)?.[0] ?? '';
+  const timeTag = time.match(/<conv:time\b[^>]*>/)?.[0];
+  if (/VariableTime/.test(tagAttr(timeTag, 'xsi:type'))) {
+    const shiftTag = time.match(/<conv:timeShift\b[^>]*?\/?>/)?.[0];
+    const shift = tagAttr(shiftTag, 'type') === 'TimeShiftFromVariable'
+      ? `, shifted by variable ${tagAttr(shiftTag, 'varName')}`
+      : tagAttr(shiftTag, 'shift') ? `, shifted by ${tagAttr(shiftTag, 'shift')}` : '';
+    const period = tagAttr(timeTag, 'periodHandling');
+    return `time characteristic ${tagAttr(timeTag, 'refObject')}, ${tagAttr(timeTag, 'type') || '(no reference)'}${shift}${period ? `, period handling ${period}` : ''}`;
+  }
+  const fixed = time.match(/<conv:type>([^<]*)<\/conv:type>/)?.[1] ?? '';
+  const ref = tagAttr(timeTag, 'refObject');
+  return { CurrentDate: 'current date', QueryKeyDate: 'key date of the query', KeyDate: `fixed date ${ref}`, Variable: `date from variable ${ref}` }[fixed] ?? fixed;
 }
 
 /** The resource answers a missing object with HTTP 500 and a "does not exist" message. */

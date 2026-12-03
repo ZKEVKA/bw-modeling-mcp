@@ -199,52 +199,7 @@ function renderText(pc: ProcessChain, variantDetailMap: Record<string, string> =
   // Section 4 — Steps
   lines.push('');
   lines.push(`── Steps (${nodes.length}) ──`);
-  nodes.forEach((node, idx) => {
-    const variantLabel = node.sVariantDescription || node.sProcessVariant || '';
-    lines.push(`  [${idx}] ${node.sTypeDescription ?? ''} — ${variantLabel}`);
-    lines.push(`      Type:    ${node.sProcessType ?? ''}`);
-    lines.push(`      Variant: ${node.sProcessVariant ?? ''}`);
-    lines.push(`      Status:  ${node.sStatus || 'neutral'}`);
-    lines.push(`      Skipped: ${node.bSkipped ?? false}`);
-
-    if (node.bIsReference === true) {
-      lines.push(`      Sub-Chain: ${node.sProcessVariant ?? ''}  (referenced)`);
-    }
-
-    // The server repeats some entries (a planning mode switch lists its aDSO twice).
-    const seenDetail = new Set<string>();
-    for (const d of node.aDetail ?? []) {
-      const line = `${d.sName ?? ''}: ${d.sValue}`;
-      if (d.sValue && d.sValue.length > 0 && !seenDetail.has(line)) {
-        seenDetail.add(line);
-        lines.push(`      ${line}`);
-      }
-    }
-
-    if (node.sProcessType === 'DECISION') {
-      const branches = (node.aSocket ?? []).filter(
-        (s) => !(s.sSubStatus === '00' && s.sStatus === 'negative'),
-      );
-      if (branches.length > 0) {
-        lines.push(`      Branches:`);
-        for (const b of branches) {
-          lines.push(`        [${b.sSubStatus ?? ''}] ${b.sDescription ?? ''}  (status: ${b.sStatus ?? ''})`);
-        }
-      }
-    }
-
-    if (node.sProcessType === 'OR') {
-      lines.push(`      (join node — merges multiple incoming branches)`);
-    }
-
-    const detailJson = variantDetailMap[node.sProcessVariant ?? ''];
-    if (detailJson) {
-      lines.push(`      ── Variant Detail ──`);
-      for (const line of detailJson.split('\n')) {
-        lines.push(`      ${line}`);
-      }
-    }
-  });
+  nodes.forEach((node, idx) => renderStep(lines, node, idx, variantDetailMap));
 
   // Section 5 — Dependencies
   lines.push('');
@@ -255,13 +210,7 @@ function renderText(pc: ProcessChain, variantDetailMap: Record<string, string> =
     const sourceType = source?.sProcessType ?? '?';
     const targetType = target?.sProcessType ?? '?';
 
-    let condition: string;
-    if (edge.sSubStatus && edge.sSubStatus !== '00') {
-      const socket = source?.aSocket?.find((s) => s.sSubStatus === edge.sSubStatus);
-      condition = socket?.sDescription || edge.sStatus || '';
-    } else {
-      condition = edge.sStatus || '';
-    }
+    const condition = edgeCondition(edge, source);
 
     lines.push(`  Step ${edge.iNodeIndexFrom} (${sourceType}) → Step ${edge.iNodeIndexTo} (${targetType})`);
     lines.push(`      Condition: ${condition}  Strength: ${edge.sStrength ?? ''}`);
@@ -270,44 +219,108 @@ function renderText(pc: ProcessChain, variantDetailMap: Record<string, string> =
   // Section 6 — Variants
   lines.push('');
   lines.push(`── Variants (${variants.length}) ──`);
-  for (const v of variants) {
-    const keys = Object.keys(v);
-    const isStub = keys.length === 1 && keys[0] === 'sProcessVariant';
-    if (isStub) {
-      lines.push(`  ${v.sProcessVariant ?? ''}  (no detail — auto-generated variant)`);
-      continue;
-    }
-
-    lines.push(`  ${v.sProcessVariant ?? ''}  (active: ${v.bActive ?? false})`);
-    lines.push(`      ${v.sVariantDescription || '(no description)'}`);
-
-    const detail = v.oDetail;
-    if (detail) {
-      if (detail.PROGRAM && detail.PROGRAM.length >= 1) {
-        const p = detail.PROGRAM[0];
-        lines.push(`      ABAP Program: ${p.key ?? ''}  Package: ${p.row?.package || '(unknown)'}`);
-        // The report variant carries the step's selection — an update that replaces the
-        // step model must re-specify it, so it has to be visible here.
-        lines.push(`      Report Variant: ${detail.VARIANT?.[0]?.key || '(none)'}`);
-        lines.push(`      Call: ${detail.X_SYNCHRON ? 'synchronous' : 'asynchronous'} / ${detail.X_LOCAL ? 'local' : 'remote'}`);
-      }
-      if (detail.DATASTORES && detail.DATASTORES.length >= 1) {
-        const ds = detail.DATASTORES
-          .map((d) => `${d.DATASTORE ?? ''}${d.ACTION ? ` (action ${d.ACTION})` : ''}`)
-          .join(', ');
-        lines.push(`      DataStores: ${ds}`);
-      }
-      if (detail.ADSO && detail.ADSO.length >= 1) {
-        lines.push(`      Planning Mode Switch: ${detail.ADSO.map((a) => a.key ?? '').join(', ')}`);
-      }
-      if (detail.eventid && detail.eventid.length >= 1) {
-        lines.push(`      Trigger Event: ${detail.eventid[0].key ?? ''}  Param: ${detail.eventparm ?? ''}`);
-      }
-      if (detail.startdttyp !== undefined) {
-        lines.push(`      Start Type: ${detail.startdttyp}  (E=event I=immediate P=periodic)`);
-      }
-    }
-  }
+  for (const v of variants) renderVariant(lines, v);
 
   return lines.join('\n');
+}
+
+function renderStep(lines: string[], node: Node, idx: number, variantDetailMap: Record<string, string>): void {
+  const variantLabel = node.sVariantDescription || node.sProcessVariant || '';
+  lines.push(`  [${idx}] ${node.sTypeDescription ?? ''} — ${variantLabel}`);
+  lines.push(`      Type:    ${node.sProcessType ?? ''}`);
+  lines.push(`      Variant: ${node.sProcessVariant ?? ''}`);
+  lines.push(`      Status:  ${node.sStatus || 'neutral'}`);
+  lines.push(`      Skipped: ${node.bSkipped ?? false}`);
+
+  if (node.bIsReference === true) {
+    lines.push(`      Sub-Chain: ${node.sProcessVariant ?? ''}  (referenced)`);
+  }
+
+  renderNodeDetails(lines, node);
+
+  if (node.sProcessType === 'DECISION') renderBranches(lines, node);
+
+  if (node.sProcessType === 'OR') {
+    lines.push(`      (join node — merges multiple incoming branches)`);
+  }
+
+  const detailJson = variantDetailMap[node.sProcessVariant ?? ''];
+  if (detailJson) {
+    lines.push(`      ── Variant Detail ──`);
+    for (const line of detailJson.split('\n')) {
+      lines.push(`      ${line}`);
+    }
+  }
+}
+
+function renderNodeDetails(lines: string[], node: Node): void {
+  // The server repeats some entries (a planning mode switch lists its aDSO twice).
+  const seenDetail = new Set<string>();
+  for (const d of node.aDetail ?? []) {
+    const line = `${d.sName ?? ''}: ${d.sValue}`;
+    if (d.sValue && d.sValue.length > 0 && !seenDetail.has(line)) {
+      seenDetail.add(line);
+      lines.push(`      ${line}`);
+    }
+  }
+}
+
+function renderBranches(lines: string[], node: Node): void {
+  const branches = (node.aSocket ?? []).filter(
+    (s) => !(s.sSubStatus === '00' && s.sStatus === 'negative'),
+  );
+  if (branches.length > 0) {
+    lines.push(`      Branches:`);
+    for (const b of branches) {
+      lines.push(`        [${b.sSubStatus ?? ''}] ${b.sDescription ?? ''}  (status: ${b.sStatus ?? ''})`);
+    }
+  }
+}
+
+function edgeCondition(edge: Edge, source: Node | undefined): string {
+  if (edge.sSubStatus && edge.sSubStatus !== '00') {
+    const socket = source?.aSocket?.find((s) => s.sSubStatus === edge.sSubStatus);
+    return socket?.sDescription || edge.sStatus || '';
+  }
+  return edge.sStatus || '';
+}
+
+function renderVariant(lines: string[], v: InlineVariant): void {
+  const keys = Object.keys(v);
+  const isStub = keys.length === 1 && keys[0] === 'sProcessVariant';
+  if (isStub) {
+    lines.push(`  ${v.sProcessVariant ?? ''}  (no detail — auto-generated variant)`);
+    return;
+  }
+
+  lines.push(`  ${v.sProcessVariant ?? ''}  (active: ${v.bActive ?? false})`);
+  lines.push(`      ${v.sVariantDescription || '(no description)'}`);
+
+  if (v.oDetail) renderVariantDetail(lines, v.oDetail);
+}
+
+function renderVariantDetail(lines: string[], detail: VariantDetail): void {
+  if (detail.PROGRAM && detail.PROGRAM.length >= 1) {
+    const p = detail.PROGRAM[0];
+    lines.push(`      ABAP Program: ${p.key ?? ''}  Package: ${p.row?.package || '(unknown)'}`);
+    // The report variant carries the step's selection — an update that replaces the
+    // step model must re-specify it, so it has to be visible here.
+    lines.push(`      Report Variant: ${detail.VARIANT?.[0]?.key || '(none)'}`);
+    lines.push(`      Call: ${detail.X_SYNCHRON ? 'synchronous' : 'asynchronous'} / ${detail.X_LOCAL ? 'local' : 'remote'}`);
+  }
+  if (detail.DATASTORES && detail.DATASTORES.length >= 1) {
+    const ds = detail.DATASTORES
+      .map((d) => `${d.DATASTORE ?? ''}${d.ACTION ? ` (action ${d.ACTION})` : ''}`)
+      .join(', ');
+    lines.push(`      DataStores: ${ds}`);
+  }
+  if (detail.ADSO && detail.ADSO.length >= 1) {
+    lines.push(`      Planning Mode Switch: ${detail.ADSO.map((a) => a.key ?? '').join(', ')}`);
+  }
+  if (detail.eventid && detail.eventid.length >= 1) {
+    lines.push(`      Trigger Event: ${detail.eventid[0].key ?? ''}  Param: ${detail.eventparm ?? ''}`);
+  }
+  if (detail.startdttyp !== undefined) {
+    lines.push(`      Start Type: ${detail.startdttyp}  (E=event I=immediate P=periodic)`);
+  }
 }

@@ -192,6 +192,16 @@ async function detect(client: BwClient): Promise<PlatformProfile> {
   const fromDiscovery: Platform | undefined =
     collections.size > 0 ? (collections.has('trfn') ? 'bw4' : 'classic') : undefined;
 
+  return profileFrom(forced, fromSysInfo, fromDiscovery, collections);
+}
+
+/** The verdict from what systeminfo and discovery said, BW_PLATFORM taking precedence. */
+function profileFrom(
+  forced: Platform | undefined,
+  fromSysInfo: Platform | undefined,
+  fromDiscovery: Platform | undefined,
+  collections: Set<string>,
+): PlatformProfile {
   const detectedPlatform = fromSysInfo ?? fromDiscovery!;
   const agreement =
     fromSysInfo && fromDiscovery && fromSysInfo !== fromDiscovery

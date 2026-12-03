@@ -464,85 +464,7 @@ export function buildFocusedTools(offered: ToolDefinition[]): ToolDefinition[] {
   for (const spec of FOCUSED_TOOLS) {
     const members = spec.members.filter((m) => byName.has(m.tool));
     if (members.length === 0) continue;
-    const isRead = spec.discriminator === 'type';
-
-    const properties: Record<string, unknown> = {};
-    const owners = new Map<string, string[]>();
-    const shapes = new Map<string, string>();
-    const differing = new Set<string>();
-    const valueLines: string[] = [];
-
-    for (const m of members) {
-      const def = byName.get(m.tool) as ToolDefinition;
-      const required = new Set(def.inputSchema.required ?? []);
-      const params = Object.entries(def.inputSchema.properties ?? {});
-      const needed = params.filter(([p]) => required.has(p) && p !== m.nameParam).map(([p]) => p);
-      valueLines.push(`${m.value}: ${firstSentence(def.description)}${needed.length ? ` Requires ${needed.join(', ')}.` : ''}`);
-
-      for (const [param, schema] of params) {
-        if (param === m.nameParam) continue;
-        const list = owners.get(param) ?? [];
-        list.push(m.value);
-        owners.set(param, list);
-        const shape = JSON.stringify(schema);
-        if (!(param in properties)) {
-          properties[param] = withShortDescription(foldDetail(schema as Record<string, unknown>, spec.name, spec.discriminator, m.value));
-          shapes.set(param, shape);
-        } else if (shapes.get(param) !== shape) {
-          differing.add(param);
-        }
-      }
-    }
-    // A parameter that several operations define differently keeps only its type; the
-    // definition of each is one bw_describe call away.
-    for (const param of differing) {
-      const first = properties[param] as Record<string, unknown>;
-      const out: Record<string, unknown> = { description: `Defined per operation — bw_describe(tool: "${spec.name}", ${spec.discriminator}: "…") gives each definition.` };
-      if (first.type !== undefined) out.type = first.type;
-      if (first.type === 'array') out.items = { type: ((first.items as { type?: string } | undefined)?.type ?? 'object') };
-      properties[param] = out;
-    }
-
-    const discriminatorSchema = {
-      type: 'string',
-      enum: members.map((m) => m.value),
-      description: `${isRead ? 'Object type' : 'Operation'} — one of: ${valueLines.join(' | ')}`,
-    };
-    const ordered: Record<string, unknown> = { [spec.discriminator]: discriminatorSchema };
-    if (isRead) ordered.name = { type: 'string', description: 'Technical name of the object (for a DataSource together with source_system).' };
-    // A parameter used by only some of the operations says which, so the model does not pass it elsewhere.
-    for (const [param, schema] of Object.entries(properties)) {
-      const used = owners.get(param) ?? [];
-      const def = { ...(schema as Record<string, unknown>) };
-      // A parameter one operation alone uses carries its first sentence; the operation's full
-      // definition is one bw_describe call away and the enum values stay in place.
-      if (used.length === 1 && members.length > 2 && typeof def.description === 'string') {
-        def.description = firstSentence(def.description, 110);
-      }
-      if (used.length < members.length && members.length > 1) {
-        const where = used.length <= 3 ? used.join(', ') : `${used.length} of ${members.length} operations`;
-        def.description = `${typeof def.description === 'string' ? def.description + ' ' : ''}[${where}]`;
-      }
-      ordered[param] = def;
-    }
-
-    // When the scope or platform filter removed members, the hand-written purpose would still
-    // name them; the lead before the colon stays and the offered operations replace the rest.
-    const purpose =
-      members.length === spec.members.length
-        ? spec.purpose
-        : `${spec.purpose.split(':')[0].replace(/\.$/, '')}: ${members.map((m) => m.value).join(', ')}.`;
-    tools.push({
-      name: spec.name,
-      description:
-        `${purpose} The ${spec.discriminator} enum lists every operation with what it requires; ` +
-        `bw_describe(tool: "${spec.name}", ${spec.discriminator}: "…") gives the complete parameter definition of one.`,
-      inputSchema: {
-        type: 'object',
-        properties: ordered,
-        required: isRead ? [spec.discriminator, 'name'] : [spec.discriminator],
-      },
-    });
+    tools.push(focusedTool(spec, members, byName));
   }
 
   tools.push({
@@ -561,6 +483,110 @@ export function buildFocusedTools(offered: ToolDefinition[]): ToolDefinition[] {
   });
 
   return tools;
+}
+
+function focusedTool(spec: FocusedToolSpec, members: Member[], byName: Map<string, ToolDefinition>): ToolDefinition {
+  const isRead = spec.discriminator === 'type';
+  const { properties, owners, valueLines } = mergeMemberParams(spec, members, byName);
+
+  const discriminatorSchema = {
+    type: 'string',
+    enum: members.map((m) => m.value),
+    description: `${isRead ? 'Object type' : 'Operation'} — one of: ${valueLines.join(' | ')}`,
+  };
+  const ordered: Record<string, unknown> = { [spec.discriminator]: discriminatorSchema };
+  if (isRead) ordered.name = { type: 'string', description: 'Technical name of the object (for a DataSource together with source_system).' };
+  // A parameter used by only some of the operations says which, so the model does not pass it elsewhere.
+  for (const [param, schema] of Object.entries(properties)) {
+    ordered[param] = withUsage(schema as Record<string, unknown>, owners.get(param) ?? [], members.length);
+  }
+
+  // When the scope or platform filter removed members, the hand-written purpose would still
+  // name them; the lead before the colon stays and the offered operations replace the rest.
+  const purpose =
+    members.length === spec.members.length
+      ? spec.purpose
+      : `${spec.purpose.split(':')[0].replace(/\.$/, '')}: ${members.map((m) => m.value).join(', ')}.`;
+  return {
+    name: spec.name,
+    description:
+      `${purpose} The ${spec.discriminator} enum lists every operation with what it requires; ` +
+      `bw_describe(tool: "${spec.name}", ${spec.discriminator}: "…") gives the complete parameter definition of one.`,
+    inputSchema: {
+      type: 'object',
+      properties: ordered,
+      required: isRead ? [spec.discriminator, 'name'] : [spec.discriminator],
+    },
+  };
+}
+
+interface MergedParams {
+  properties: Record<string, unknown>;
+  /** Per parameter, the discriminator values of the operations that define it. */
+  owners: Map<string, string[]>;
+  valueLines: string[];
+}
+
+/** The parameters of every member merged into one set, the first definition of each winning. */
+function mergeMemberParams(spec: FocusedToolSpec, members: Member[], byName: Map<string, ToolDefinition>): MergedParams {
+  const properties: Record<string, unknown> = {};
+  const owners = new Map<string, string[]>();
+  const shapes = new Map<string, string>();
+  const differing = new Set<string>();
+  const valueLines: string[] = [];
+
+  for (const m of members) {
+    const def = byName.get(m.tool) as ToolDefinition;
+    const required = new Set(def.inputSchema.required ?? []);
+    const params = Object.entries(def.inputSchema.properties ?? {});
+    const needed = params.filter(([p]) => required.has(p) && p !== m.nameParam).map(([p]) => p);
+    valueLines.push(`${m.value}: ${firstSentence(def.description)}${needed.length ? ` Requires ${needed.join(', ')}.` : ''}`);
+
+    for (const [param, schema] of params) {
+      if (param === m.nameParam) continue;
+      const list = owners.get(param) ?? [];
+      list.push(m.value);
+      owners.set(param, list);
+      const shape = JSON.stringify(schema);
+      if (!(param in properties)) {
+        properties[param] = withShortDescription(foldDetail(schema as Record<string, unknown>, spec.name, spec.discriminator, m.value));
+        shapes.set(param, shape);
+      } else if (shapes.get(param) !== shape) {
+        differing.add(param);
+      }
+    }
+  }
+  collapseDiffering(properties, differing, spec);
+  return { properties, owners, valueLines };
+}
+
+/**
+ * A parameter that several operations define differently keeps only its type; the
+ * definition of each is one bw_describe call away.
+ */
+function collapseDiffering(properties: Record<string, unknown>, differing: Set<string>, spec: FocusedToolSpec): void {
+  for (const param of differing) {
+    const first = properties[param] as Record<string, unknown>;
+    const out: Record<string, unknown> = { description: `Defined per operation — bw_describe(tool: "${spec.name}", ${spec.discriminator}: "…") gives each definition.` };
+    if (first.type !== undefined) out.type = first.type;
+    if (first.type === 'array') out.items = { type: ((first.items as { type?: string } | undefined)?.type ?? 'object') };
+    properties[param] = out;
+  }
+}
+
+/** A copy of a merged parameter schema whose description names the operations that use it. */
+function withUsage(schema: Record<string, unknown>, used: string[], memberCount: number): Record<string, unknown> {
+  const def = { ...schema };
+  // A parameter one operation alone uses carries its first sentence; the operation's full
+  // definition is one bw_describe call away and the enum values stay in place.
+  if (used.length === 1 && memberCount > 2 && typeof def.description === 'string') {
+    def.description = firstSentence(def.description, 110);
+  }
+  if (used.length < memberCount && memberCount > 1) {
+    const where = used.length <= 3 ? used.join(', ') : `${used.length} of ${memberCount} operations`;
+    def.description = `${typeof def.description === 'string' ? def.description + ' ' : ''}[${where}]`;
+  }
+  return def;
 }
 
 export type FocusedCall =
@@ -588,12 +614,7 @@ export function resolveFocusedCall(
   // A focused tool that shares its name with a full tool (bw_activate, bw_delete, bw_query_data)
   // answers a call without the discriminator as that full tool, so a client holding the full
   // list keeps working.
-  const member =
-    typeof value === 'string'
-      ? members.find((m) => m.value === value)
-      : value === undefined
-        ? members.find((m) => m.tool === name)
-        : undefined;
+  const member = memberFor(members, value, name);
   if (!member) {
     return {
       kind: 'error',
@@ -622,23 +643,34 @@ export function resolveFocusedCall(
   return { kind: 'dispatch', tool: member.tool, arguments: forwarded };
 }
 
+/** The bw_describe text without a known tool: every focused tool with its operations. */
+function describeCatalogue(toolName: string | undefined, byName: Map<string, ToolDefinition>): string {
+  const lines: string[] = [toolName ? `Unknown tool "${toolName}". The focused tools are:` : 'Focused tools and their operations:', ''];
+  for (const t of FOCUSED_TOOLS) {
+    const members = t.members.filter((m) => byName.has(m.tool));
+    if (members.length === 0) continue;
+    lines.push(`${t.name} (${t.discriminator}) — ${t.purpose}`);
+    for (const m of members) lines.push(`  ${m.value}: ${firstSentence((byName.get(m.tool) as ToolDefinition).description)}`);
+    lines.push('');
+  }
+  lines.push(`${DESCRIBE_TOOL}(tool, type|operation) returns the complete parameter definition of one operation.`);
+  return lines.join('\n');
+}
+
+function memberFor(members: Member[], value: unknown, name: string): Member | undefined {
+  return typeof value === 'string'
+    ? members.find((m) => m.value === value)
+    : value === undefined
+      ? members.find((m) => m.tool === name)
+      : undefined;
+}
+
 function describe(args: Record<string, unknown>, offered: ToolDefinition[]): string {
   const byName = new Map(offered.map((t) => [t.name, t]));
   const toolName = typeof args.tool === 'string' ? args.tool : undefined;
   const spec = toolName ? FOCUSED_TOOLS.find((t) => t.name === toolName) : undefined;
 
-  if (!spec) {
-    const lines: string[] = [toolName ? `Unknown tool "${toolName}". The focused tools are:` : 'Focused tools and their operations:', ''];
-    for (const t of FOCUSED_TOOLS) {
-      const members = t.members.filter((m) => byName.has(m.tool));
-      if (members.length === 0) continue;
-      lines.push(`${t.name} (${t.discriminator}) — ${t.purpose}`);
-      for (const m of members) lines.push(`  ${m.value}: ${firstSentence((byName.get(m.tool) as ToolDefinition).description)}`);
-      lines.push('');
-    }
-    lines.push(`${DESCRIBE_TOOL}(tool, type|operation) returns the complete parameter definition of one operation.`);
-    return lines.join('\n');
-  }
+  if (!spec) return describeCatalogue(toolName, byName);
 
   const value = args[spec.discriminator];
   const members = spec.members.filter((m) => byName.has(m.tool));

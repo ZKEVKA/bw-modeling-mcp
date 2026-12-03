@@ -337,6 +337,19 @@ export async function formatNodeLogs(
   includeWarnings: boolean,
   indent = '  ',
 ): Promise<string[]> {
+  const { locations, allLocs } = collectProgramLocations(logs, includeWarnings);
+  if (allLocs.length > 0) await resolveProgramLocations(client, allLocs);
+
+  const lines: string[] = [];
+  for (const log of logs) pushNodeLog(lines, log, locations, includeWarnings, indent);
+  return lines;
+}
+
+/** The program locations named in the variables of the notable entries, per entry and in all. */
+function collectProgramLocations(
+  logs: NodeLog[],
+  includeWarnings: boolean,
+): { locations: Map<NodeLogEntry, ProgramLocation[]>; allLocs: ProgramLocation[] } {
   const locations = new Map<NodeLogEntry, ProgramLocation[]>();
   const allLocs: ProgramLocation[] = [];
   for (const log of logs) {
@@ -349,42 +362,48 @@ export async function formatNodeLogs(
       }
     }
   }
-  if (allLocs.length > 0) await resolveProgramLocations(client, allLocs);
+  return { locations, allLocs };
+}
 
-  const lines: string[] = [];
-  for (const log of logs) {
-    const n = log.node;
-    lines.push('');
-    lines.push(
-      `── Step Log: ${n.sProcessType ?? ''} ${n.sProcessVariant ?? ''}` +
-      `${n.sVariantDescription && n.sVariantDescription !== n.sProcessVariant ? ` (${n.sVariantDescription})` : ''}` +
-      ` — instance ${log.instance} ──`,
-    );
-    if (log.error) {
-      lines.push(`${indent}(not readable: ${log.error})`);
-      continue;
-    }
-    const notable = log.entries.filter((e) => isNotableType(e.entry.sMsg?.msgty, includeWarnings));
-    for (const { entry, count } of notable) {
-      const s = entry.sMsg ?? {};
-      const text = entry.message ?? '';
-      lines.push(
-        `${indent}[${s.msgty ?? ''}] ${s.msgid ?? ''} ${s.msgno ?? ''} — ${text}${count > 1 ? `  (${count}×)` : ''}`,
-      );
-      const vars = variablesOf(entry);
-      if (vars.some((v) => v && !text.includes(v))) {
-        lines.push(`${indent}      Variables: ${vars.join(' | ')}`);
-      }
-      for (const loc of locations.get(entry) ?? []) {
-        lines.push(`${indent}      Program:   ${formatProgramLocation(loc)}`);
-      }
-      lines.push(...formatLongText(parseLongText(entry.longText), `${indent}      `));
-    }
-    const rest = log.entries.length - notable.length;
-    if (notable.length === 0) lines.push(`${indent}(no ${includeWarnings ? 'error or warning' : 'error'} among ${log.entries.length} message(s))`);
-    else if (rest > 0) lines.push(`${indent}(${rest} further message(s) of lower severity not shown)`);
+function pushNodeLog(
+  lines: string[],
+  log: NodeLog,
+  locations: Map<NodeLogEntry, ProgramLocation[]>,
+  includeWarnings: boolean,
+  indent: string,
+): void {
+  const n = log.node;
+  lines.push('');
+  lines.push(
+    `── Step Log: ${n.sProcessType ?? ''} ${n.sProcessVariant ?? ''}` +
+    `${n.sVariantDescription && n.sVariantDescription !== n.sProcessVariant ? ` (${n.sVariantDescription})` : ''}` +
+    ` — instance ${log.instance} ──`,
+  );
+  if (log.error) {
+    lines.push(`${indent}(not readable: ${log.error})`);
+    return;
   }
-  return lines;
+  const notable = log.entries.filter((e) => isNotableType(e.entry.sMsg?.msgty, includeWarnings));
+  for (const { entry, count } of notable) pushNodeLogEntry(lines, entry, count, locations.get(entry) ?? [], indent);
+  const rest = log.entries.length - notable.length;
+  if (notable.length === 0) lines.push(`${indent}(no ${includeWarnings ? 'error or warning' : 'error'} among ${log.entries.length} message(s))`);
+  else if (rest > 0) lines.push(`${indent}(${rest} further message(s) of lower severity not shown)`);
+}
+
+function pushNodeLogEntry(lines: string[], entry: NodeLogEntry, count: number, locs: ProgramLocation[], indent: string): void {
+  const s = entry.sMsg ?? {};
+  const text = entry.message ?? '';
+  lines.push(
+    `${indent}[${s.msgty ?? ''}] ${s.msgid ?? ''} ${s.msgno ?? ''} — ${text}${count > 1 ? `  (${count}×)` : ''}`,
+  );
+  const vars = variablesOf(entry);
+  if (vars.some((v) => v && !text.includes(v))) {
+    lines.push(`${indent}      Variables: ${vars.join(' | ')}`);
+  }
+  for (const loc of locs) {
+    lines.push(`${indent}      Program:   ${formatProgramLocation(loc)}`);
+  }
+  lines.push(...formatLongText(parseLongText(entry.longText), `${indent}      `));
 }
 
 /** Find the chain run a DTP request ran in. The request runs as process instance "DTPR__" + TSN. */

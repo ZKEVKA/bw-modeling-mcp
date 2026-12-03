@@ -37,26 +37,7 @@ function parseAtomFeed(xml: string): RepoEntry[] {
     // atom:title
     const title = decodeXmlEntities(body.match(/<atom:title[^>]*>([^<]*)<\/atom:title>/)?.[1] ?? '');
 
-    // atom:link elements
-    let selfHref: string | null = null;
-    let selfLinkType: string | null = null;
-    let childrenHref: string | null = null;
-
-    const linkRegex = /<atom:link\b([\s\S]*?)(?:\/>|>)/g;
-    let lm: RegExpExecArray | null;
-    while ((lm = linkRegex.exec(body)) !== null) {
-      const attrs = lm[1];
-      const rel = attrs.match(/\brel="([^"]*)"/)?.[1] ?? '';
-      const href = attrs.match(/\bhref="([^"]*)"/)?.[1] ?? '';
-      const type = attrs.match(/\btype="([^"]*)"/)?.[1] ?? '';
-
-      if (rel === 'self') {
-        selfHref = href || null;
-        selfLinkType = type || null;
-      } else if (rel === 'http://www.sap.com/bw/modeling/relations:children') {
-        childrenHref = href || null;
-      }
-    }
+    const { selfHref, selfLinkType, childrenHref } = parseEntryLinks(body);
 
     // Fiori URL detection (RSPC and similar objects with no REST endpoint)
     const fioriOnly =
@@ -64,19 +45,10 @@ function parseAtomFeed(xml: string): RepoEntry[] {
       (selfHref !== null && selfHref.includes('#BWProcessChain'));
 
     // Chain ID (RSPC objects only)
-    let chainId: string | undefined;
-    if (fioriOnly && selfHref) {
-      const match = selfHref.match(/[?&]chainId=([^&#]+)/);
-      if (match) chainId = decodeURIComponent(match[1]);
-    }
+    const chainId = fioriOnly && selfHref ? chainIdFrom(selfHref) : undefined;
 
     // children_path: strip the base prefix to give a path usable with this tool
-    let childrenPath: string | null = null;
-    if (childrenHref) {
-      childrenPath = childrenHref.startsWith(CHILDREN_PREFIX)
-        ? childrenHref.slice(CHILDREN_PREFIX.length)
-        : childrenHref;
-    }
+    const childrenPath = childrenHref ? childrenPathFrom(childrenHref) : null;
 
     const entry: RepoEntry = {
       name: objectName,
@@ -96,6 +68,41 @@ function parseAtomFeed(xml: string): RepoEntry[] {
   }
 
   return entries;
+}
+
+/** The atom:link elements of one entry: its own URL and type, and where its children are. */
+function parseEntryLinks(body: string): { selfHref: string | null; selfLinkType: string | null; childrenHref: string | null } {
+  let selfHref: string | null = null;
+  let selfLinkType: string | null = null;
+  let childrenHref: string | null = null;
+
+  const linkRegex = /<atom:link\b([\s\S]*?)(?:\/>|>)/g;
+  let lm: RegExpExecArray | null;
+  while ((lm = linkRegex.exec(body)) !== null) {
+    const attrs = lm[1];
+    const rel = attrs.match(/\brel="([^"]*)"/)?.[1] ?? '';
+    const href = attrs.match(/\bhref="([^"]*)"/)?.[1] ?? '';
+    const type = attrs.match(/\btype="([^"]*)"/)?.[1] ?? '';
+
+    if (rel === 'self') {
+      selfHref = href || null;
+      selfLinkType = type || null;
+    } else if (rel === 'http://www.sap.com/bw/modeling/relations:children') {
+      childrenHref = href || null;
+    }
+  }
+  return { selfHref, selfLinkType, childrenHref };
+}
+
+function chainIdFrom(selfHref: string): string | undefined {
+  const match = selfHref.match(/[?&]chainId=([^&#]+)/);
+  return match ? decodeURIComponent(match[1]) : undefined;
+}
+
+function childrenPathFrom(childrenHref: string): string {
+  return childrenHref.startsWith(CHILDREN_PREFIX)
+    ? childrenHref.slice(CHILDREN_PREFIX.length)
+    : childrenHref;
 }
 
 /**

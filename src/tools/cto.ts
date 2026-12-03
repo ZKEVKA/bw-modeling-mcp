@@ -96,20 +96,10 @@ export async function bwChangePackage(
   // a wrong key (notably a mis-built RSDS key) produces an orphan TADIR entry that
   // still reports success. Verify by re-reading the object and confirming the package
   // actually landed. The re-read is type-specific, so currently only RSDS is verified.
-  let verifiedPackage: string | null = null;
-  let resolved: boolean | null = null;
-  if (writeOk && typeUpper === 'RSDS') {
-    try {
-      const raw = await bwGetDatasource(client, nameUpper, sourceSystemUpper!, 'raw');
-      verifiedPackage =
-        raw.match(/<adtcore:packageRef\b[\s\S]*?\badtcore:name="([^"]*)"/)?.[1]?.trim() || '';
-      resolved = verifiedPackage.toUpperCase() === args.package.toUpperCase();
-    } catch {
-      // The DataSource key did not resolve to an existing object at all.
-      resolved = false;
-      verifiedPackage = '';
-    }
-  }
+  const { verifiedPackage, resolved } =
+    writeOk && typeUpper === 'RSDS'
+      ? await verifyDatasourcePackage(client, nameUpper, sourceSystemUpper!, args.package)
+      : { verifiedPackage: null, resolved: null };
 
   const success = writeOk && !hasErrorMessage && resolved !== false;
 
@@ -131,12 +121,7 @@ export async function bwChangePackage(
   if (writeOk && resolved === false) {
     // The endpoint reported success but the package never reached the real object.
     result['verified_package'] = verifiedPackage;
-    result['message'] =
-      typeUpper === 'RSDS'
-        ? `cto/write returned writeResult="S" but the DataSource "${nameUpper}" / source system "${sourceSystemUpper}" still has package "${verifiedPackage}". ` +
-          'The transport key likely did not resolve to the real DataSource (an orphan TADIR entry may have been created). ' +
-          'No package change was applied — assign the package manually via RSA1 and remove any orphan entry from the transport.'
-        : `cto/write returned writeResult="S" but the package was not applied to "${nameUpper}".`;
+    result['message'] = unappliedMessage(typeUpper, nameUpper, sourceSystemUpper, verifiedPackage);
   } else if (success) {
     if (verifiedPackage !== null) {
       result['verified_package'] = verifiedPackage;
@@ -148,6 +133,32 @@ export async function bwChangePackage(
   }
 
   return JSON.stringify(result, null, 2);
+}
+
+/** Re-reads the DataSource and compares its package with the one that was written. */
+async function verifyDatasourcePackage(
+  client: BwClient,
+  nameUpper: string,
+  sourceSystemUpper: string,
+  pkg: string,
+): Promise<{ verifiedPackage: string; resolved: boolean }> {
+  try {
+    const raw = await bwGetDatasource(client, nameUpper, sourceSystemUpper, 'raw');
+    const verifiedPackage =
+      raw.match(/<adtcore:packageRef\b[\s\S]*?\badtcore:name="([^"]*)"/)?.[1]?.trim() || '';
+    return { verifiedPackage, resolved: verifiedPackage.toUpperCase() === pkg.toUpperCase() };
+  } catch {
+    // The DataSource key did not resolve to an existing object at all.
+    return { verifiedPackage: '', resolved: false };
+  }
+}
+
+function unappliedMessage(typeUpper: string, nameUpper: string, sourceSystemUpper: string | undefined, verifiedPackage: string | null): string {
+  return typeUpper === 'RSDS'
+    ? `cto/write returned writeResult="S" but the DataSource "${nameUpper}" / source system "${sourceSystemUpper}" still has package "${verifiedPackage}". ` +
+      'The transport key likely did not resolve to the real DataSource (an orphan TADIR entry may have been created). ' +
+      'No package change was applied — assign the package manually via RSA1 and remove any orphan entry from the transport.'
+    : `cto/write returned writeResult="S" but the package was not applied to "${nameUpper}".`;
 }
 
 export interface ListChangeableTransportsArgs {
@@ -193,34 +204,7 @@ export async function bwListChangeableTransports(
     const status = ctoAttr(reqAttrs, 'status');
     if (args.modifiableOnly && status !== 'D') continue;
 
-    const tasks: Array<Record<string, unknown>> = [];
-    const taskRe = /<task\b([^>]*?)(?:\/>|>([\s\S]*?)<\/task>)/g;
-    let tm: RegExpExecArray | null;
-    while ((tm = taskRe.exec(reqInner)) !== null) {
-      const taskAttrs = tm[1];
-      const taskInner = tm[2] ?? '';
-      const task: Record<string, unknown> = {
-        corrnum: ctoAttr(taskAttrs, 'corrnum'),
-        owner: ctoAttr(taskAttrs, 'user'),
-        function: ctoAttr(taskAttrs, 'function'),
-        status: ctoAttr(taskAttrs, 'status'),
-      };
-      if (args.includeObjects) {
-        const objects: Array<Record<string, unknown>> = [];
-        const objRe = /<object\b([^>]*)\/>/g;
-        let om: RegExpExecArray | null;
-        while ((om = objRe.exec(taskInner)) !== null) {
-          objects.push({
-            pgmid: ctoAttr(om[1], 'pgmid'),
-            type: ctoAttr(om[1], 'type'),
-            name: ctoAttr(om[1], 'name'),
-            locked: ctoAttr(om[1], 'locked') === 'true',
-          });
-        }
-        task['objects'] = objects;
-      }
-      tasks.push(task);
-    }
+    const tasks = parseTasks(reqInner, args.includeObjects);
 
     requests.push({
       corrnum: ctoAttr(reqAttrs, 'corrnum'),
@@ -242,4 +226,41 @@ export async function bwListChangeableTransports(
     count: requests.length,
     requests,
   }, null, 2);
+}
+
+/** The tasks inside one request, with their objects when asked for. */
+function parseTasks(reqInner: string, includeObjects: boolean): Array<Record<string, unknown>> {
+  const tasks: Array<Record<string, unknown>> = [];
+  const taskRe = /<task\b([^>]*?)(?:\/>|>([\s\S]*?)<\/task>)/g;
+  let tm: RegExpExecArray | null;
+  while ((tm = taskRe.exec(reqInner)) !== null) {
+    const taskAttrs = tm[1];
+    const taskInner = tm[2] ?? '';
+    const task: Record<string, unknown> = {
+      corrnum: ctoAttr(taskAttrs, 'corrnum'),
+      owner: ctoAttr(taskAttrs, 'user'),
+      function: ctoAttr(taskAttrs, 'function'),
+      status: ctoAttr(taskAttrs, 'status'),
+    };
+    if (includeObjects) {
+      task['objects'] = parseTaskObjects(taskInner);
+    }
+    tasks.push(task);
+  }
+  return tasks;
+}
+
+function parseTaskObjects(taskInner: string): Array<Record<string, unknown>> {
+  const objects: Array<Record<string, unknown>> = [];
+  const objRe = /<object\b([^>]*)\/>/g;
+  let om: RegExpExecArray | null;
+  while ((om = objRe.exec(taskInner)) !== null) {
+    objects.push({
+      pgmid: ctoAttr(om[1], 'pgmid'),
+      type: ctoAttr(om[1], 'type'),
+      name: ctoAttr(om[1], 'name'),
+      locked: ctoAttr(om[1], 'locked') === 'true',
+    });
+  }
+  return objects;
 }

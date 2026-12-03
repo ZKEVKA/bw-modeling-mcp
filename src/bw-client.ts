@@ -779,16 +779,23 @@ export class BwClient {
   // A Set-Cookie is a deletion when Max-Age is <= 0 or Expires is in the past.
   private isCookieDeletion(attrs: string[]): boolean {
     for (const a of attrs.slice(1)) {
-      const eq = a.indexOf('=');
-      const key = (eq >= 0 ? a.slice(0, eq) : a).trim().toLowerCase();
-      const val = eq >= 0 ? a.slice(eq + 1).trim() : '';
-      if (key === 'max-age') {
-        const n = parseInt(val, 10);
-        if (Number.isFinite(n) && n <= 0) return true;
-      } else if (key === 'expires') {
-        const t = Date.parse(val);
-        if (Number.isFinite(t) && t <= Date.now()) return true;
-      }
+      if (BwClient.isExpiringAttribute(a)) return true;
+    }
+    return false;
+  }
+
+  // One Set-Cookie attribute: Max-Age <= 0 or an Expires in the past.
+  private static isExpiringAttribute(a: string): boolean {
+    const eq = a.indexOf('=');
+    const key = (eq >= 0 ? a.slice(0, eq) : a).trim().toLowerCase();
+    const val = eq >= 0 ? a.slice(eq + 1).trim() : '';
+    if (key === 'max-age') {
+      const n = parseInt(val, 10);
+      return Number.isFinite(n) && n <= 0;
+    }
+    if (key === 'expires') {
+      const t = Date.parse(val);
+      return Number.isFinite(t) && t <= Date.now();
     }
     return false;
   }
@@ -1786,33 +1793,7 @@ function clientFromEnvironment(languageOverride?: string): BwClient {
   // File format (vsp-compatible): Netscape (7 tab-separated fields) or simple
   // "name=value" lines. Lines starting with # are comments.
   if (cookieFile) {
-    let raw: string;
-    try {
-      raw = fs.readFileSync(cookieFile, 'utf-8');
-    } catch (err) {
-      throw new Error(
-        `Failed to read BW_COOKIE_FILE at ${cookieFile}: ${(err as Error).message}`
-      );
-    }
-    const cookies: Record<string, string> = {};
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('#')) continue;
-      const parts = trimmed.split('\t');
-      if (parts.length >= 7) {
-        cookies[parts[5]] = parts[6];
-      } else {
-        const eq = trimmed.indexOf('=');
-        if (eq > 0) {
-          cookies[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1).trim();
-        }
-      }
-    }
-    if (Object.keys(cookies).length === 0) {
-      throw new Error(
-        `BW_COOKIE_FILE at ${cookieFile} contains no parseable cookies (expected Netscape or name=value format).`
-      );
-    }
+    const cookies = readCookieFile(cookieFile);
     return new BwClient({ url, client, language, auth: { kind: 'cookies', cookies } });
   }
 
@@ -1825,6 +1806,37 @@ function clientFromEnvironment(languageOverride?: string): BwClient {
     );
   }
   return new BwClient({ url, client, language, auth: { kind: 'basic', user, password } });
+}
+
+function readCookieFile(cookieFile: string): Record<string, string> {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(cookieFile, 'utf-8');
+  } catch (err) {
+    throw new Error(
+      `Failed to read BW_COOKIE_FILE at ${cookieFile}: ${(err as Error).message}`
+    );
+  }
+  const cookies: Record<string, string> = {};
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const parts = trimmed.split('\t');
+    if (parts.length >= 7) {
+      cookies[parts[5]] = parts[6];
+    } else {
+      const eq = trimmed.indexOf('=');
+      if (eq > 0) {
+        cookies[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1).trim();
+      }
+    }
+  }
+  if (Object.keys(cookies).length === 0) {
+    throw new Error(
+      `BW_COOKIE_FILE at ${cookieFile} contains no parseable cookies (expected Netscape or name=value format).`
+    );
+  }
+  return cookies;
 }
 
 /**

@@ -8105,98 +8105,7 @@ async function handleToolCall(
         break;
 
       case 'bw_update_adso':
-        if (args?.action === 'update_settings') {
-          const s = (args?.settings ?? {}) as Record<string, unknown>;
-          const settings: AdsoSettings = {
-            adsoType: s['adso_type'] as AdsoSettings['adsoType'],
-            writeChangelog: s['write_changelog'] as boolean | undefined,
-            snapShotScenario: s['snap_shot_scenario'] as boolean | undefined,
-            uniqueDataRecords: s['unique_data_records'] as boolean | undefined,
-            planningMode: s['planning_mode'] as boolean | undefined,
-            writeInterface: s['write_interface'] as boolean | undefined,
-            temperatureSchema: s['temperature_schema'] as AdsoSettings['temperatureSchema'],
-            memoryOptimizedKey: s['memory_optimized_key'] as boolean | undefined,
-            suppressCompoundIndex: s['suppress_compound_index'] as boolean | undefined,
-            expectedRowCount: s['expected_row_count'] as number | undefined,
-            externalHanaView: s['external_hana_view'] as boolean | undefined,
-            logReadAccess: s['log_read_access'] as boolean | undefined,
-            odata: s['odata'] as boolean | undefined,
-            label: s['label'] as string | undefined,
-          };
-          // Remove undefined keys so applied output is clean
-          (Object.keys(settings) as Array<keyof AdsoSettings>).forEach(
-            (k) => settings[k] === undefined && delete settings[k]
-          );
-          settings.transport = args?.transport as string | undefined;
-          text = await bwUpdateAdsoSettings(client, args?.adso_name as string, settings);
-        } else if (args?.action === 'manage_keys') {
-          text = await bwUpdateAdsoManageKeys(
-            client,
-            args?.adso_name as string,
-            (args?.key_fields as string[]) ?? [],
-            args?.transport as string | undefined
-          );
-        } else if (args?.action === 'manage_partitions') {
-          const p = (args?.partitioning ?? {}) as Record<string, unknown>;
-          text = await bwUpdateAdsoPartitions(client, args?.adso_name as string, {
-            field: p['field'] as string | undefined,
-            ranges: p['ranges'] as PartitionSpec['ranges'],
-            dynamic: p['dynamic'] as boolean | undefined,
-            granularity: p['granularity'] as string | undefined,
-            transport: args?.transport as string | undefined,
-          });
-        } else if (args?.action === 'add_pure_field') {
-          const rawFields = (args?.fields as Array<Record<string, unknown>>) ?? [];
-          const fieldDefs: FieldDef[] = rawFields.map((f) => ({
-            name: f['name'] as string,
-            label: f['label'] as string,
-            dataType: f['data_type'] as string,
-            length: f['length'] as number | undefined,
-            precision: f['precision'] as number | undefined,
-            scale: f['scale'] as number | undefined,
-            aggregationBehavior: f['aggregation_behavior'] as string | undefined,
-            isKey: f['is_key'] as boolean | undefined,
-            dimension: f['dimension'] as string | undefined,
-          }));
-          text = await bwUpdateAdsoAddPureField(client, args?.adso_name as string, fieldDefs, args?.transport as string | undefined);
-        } else if (args?.action === 'update_field_properties') {
-          const p = (args?.properties ?? {}) as Record<string, unknown>;
-          const fp: FieldProperties = {};
-          if (p['sid_determination_mode'] !== undefined) fp.sidDeterminationMode = p['sid_determination_mode'] as FieldProperties['sidDeterminationMode'];
-          if ('local_description' in p) fp.localDescription = p['local_description'] as string | null;
-          if (p['aggregation_behavior'] !== undefined) fp.aggregationBehavior = p['aggregation_behavior'] as FieldProperties['aggregationBehavior'];
-          if ('fixed_currency' in p) fp.fixedCurrency = p['fixed_currency'] as string | null;
-          if ('fixed_unit' in p) fp.fixedUnit = p['fixed_unit'] as string | null;
-          if ('unit_currency_field' in p) fp.unitCurrencyField = p['unit_currency_field'] as string | null;
-          if (p['description'] !== undefined) fp.description = p['description'] as string;
-          if (p['dimension'] !== undefined) fp.dimension = p['dimension'] as string;
-          fp.transport = args?.transport as string | undefined;
-          text = await bwUpdateAdsoFieldProperties(
-            client,
-            args?.adso_name as string,
-            args?.field_name as string,
-            fp
-          );
-        } else if (args?.action === 'update_structure') {
-          text = await bwUpdateAdsoStructure(client, args?.adso_name as string, {
-            indexes: args?.indexes as AdsoStructureArgs['indexes'],
-            hash_fields: args?.hash_fields as string[] | undefined,
-            criteria: args?.criteria as AdsoStructureArgs['criteria'],
-            field_groups: args?.field_groups as AdsoStructureArgs['field_groups'],
-            change_fields: args?.change_fields as AdsoStructureArgs['change_fields'],
-            initialize_fields: args?.initialize_fields as AdsoStructureArgs['initialize_fields'],
-            transport: args?.transport as string | undefined,
-          });
-        } else {
-          text = await bwUpdateAdso(
-            client,
-            args?.adso_name as string,
-            args?.infoobject_name as string,
-            (args?.action as 'add_field' | 'remove_field') ?? 'add_field',
-            args?.transport as string | undefined,
-            args?.dimension as string | undefined
-          );
-        }
+        text = await updateAdso(client, args);
         break;
 
       case 'bw_create_infoobject':
@@ -8462,19 +8371,9 @@ async function handleToolCall(
         );
         break;
 
-      case 'bw_unlock': {
-        const unlockType = (args?.object_type as string) ?? '';
-        const unlockName = args?.object_name as string;
-        // DTPs use the DTP-framework enqueue (RSBKDTP); client.unlock treats dtpa as
-        // no-op, so route it to the explicit action=unlock endpoint.
-        if (unlockType.toLowerCase() === 'dtpa') {
-          await bwUnlockDtp(client, unlockName);
-        } else {
-          await client.unlock(unlockType, unlockName);
-        }
-        text = JSON.stringify({ success: true, message: `Lock on ${unlockType.toUpperCase()} '${unlockName}' released.` });
+      case 'bw_unlock':
+        text = await unlockObject(client, args);
         break;
-      }
 
       case 'bw_get_infosource':
         text = await bwGetInfosource(client, args?.name as string);
@@ -9120,11 +9019,7 @@ async function handleToolCall(
           default:
             throw new Error(`Unknown action '${cpAction}' for bw_update_composite_provider.`);
         }
-        if (scopeNotes().length) {
-          try {
-            text = JSON.stringify({ ...JSON.parse(text), node_above: scopeNotes() });
-          } catch { /* a result that is not JSON stays as it is */ }
-        }
+        text = withScopeNotes(text);
         break;
       }
 
@@ -9864,18 +9759,145 @@ async function handleToolCall(
 
     return { content: [{ type: 'text', text }] };
   } catch (error: unknown) {
-    const full = error instanceof Error ? error.message : String(error);
-    // Over HTTP the caller is remote: the full text goes to the log, the answer leaves out
-    // where the backend lives. Under stdio the operator is the caller and sees everything.
-    const remote = currentClient();
-    const message = remote ? redactBackend(trimBackendDocuments(full), remote.baseUrl) : full;
-    if (remote && message !== full) process.stderr.write(`[error] ${name}: ${full}\n`);
-    // Return as error content so Claude can see the details
-    return {
-      content: [{ type: 'text', text: `Error: ${message}` }],
-      isError: true,
-    };
+    return errorResult(name, error);
   }
+}
+
+/** bw_update_adso: dispatches on `action`, add_field / remove_field being the default. */
+async function updateAdso(client: BwClient, args: Record<string, unknown> | undefined): Promise<string> {
+  if (args?.action === 'update_settings') {
+    const s = (args?.settings ?? {}) as Record<string, unknown>;
+    const settings: AdsoSettings = {
+      adsoType: s['adso_type'] as AdsoSettings['adsoType'],
+      writeChangelog: s['write_changelog'] as boolean | undefined,
+      snapShotScenario: s['snap_shot_scenario'] as boolean | undefined,
+      uniqueDataRecords: s['unique_data_records'] as boolean | undefined,
+      planningMode: s['planning_mode'] as boolean | undefined,
+      writeInterface: s['write_interface'] as boolean | undefined,
+      temperatureSchema: s['temperature_schema'] as AdsoSettings['temperatureSchema'],
+      memoryOptimizedKey: s['memory_optimized_key'] as boolean | undefined,
+      suppressCompoundIndex: s['suppress_compound_index'] as boolean | undefined,
+      expectedRowCount: s['expected_row_count'] as number | undefined,
+      externalHanaView: s['external_hana_view'] as boolean | undefined,
+      logReadAccess: s['log_read_access'] as boolean | undefined,
+      odata: s['odata'] as boolean | undefined,
+      label: s['label'] as string | undefined,
+    };
+    // Remove undefined keys so applied output is clean
+    (Object.keys(settings) as Array<keyof AdsoSettings>).forEach(
+      (k) => settings[k] === undefined && delete settings[k]
+    );
+    settings.transport = args?.transport as string | undefined;
+    return bwUpdateAdsoSettings(client, args?.adso_name as string, settings);
+  } else if (args?.action === 'manage_keys') {
+    return bwUpdateAdsoManageKeys(
+      client,
+      args?.adso_name as string,
+      (args?.key_fields as string[]) ?? [],
+      args?.transport as string | undefined
+    );
+  } else if (args?.action === 'manage_partitions') {
+    const p = (args?.partitioning ?? {}) as Record<string, unknown>;
+    return bwUpdateAdsoPartitions(client, args?.adso_name as string, {
+      field: p['field'] as string | undefined,
+      ranges: p['ranges'] as PartitionSpec['ranges'],
+      dynamic: p['dynamic'] as boolean | undefined,
+      granularity: p['granularity'] as string | undefined,
+      transport: args?.transport as string | undefined,
+    });
+  } else if (args?.action === 'add_pure_field') {
+    const rawFields = (args?.fields as Array<Record<string, unknown>>) ?? [];
+    const fieldDefs: FieldDef[] = rawFields.map((f) => ({
+      name: f['name'] as string,
+      label: f['label'] as string,
+      dataType: f['data_type'] as string,
+      length: f['length'] as number | undefined,
+      precision: f['precision'] as number | undefined,
+      scale: f['scale'] as number | undefined,
+      aggregationBehavior: f['aggregation_behavior'] as string | undefined,
+      isKey: f['is_key'] as boolean | undefined,
+      dimension: f['dimension'] as string | undefined,
+    }));
+    return bwUpdateAdsoAddPureField(client, args?.adso_name as string, fieldDefs, args?.transport as string | undefined);
+  } else if (args?.action === 'update_field_properties') {
+    const fp = fieldPropertiesFromArgs((args?.properties ?? {}) as Record<string, unknown>);
+    fp.transport = args?.transport as string | undefined;
+    return bwUpdateAdsoFieldProperties(
+      client,
+      args?.adso_name as string,
+      args?.field_name as string,
+      fp
+    );
+  } else if (args?.action === 'update_structure') {
+    return bwUpdateAdsoStructure(client, args?.adso_name as string, {
+      indexes: args?.indexes as AdsoStructureArgs['indexes'],
+      hash_fields: args?.hash_fields as string[] | undefined,
+      criteria: args?.criteria as AdsoStructureArgs['criteria'],
+      field_groups: args?.field_groups as AdsoStructureArgs['field_groups'],
+      change_fields: args?.change_fields as AdsoStructureArgs['change_fields'],
+      initialize_fields: args?.initialize_fields as AdsoStructureArgs['initialize_fields'],
+      transport: args?.transport as string | undefined,
+    });
+  } else {
+    return bwUpdateAdso(
+      client,
+      args?.adso_name as string,
+      args?.infoobject_name as string,
+      (args?.action as 'add_field' | 'remove_field') ?? 'add_field',
+      args?.transport as string | undefined,
+      args?.dimension as string | undefined
+    );
+  }
+}
+
+function fieldPropertiesFromArgs(p: Record<string, unknown>): FieldProperties {
+  const fp: FieldProperties = {};
+  if (p['sid_determination_mode'] !== undefined) fp.sidDeterminationMode = p['sid_determination_mode'] as FieldProperties['sidDeterminationMode'];
+  if ('local_description' in p) fp.localDescription = p['local_description'] as string | null;
+  if (p['aggregation_behavior'] !== undefined) fp.aggregationBehavior = p['aggregation_behavior'] as FieldProperties['aggregationBehavior'];
+  if ('fixed_currency' in p) fp.fixedCurrency = p['fixed_currency'] as string | null;
+  if ('fixed_unit' in p) fp.fixedUnit = p['fixed_unit'] as string | null;
+  if ('unit_currency_field' in p) fp.unitCurrencyField = p['unit_currency_field'] as string | null;
+  if (p['description'] !== undefined) fp.description = p['description'] as string;
+  if (p['dimension'] !== undefined) fp.dimension = p['dimension'] as string;
+  return fp;
+}
+
+async function unlockObject(client: BwClient, args: Record<string, unknown> | undefined): Promise<string> {
+  const unlockType = (args?.object_type as string) ?? '';
+  const unlockName = args?.object_name as string;
+  // DTPs use the DTP-framework enqueue (RSBKDTP); client.unlock treats dtpa as
+  // no-op, so route it to the explicit action=unlock endpoint.
+  if (unlockType.toLowerCase() === 'dtpa') {
+    await bwUnlockDtp(client, unlockName);
+  } else {
+    await client.unlock(unlockType, unlockName);
+  }
+  return JSON.stringify({ success: true, message: `Lock on ${unlockType.toUpperCase()} '${unlockName}' released.` });
+}
+
+/** Adds the composite-provider node notes collected during the call to a JSON result. */
+function withScopeNotes(text: string): string {
+  if (scopeNotes().length) {
+    try {
+      return JSON.stringify({ ...JSON.parse(text), node_above: scopeNotes() });
+    } catch { /* a result that is not JSON stays as it is */ }
+  }
+  return text;
+}
+
+function errorResult(name: string, error: unknown): { content: Array<{ type: 'text'; text: string }>; isError: true } {
+  const full = error instanceof Error ? error.message : String(error);
+  // Over HTTP the caller is remote: the full text goes to the log, the answer leaves out
+  // where the backend lives. Under stdio the operator is the caller and sees everything.
+  const remote = currentClient();
+  const message = remote ? redactBackend(trimBackendDocuments(full), remote.baseUrl) : full;
+  if (remote && message !== full) process.stderr.write(`[error] ${name}: ${full}\n`);
+  // Return as error content so Claude can see the details
+  return {
+    content: [{ type: 'text', text: `Error: ${message}` }],
+    isError: true,
+  };
 }
 
 // ── Server ────────────────────────────────────────────────────────────────────

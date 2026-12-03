@@ -520,7 +520,12 @@ async function resolveTransportHeader(
     }
   }
 
-  const data = JSON.parse(vo.body);
+  return headerFromValidation(vo.body, pkg, chosenRequest);
+}
+
+/** The transport header the validateobject answer calls for; throws when the choice is not clear. */
+function headerFromValidation(body: string, pkg: string | null, chosenRequest?: string): TransportHeaderResult {
+  const data = JSON.parse(body);
   // For a create (pkg set), trust the requested package even if the server echoes a
   // different/empty value for a not-yet-existing object; for a read (pkg null) use the
   // object's real package as reported.
@@ -789,15 +794,19 @@ function chainNodeAliases(model: any, index: number): string[] {
     aliases.push(type);
     for (const ds of planningSwitchDatastores(detail)) aliases.push(`${type}/${ds}`);
   }
-  if (type === 'ABAP') {
-    const prog = detail?.PROGRAM?.[0]?.key;
-    const va = detail?.VARIANT?.[0]?.key;
-    if (prog) {
-      aliases.push(String(prog).toUpperCase());
-      // A program used more than once in the chain is only unambiguous together with its
-      // selection variant, so accept the "PROGRAM/VARIANT" form too.
-      if (va) aliases.push(`${String(prog).toUpperCase()}/${String(va).toUpperCase()}`);
-    }
+  if (type === 'ABAP') aliases.push(...abapAliases(detail));
+  return aliases;
+}
+
+function abapAliases(detail: any): string[] {
+  const aliases: string[] = [];
+  const prog = detail?.PROGRAM?.[0]?.key;
+  const va = detail?.VARIANT?.[0]?.key;
+  if (prog) {
+    aliases.push(String(prog).toUpperCase());
+    // A program used more than once in the chain is only unambiguous together with its
+    // selection variant, so accept the "PROGRAM/VARIANT" form too.
+    if (va) aliases.push(`${String(prog).toUpperCase()}/${String(va).toUpperCase()}`);
   }
   return aliases;
 }
@@ -924,31 +933,7 @@ export function removeChainStep(model: any, idx: number, reconnect = true): Remo
   const kept = edges.filter((e) => e.iNodeIndexFrom !== idx && e.iNodeIndexTo !== idx);
   const edgesRemoved = edges.length - kept.length;
 
-  let edgesReconnected = 0;
-  if (reconnect) {
-    for (const inE of incoming) {
-      for (const outE of outgoing) {
-        if (inE.iNodeIndexFrom === outE.iNodeIndexTo) continue;
-        const bridge = {
-          iNodeIndexFrom: inE.iNodeIndexFrom,
-          iNodeIndexTo: outE.iNodeIndexTo,
-          sStatus: inE.sStatus,
-          sSubStatus: inE.sSubStatus ?? '00',
-        };
-        const dup = kept.some(
-          (e) =>
-            e.iNodeIndexFrom === bridge.iNodeIndexFrom &&
-            e.iNodeIndexTo === bridge.iNodeIndexTo &&
-            e.sStatus === bridge.sStatus &&
-            (e.sSubStatus ?? '00') === bridge.sSubStatus
-        );
-        if (!dup) {
-          kept.push(bridge);
-          edgesReconnected++;
-        }
-      }
-    }
-  }
+  const edgesReconnected = reconnect ? bridgeEdges(incoming, outgoing, kept) : 0;
 
   const shift = (i: number) => (i > idx ? i - 1 : i);
   for (const e of kept) {
@@ -973,6 +958,34 @@ export function removeChainStep(model: any, idx: number, reconnect = true): Remo
   }
 
   return { removedLabel, edgesRemoved, edgesReconnected, inlineVariantRemoved };
+}
+
+/** Links each predecessor to each successor of a removed step; returns how many edges were added to `kept`. */
+function bridgeEdges(incoming: any[], outgoing: any[], kept: any[]): number {
+  let edgesReconnected = 0;
+  for (const inE of incoming) {
+    for (const outE of outgoing) {
+      if (inE.iNodeIndexFrom === outE.iNodeIndexTo) continue;
+      const bridge = {
+        iNodeIndexFrom: inE.iNodeIndexFrom,
+        iNodeIndexTo: outE.iNodeIndexTo,
+        sStatus: inE.sStatus,
+        sSubStatus: inE.sSubStatus ?? '00',
+      };
+      const dup = kept.some(
+        (e) =>
+          e.iNodeIndexFrom === bridge.iNodeIndexFrom &&
+          e.iNodeIndexTo === bridge.iNodeIndexTo &&
+          e.sStatus === bridge.sStatus &&
+          (e.sSubStatus ?? '00') === bridge.sSubStatus
+      );
+      if (!dup) {
+        kept.push(bridge);
+        edgesReconnected++;
+      }
+    }
+  }
+  return edgesReconnected;
 }
 
 // Wire a freshly appended block of nodes into the chain IN SERIES.
@@ -2295,55 +2308,11 @@ export async function bwAddProcessChainDecision(
         }
       };
       const continued: string[] = [];
-      let placement: string;
 
-      if (before) {
-        let rerouted = 0;
-        for (const e of model.aEdge as any[]) {
-          if (e.iNodeIndexTo === targetIdx && e.iNodeIndexFrom !== decIdx) {
-            e.iNodeIndexTo = decIdx;
-            rerouted++;
-          }
-        }
-        if (rerouted === 0) {
-          throw new Error(
-            `'before' target ${targetLabel} has no incoming edge to reroute — ` +
-            `nothing can be inserted ahead of a node that nothing leads to.`
-          );
-        }
-        addChainEdge(model, decIdx, targetIdx, 'positive', continueNo);
-        continued.push(targetLabel);
-        placement = `in series before ${targetLabel}`;
-      } else {
-        const targetType = String(nodes[targetIdx].sProcessType ?? '').toUpperCase();
-        if (targetType === 'DECISION') {
-          throw new Error(
-            `'after' target ${targetLabel} is itself a decision; its branches lead to different steps. ` +
-            `Use 'before' with the step the new decision should guard.`
-          );
-        }
-        // Successors reached on success (or unconditionally) move behind the decision.
-        // A step reached only on error is an error handler of the target and stays there.
-        const out = (model.aEdge as any[]).filter((e) => e.iNodeIndexFrom === targetIdx);
-        const moved = [...new Set(
-          out.filter((e) => e.sStatus !== 'negative').map((e) => e.iNodeIndexTo as number)
-        )];
-        if (moved.length === 0) {
-          throw new Error(
-            `'after' target ${targetLabel} has no successor for the '${continueOn}' branch to continue with. ` +
-            `Add the step that branch should lead to first, or use 'before' on an existing step.`
-          );
-        }
-        model.aEdge = (model.aEdge as any[]).filter(
-          (e) => !(e.iNodeIndexFrom === targetIdx && moved.includes(e.iNodeIndexTo))
-        );
-        linkInto(targetIdx);
-        for (const succ of moved) {
-          addChainEdge(model, decIdx, succ, 'positive', continueNo);
-          continued.push(chainNodeLabel(model, succ));
-        }
-        placement = `in series after ${targetLabel}`;
-      }
+      const at: DecisionPlacement = { decIdx, targetIdx, targetLabel, continueNo, continued };
+      const placement = before
+        ? placeDecisionBefore(model, at)
+        : placeDecisionAfter(model, at, continueOn, linkInto);
 
       addChainEdge(model, decIdx, otherIdx, 'positive', otherNo);
       const otherLabel = chainNodeLabel(model, otherIdx);
@@ -2363,6 +2332,73 @@ export async function bwAddProcessChainDecision(
   );
 
   return JSON.stringify(result, null, 2);
+}
+
+interface DecisionPlacement {
+  decIdx: number;
+  targetIdx: number;
+  targetLabel: string;
+  /** Event number of the branch that continues the strand. */
+  continueNo: string;
+  /** Collects the labels of the steps the continuing branch leads to. */
+  continued: string[];
+}
+
+/** Inserts the decision ahead of the target: every edge into the target now enters the decision. */
+function placeDecisionBefore(model: any, { decIdx, targetIdx, targetLabel, continueNo, continued }: DecisionPlacement): string {
+  let rerouted = 0;
+  for (const e of model.aEdge as any[]) {
+    if (e.iNodeIndexTo === targetIdx && e.iNodeIndexFrom !== decIdx) {
+      e.iNodeIndexTo = decIdx;
+      rerouted++;
+    }
+  }
+  if (rerouted === 0) {
+    throw new Error(
+      `'before' target ${targetLabel} has no incoming edge to reroute — ` +
+      `nothing can be inserted ahead of a node that nothing leads to.`
+    );
+  }
+  addChainEdge(model, decIdx, targetIdx, 'positive', continueNo);
+  continued.push(targetLabel);
+  return `in series before ${targetLabel}`;
+}
+
+/** Inserts the decision behind the target, taking over the successors it reaches on success. */
+function placeDecisionAfter(
+  model: any,
+  { decIdx, targetIdx, targetLabel, continueNo, continued }: DecisionPlacement,
+  continueOn: 'then' | 'else',
+  linkInto: (from: number) => void,
+): string {
+  const targetType = String(model.aNode[targetIdx].sProcessType ?? '').toUpperCase();
+  if (targetType === 'DECISION') {
+    throw new Error(
+      `'after' target ${targetLabel} is itself a decision; its branches lead to different steps. ` +
+      `Use 'before' with the step the new decision should guard.`
+    );
+  }
+  // Successors reached on success (or unconditionally) move behind the decision.
+  // A step reached only on error is an error handler of the target and stays there.
+  const out = (model.aEdge as any[]).filter((e) => e.iNodeIndexFrom === targetIdx);
+  const moved = [...new Set(
+    out.filter((e) => e.sStatus !== 'negative').map((e) => e.iNodeIndexTo as number)
+  )];
+  if (moved.length === 0) {
+    throw new Error(
+      `'after' target ${targetLabel} has no successor for the '${continueOn}' branch to continue with. ` +
+      `Add the step that branch should lead to first, or use 'before' on an existing step.`
+    );
+  }
+  model.aEdge = (model.aEdge as any[]).filter(
+    (e) => !(e.iNodeIndexFrom === targetIdx && moved.includes(e.iNodeIndexTo))
+  );
+  linkInto(targetIdx);
+  for (const succ of moved) {
+    addChainEdge(model, decIdx, succ, 'positive', continueNo);
+    continued.push(chainNodeLabel(model, succ));
+  }
+  return `in series after ${targetLabel}`;
 }
 
 // ── bw_add_process_chain_plswitch ──────────────────────────────────────────────

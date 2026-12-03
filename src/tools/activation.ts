@@ -188,26 +188,7 @@ export async function bwActivate(
     if (lockHandle) {
       await client.unlock(typeLower, objectName);
     }
-    const retryMessages = parseActivationMessages(retryXml);
-    const retryDeactivatedDtps = parseDtpsDeactivated(retryXml);
-    const retryHasError = retryXml.includes('messageType="Error"') ||
-      retryXml.includes("messageType='Error'");
-    const retryHasWarning = retryXml.includes('messageType="Warning"') ||
-      retryXml.includes("messageType='Warning'");
-    const retryResult: Record<string, unknown> = {
-      success: !retryHasError,
-      object_type: objectType.toUpperCase(),
-      object_name: objectName.toUpperCase(),
-      messages: retryMessages,
-      retried: true,
-    };
-    if (retryHasWarning) retryResult['warning'] = true;
-    if (retryDeactivatedDtps.length > 0) {
-      retryResult['dtps_deactivated_by_impact_analysis'] = retryDeactivatedDtps;
-      retryResult['next_step'] =
-        `Re-activate the deactivated DTPs using bw_activate with object_type="dtpa" and lock_handle="".`;
-    }
-    return JSON.stringify(retryResult, null, 2);
+    return retriedResult(retryXml, objectType, objectName);
   }
 
   // BW pattern: when activating a trfn fails and a non-empty lockHandle was passed,
@@ -218,26 +199,7 @@ export async function bwActivate(
     const retryClient = createClientFromEnv();
     const retryXml = await retryClient.activate(typeLower, objectName, '', corrNr);
     // No unlock needed here — retrying with empty lockHandle means the object was not locked
-    const retryMessages = parseActivationMessages(retryXml);
-    const retryDeactivatedDtps = parseDtpsDeactivated(retryXml);
-    const retryHasError = retryXml.includes('messageType="Error"') ||
-      retryXml.includes("messageType='Error'");
-    const retryHasWarning = retryXml.includes('messageType="Warning"') ||
-      retryXml.includes("messageType='Warning'");
-    const retryResult: Record<string, unknown> = {
-      success: !retryHasError,
-      object_type: objectType.toUpperCase(),
-      object_name: objectName.toUpperCase(),
-      messages: retryMessages,
-      retried: true,
-    };
-    if (retryHasWarning) retryResult['warning'] = true;
-    if (retryDeactivatedDtps.length > 0) {
-      retryResult['dtps_deactivated_by_impact_analysis'] = retryDeactivatedDtps;
-      retryResult['next_step'] =
-        `Re-activate the deactivated DTPs using bw_activate with object_type="dtpa" and lock_handle="".`;
-    }
-    return JSON.stringify(retryResult, null, 2);
+    return retriedResult(retryXml, objectType, objectName);
   }
 
   const result: Record<string, unknown> = {
@@ -258,4 +220,28 @@ export async function bwActivate(
   }
 
   return JSON.stringify(result, null, 2);
+}
+
+/** The answer after a retried activation, built from the retry's response alone. */
+function retriedResult(retryXml: string, objectType: string, objectName: string): string {
+  const retryMessages = parseActivationMessages(retryXml);
+  const retryDeactivatedDtps = parseDtpsDeactivated(retryXml);
+  const retryHasError = retryXml.includes('messageType="Error"') ||
+    retryXml.includes("messageType='Error'");
+  const retryHasWarning = retryXml.includes('messageType="Warning"') ||
+    retryXml.includes("messageType='Warning'");
+  const retryResult: Record<string, unknown> = {
+    success: !retryHasError,
+    object_type: objectType.toUpperCase(),
+    object_name: objectName.toUpperCase(),
+    messages: retryMessages,
+    retried: true,
+  };
+  if (retryHasWarning) retryResult['warning'] = true;
+  if (retryDeactivatedDtps.length > 0) {
+    retryResult['dtps_deactivated_by_impact_analysis'] = retryDeactivatedDtps;
+    retryResult['next_step'] =
+      `Re-activate the deactivated DTPs using bw_activate with object_type="dtpa" and lock_handle="".`;
+  }
+  return JSON.stringify(retryResult, null, 2);
 }

@@ -479,6 +479,19 @@ export function targetFile(savePath: string, wb: Pick<FetchedWorkbook, 'name' | 
   return extname(savePath) ? savePath : `${savePath}.${ext}`;
 }
 
+/** Writes the workbook to the local disk and returns the file it went to. */
+function saveWorkbookFile(savePath: string, wb: FetchedWorkbook, overwrite: boolean | undefined): string {
+  const isDirectory =
+    /[\\/]$/.test(savePath) || (existsSync(savePath) && statSync(savePath).isDirectory());
+  const file = targetFile(savePath, wb, isDirectory);
+  if (existsSync(file) && !overwrite) {
+    throw new Error(`${file} exists. Pass overwrite: true to replace it, or choose another path.`);
+  }
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, wb.content);
+  return file;
+}
+
 export async function bwGetAfoWorkbook(client: BwClient, args: GetAfoWorkbookArgs, local: boolean): Promise<string> {
   if (!args.name?.trim()) throw new Error('name is required.');
   if (args.save_path && !local) {
@@ -516,15 +529,7 @@ export async function bwGetAfoWorkbook(client: BwClient, args: GetAfoWorkbookArg
   ];
 
   if (args.save_path) {
-    const isDirectory =
-      /[\\/]$/.test(args.save_path) || (existsSync(args.save_path) && statSync(args.save_path).isDirectory());
-    const file = targetFile(args.save_path, wb, isDirectory);
-    if (existsSync(file) && !args.overwrite) {
-      throw new Error(`${file} exists. Pass overwrite: true to replace it, or choose another path.`);
-    }
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, wb.content);
-    lines.push(`  Saved to ${file}`);
+    lines.push(`  Saved to ${saveWorkbookFile(args.save_path, wb, args.overwrite)}`);
   }
 
   if (listed) lines.push(...usageLines(listed));

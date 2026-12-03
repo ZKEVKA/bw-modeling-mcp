@@ -569,33 +569,14 @@ export async function bwGetRemodelingRequest(
   const steps = parseCollection<MonitorStep>(stepsBody);
 
   // Never report "running" on the service's word alone — that is the state that hangs.
-  let verification: StatusVerification = {};
-  if (entry.status === 'R') {
-    try {
-      verification = await verifyRunningStatus(reader, key.requestNumber);
-    } catch (e) {
-      verification = {
-        note: `status could not be verified against the runtime tables: ${
-          e instanceof Error ? e.message : String(e)
-        }`,
-      };
-    }
-  }
+  const verification: StatusVerification =
+    entry.status === 'R' ? await verifiedStatus(reader, key.requestNumber) : {};
 
   // A missing or unreadable log must not fail the status read — the header and the
   // step list are the parts the caller always needs.
-  let messages: LogMessage[] = [];
-  let truncated = 0;
-  let logError = '';
-  if (includeLog) {
-    try {
-      const log = await fetchLogMessages(reader, key.requestNumber, entry.last_run_timestamp ?? '');
-      messages = log.messages;
-      truncated = log.truncated;
-    } catch (e) {
-      logError = e instanceof Error ? e.message : String(e);
-    }
-  }
+  const { messages, truncated, logError } = includeLog
+    ? await readLog(reader, key.requestNumber, entry.last_run_timestamp ?? '')
+    : { messages: [] as LogMessage[], truncated: 0, logError: '' };
 
   if (format === 'raw') {
     return JSON.stringify(
@@ -615,17 +596,7 @@ export async function bwGetRemodelingRequest(
 
   const lines: string[] = [];
   lines.push(`Remodeling request ${key.remodelingRule} on ${key.infoProvider}`);
-  lines.push(
-    `  Status:       ${verification.status ? labelForCode(verification.status) : statusLabel(entry)}`,
-  );
-  if (verification.status) {
-    lines.push(
-      `                (corrected from ${labelForCode('R')} reported by the monitor; ` +
-        `source: ${verification.source})`,
-    );
-  } else if (verification.note) {
-    lines.push(`                (warning: ${verification.note})`);
-  }
+  pushStatusLines(lines, verification, entry);
   lines.push(`  Object Type:  ${entry.tlogo ?? ''}`);
   lines.push(`  InfoArea:     ${entry.infoArea ?? ''}`);
   lines.push(`  Last Run:     ${edmDate(entry.last_run_timestamp)}`);
@@ -646,27 +617,70 @@ export async function bwGetRemodelingRequest(
 
   if (includeLog) {
     lines.push('');
-    if (logError) {
-      lines.push(`Log: (not available: ${logError})`);
-    } else if (messages.length === 0) {
-      lines.push('Log: (no messages — the request has not run yet)');
-    } else {
-      lines.push(`Log (${messages.length} messages):`);
-      let currentStep = '';
-      for (const msg of messages) {
-        if (msg.step !== currentStep) {
-          currentStep = msg.step;
-          lines.push(`  ${currentStep}:`);
-        }
-        lines.push(`    [${msg.type}] ${msg.text}`);
-      }
-      if (truncated > 0) {
-        lines.push(`  (${truncated} further log sections not read — capped at ${MAX_LOG_HANDLES})`);
-      }
-    }
+    pushLogLines(lines, messages, truncated, logError);
   }
 
   return lines.join('\n').trimEnd();
+}
+
+async function verifiedStatus(reader: BwClient, requestNumber: string): Promise<StatusVerification> {
+  try {
+    return await verifyRunningStatus(reader, requestNumber);
+  } catch (e) {
+    return {
+      note: `status could not be verified against the runtime tables: ${
+        e instanceof Error ? e.message : String(e)
+      }`,
+    };
+  }
+}
+
+async function readLog(
+  reader: BwClient,
+  requestNumber: string,
+  lastRun: string,
+): Promise<{ messages: LogMessage[]; truncated: number; logError: string }> {
+  try {
+    const log = await fetchLogMessages(reader, requestNumber, lastRun);
+    return { messages: log.messages, truncated: log.truncated, logError: '' };
+  } catch (e) {
+    return { messages: [], truncated: 0, logError: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+function pushStatusLines(lines: string[], verification: StatusVerification, entry: MonitorEntry): void {
+  lines.push(
+    `  Status:       ${verification.status ? labelForCode(verification.status) : statusLabel(entry)}`,
+  );
+  if (verification.status) {
+    lines.push(
+      `                (corrected from ${labelForCode('R')} reported by the monitor; ` +
+        `source: ${verification.source})`,
+    );
+  } else if (verification.note) {
+    lines.push(`                (warning: ${verification.note})`);
+  }
+}
+
+function pushLogLines(lines: string[], messages: LogMessage[], truncated: number, logError: string): void {
+  if (logError) {
+    lines.push(`Log: (not available: ${logError})`);
+  } else if (messages.length === 0) {
+    lines.push('Log: (no messages — the request has not run yet)');
+  } else {
+    lines.push(`Log (${messages.length} messages):`);
+    let currentStep = '';
+    for (const msg of messages) {
+      if (msg.step !== currentStep) {
+        currentStep = msg.step;
+        lines.push(`  ${currentStep}:`);
+      }
+      lines.push(`    [${msg.type}] ${msg.text}`);
+    }
+    if (truncated > 0) {
+      lines.push(`  (${truncated} further log sections not read — capped at ${MAX_LOG_HANDLES})`);
+    }
+  }
 }
 
 // ── Write ───────────────────────────────────────────────────────────────────
