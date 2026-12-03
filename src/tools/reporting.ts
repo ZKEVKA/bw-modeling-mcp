@@ -430,17 +430,48 @@ function renderQueryDataText(xml: string, isGet: boolean, findings: string[] = [
   const lines: string[] = [];
 
   // 1. Header
+  const metaData = isGet ? parseMetaData(xml) : null;
+  pushHeader(lines, xml, metaData);
+
+  const rs = parseResultSet(xml);
+  pushPaging(lines, rs, paging);
+
+  // 2. Variables
+  pushVariables(lines, parseVariablesContainer(xml));
+
+  // 3. Background filters from <space>
+  pushSpaceFilters(lines, parseSpace(xml));
+
+  // 4. Result table
+  pushResultTable(lines, rs);
+
+  if (findings.length > 0) {
+    lines.push('');
+    lines.push('── Not applied ──');
+    for (const f of findings) lines.push(`  ${f}`);
+  }
+
+  // 5. Messages
+  pushMessages(lines, parseMessages(xml));
+
+  // 6. Metadata (GET only)
+  if (isGet && metaData) pushMetaData(lines, metaData);
+
+  return lines.join('\n');
+}
+
+function pushHeader(lines: string[], xml: string, metaData: MetaData | null): void {
   const viewAttrs = parseQueryViewAttrs(xml);
   lines.push(`Query/Provider: ${viewAttrs.name ?? ''}`);
   if (viewAttrs.txt) lines.push(`Description: ${viewAttrs.txt}`);
 
-  const metaData = isGet ? parseMetaData(xml) : null;
   if (metaData) {
     lines.push(`InfoProvider: ${metaData.infoProvider ?? ''}${metaData.infoProviderText ? ` (${metaData.infoProviderText})` : ''}`);
   }
   if (viewAttrs.dataRollup) lines.push(`Data as of: ${viewAttrs.dataRollup}`);
+}
 
-  const rs = parseResultSet(xml);
+function pushPaging(lines: string[], rs: ResultSet, paging?: Paging): void {
   // BICS reports no total row count; the extra row asked for says whether the result goes on.
   let more: boolean | undefined;
   if (paging?.probed) {
@@ -452,109 +483,102 @@ function renderQueryDataText(xml: string, isGet: boolean, findings: string[] = [
   if (more !== undefined) {
     lines.push(more ? `More rows: yes — continue with from_row=${paging!.toRow}` : 'More rows: no');
   }
+}
 
-  // 2. Variables
-  const vc = parseVariablesContainer(xml);
-  if (vc && vc.variables.length > 0) {
-    lines.push('');
-    lines.push(`── Variables (inputRequired=${vc.inputRequired}) ──`);
-    const allEmpty = vc.variables.every(v => v.selectValues.length === 0);
-    if (vc.inputRequired === 'true' && allEmpty) {
-      lines.push('  NOTE: Input required — fill variables via POST before data is available.');
-      lines.push('        Use bw_get_filter_values to look up valid characteristic values.');
-    }
-    for (const v of vc.variables) {
-      const req = v.mandatory === 'true' ? ' [REQUIRED]' : '';
-      const vals = v.selectValues.length > 0
-        ? v.selectValues
-            .map(sv => `${sv.sign}${sv.op} ${sv.low}${sv.high ? `..${sv.high}` : ''}`)
-            .join(', ')
-        : '(not set)';
-      lines.push(`  ${v.name.trimEnd()} (${v.txt})${req}: ${vals}`);
-    }
+function variableValues(v: Variable): string {
+  if (v.selectValues.length === 0) return '(not set)';
+  return v.selectValues
+    .map(sv => `${sv.sign}${sv.op} ${sv.low}${sv.high ? `..${sv.high}` : ''}`)
+    .join(', ');
+}
+
+function pushVariables(lines: string[], vc: VariablesContainer | null): void {
+  if (!vc || vc.variables.length === 0) return;
+  lines.push('');
+  lines.push(`── Variables (inputRequired=${vc.inputRequired}) ──`);
+  const allEmpty = vc.variables.every(v => v.selectValues.length === 0);
+  if (vc.inputRequired === 'true' && allEmpty) {
+    lines.push('  NOTE: Input required — fill variables via POST before data is available.');
+    lines.push('        Use bw_get_filter_values to look up valid characteristic values.');
   }
-
-  // 3. Background filters from <space>
-  const spaceFilters = parseSpace(xml);
-  if (spaceFilters.length > 0) {
-    lines.push('');
-    lines.push('── Background Filters (query-defined, read-only) ──');
-    for (const f of spaceFilters) {
-      const vals = f.selectValues.map(sv => `${sv.sign}${sv.op} ${sv.lowInt}`).join(', ');
-      lines.push(`  ${f.name}: ${vals}`);
-    }
+  for (const v of vc.variables) {
+    const req = v.mandatory === 'true' ? ' [REQUIRED]' : '';
+    lines.push(`  ${v.name.trimEnd()} (${v.txt})${req}: ${variableValues(v)}`);
   }
+}
 
-  // 4. Result table
+function pushSpaceFilters(lines: string[], spaceFilters: SpaceFilter[]): void {
+  if (spaceFilters.length === 0) return;
+  lines.push('');
+  lines.push('── Background Filters (query-defined, read-only) ──');
+  for (const f of spaceFilters) {
+    const vals = f.selectValues.map(sv => `${sv.sign}${sv.op} ${sv.lowInt}`).join(', ');
+    lines.push(`  ${f.name}: ${vals}`);
+  }
+}
+
+function pushResultTable(lines: string[], rs: ResultSet): void {
   lines.push('');
   lines.push(`── Result (${rs.rowTuples.length} rows × ${rs.columnTuples.length} columns) ──`);
 
   if (rs.columnTuples.length === 0 && rs.rowTuples.length === 0) {
     lines.push('  (no data)');
-  } else {
-    const cellMap = new Map<string, { txt: string; mcu?: boolean }>();
-    for (const c of rs.cells) {
-      cellMap.set(`${c.row}:${c.col}`, { txt: c.txt, mcu: c.mcu });
-    }
-
-    const colLabels = rs.columnTuples.map(ct => tupleLabel(ct.values));
-    const rowAxisLabels = rs.rowHeaders.map(h => h.txt || h.name);
-
-    lines.push([...rowAxisLabels, ...colLabels].join(' | '));
-    lines.push('-'.repeat(Math.min(200, [...rowAxisLabels, ...colLabels].join(' | ').length)));
-
-    for (let ri = 0; ri < rs.rowTuples.length; ri++) {
-      const rt = rs.rowTuples[ri];
-      const rowIdx = ri + 1;
-      const isTotal = rt.values.some(v => v.selType === 'TOTAL' || v.intKey === 'SUMME');
-      if (isTotal) lines.push('');
-
-      const rowLabel = tupleLabel(rt.values);
-      const cellValues = rs.columnTuples.map((_, ci) => {
-        const cell = cellMap.get(`${rowIdx}:${ci + 1}`);
-        if (!cell) return '-';
-        return cell.mcu ? '* (multi-currency)' : cell.txt;
-      });
-      lines.push([rowLabel, ...cellValues].join(' | '));
-    }
+    return;
   }
 
-  if (findings.length > 0) {
+  const cellMap = new Map<string, { txt: string; mcu?: boolean }>();
+  for (const c of rs.cells) {
+    cellMap.set(`${c.row}:${c.col}`, { txt: c.txt, mcu: c.mcu });
+  }
+
+  const colLabels = rs.columnTuples.map(ct => tupleLabel(ct.values));
+  const rowAxisLabels = rs.rowHeaders.map(h => h.txt || h.name);
+
+  lines.push([...rowAxisLabels, ...colLabels].join(' | '));
+  lines.push('-'.repeat(Math.min(200, [...rowAxisLabels, ...colLabels].join(' | ').length)));
+
+  for (let ri = 0; ri < rs.rowTuples.length; ri++) {
+    const rt = rs.rowTuples[ri];
+    const rowIdx = ri + 1;
+    const isTotal = rt.values.some(v => v.selType === 'TOTAL' || v.intKey === 'SUMME');
+    if (isTotal) lines.push('');
+
+    const rowLabel = tupleLabel(rt.values);
+    const cellValues = rs.columnTuples.map((_, ci) => cellText(cellMap.get(`${rowIdx}:${ci + 1}`)));
+    lines.push([rowLabel, ...cellValues].join(' | '));
+  }
+}
+
+function cellText(cell: { txt: string; mcu?: boolean } | undefined): string {
+  if (!cell) return '-';
+  return cell.mcu ? '* (multi-currency)' : cell.txt;
+}
+
+function pushMessages(lines: string[], msgs: Array<{ type: string; txt: string }>): void {
+  if (msgs.length === 0) return;
+  lines.push('');
+  lines.push('── Messages ──');
+  for (const m of msgs) {
+    lines.push(`  [${m.type}] ${m.txt}`);
+  }
+}
+
+function pushMetaData(lines: string[], metaData: MetaData): void {
+  if (metaData.keyFigures.length > 0) {
     lines.push('');
-    lines.push('── Not applied ──');
-    for (const f of findings) lines.push(`  ${f}`);
+    lines.push('── Available Key Figures ──');
+    for (const kf of metaData.keyFigures) {
+      lines.push(`  ${kf.name} (${kf.txt}) [${kf.dataType}] id=${kf.id}`);
+    }
   }
-
-  // 5. Messages
-  const msgs = parseMessages(xml);
-  if (msgs.length > 0) {
+  if (metaData.characteristics.length > 0) {
     lines.push('');
-    lines.push('── Messages ──');
-    for (const m of msgs) {
-      lines.push(`  [${m.type}] ${m.txt}`);
+    lines.push('── Available Characteristics ──');
+    for (const cha of metaData.characteristics) {
+      const struct = cha.isStructure === 'true' ? ' [structure]' : '';
+      lines.push(`  ${cha.name} (${cha.txt}) axis=${cha.axis}${struct} id=${cha.id}`);
     }
   }
-
-  // 6. Metadata (GET only)
-  if (isGet && metaData) {
-    if (metaData.keyFigures.length > 0) {
-      lines.push('');
-      lines.push('── Available Key Figures ──');
-      for (const kf of metaData.keyFigures) {
-        lines.push(`  ${kf.name} (${kf.txt}) [${kf.dataType}] id=${kf.id}`);
-      }
-    }
-    if (metaData.characteristics.length > 0) {
-      lines.push('');
-      lines.push('── Available Characteristics ──');
-      for (const cha of metaData.characteristics) {
-        const struct = cha.isStructure === 'true' ? ' [structure]' : '';
-        lines.push(`  ${cha.name} (${cha.txt}) axis=${cha.axis}${struct} id=${cha.id}`);
-      }
-    }
-  }
-
-  return lines.join('\n');
 }
 
 // ── What BW did not apply ──────────────────────────────────────────────────────
@@ -593,9 +617,27 @@ export function notApplied(state: { infoObjects: InfoObjectState[] }, xml: strin
   const responseState = new Map(
     infoObjectBlocks(xml.match(/<state>([\s\S]*?)<\/state>/)?.[1] ?? '').map((b) => [b.name, b]),
   );
-  const effectiveXml = xml.match(/<effective>([\s\S]*?)<\/effective>/)?.[1];
+  const effective = effectiveSelection(xml.match(/<effective>([\s\S]*?)<\/effective>/)?.[1] ?? '');
+
+  for (const io of state.infoObjects) {
+    findings.push(...stateFindings(io, responseState.get(io.name)));
+
+    // An empty effective selection is not judged: BW leaves it empty when a state filter
+    // meets a query-defined restriction on the same characteristic and nothing is left.
+    if (!io.filterValues?.length || effective.size === 0) continue;
+    const applied = effective.get(io.name);
+    if (!applied) {
+      findings.push(`${io.name}: the requested filter is not in the effective selection.`);
+      continue;
+    }
+    findings.push(...filterFindings(io.name, io.filterValues, applied));
+  }
+  return findings;
+}
+
+function effectiveSelection(effectiveXml: string): Map<string, AppliedValue[]> {
   const effective = new Map<string, AppliedValue[]>();
-  for (const b of infoObjectBlocks(effectiveXml ?? '')) {
+  for (const b of infoObjectBlocks(effectiveXml)) {
     const values: AppliedValue[] = [];
     const svRe = /<selectValue\b([^>]*?)\/?>/g;
     let sv: RegExpExecArray | null;
@@ -610,48 +652,48 @@ export function notApplied(state: { infoObjects: InfoObjectState[] }, xml: strin
     }
     effective.set(b.name, values);
   }
+  return effective;
+}
 
-  for (const io of state.infoObjects) {
-    const answered = responseState.get(io.name);
-    if (answered) {
-      const axis = attr(answered.attrs, 'axis');
-      if (axis && axis !== io.axis) findings.push(`${io.name}: axis ${io.axis} was requested, BW placed it on ${axis}.`);
+/** Axis and display hierarchy of one requested InfoObject, against the state BW answered with. */
+function stateFindings(io: InfoObjectState, answered: { attrs: string; body: string } | undefined): string[] {
+  const findings: string[] = [];
+  if (answered) {
+    const axis = attr(answered.attrs, 'axis');
+    if (axis && axis !== io.axis) findings.push(`${io.name}: axis ${io.axis} was requested, BW placed it on ${axis}.`);
+  }
+  if (io.hierarchy) {
+    const shown = answered ? attr(answered.body.match(/<hierarchy\b([^>]*)/)?.[1] ?? '', 'name') : null;
+    if (shown !== io.hierarchy.name) {
+      findings.push(
+        `${io.name}: hierarchy ${io.hierarchy.name} was requested, BW ${shown ? `uses ${shown}` : 'shows none'}. ` +
+          'The display hierarchy comes from the query definition; change it with bw_update_query_characteristic.',
+      );
     }
-    if (io.hierarchy) {
-      const shown = answered ? attr(answered.body.match(/<hierarchy\b([^>]*)/)?.[1] ?? '', 'name') : null;
-      if (shown !== io.hierarchy.name) {
-        findings.push(
-          `${io.name}: hierarchy ${io.hierarchy.name} was requested, BW ${shown ? `uses ${shown}` : 'shows none'}. ` +
-            'The display hierarchy comes from the query definition; change it with bw_update_query_characteristic.',
-        );
-      }
-    }
+  }
+  return findings;
+}
 
-    // An empty effective selection is not judged: BW leaves it empty when a state filter
-    // meets a query-defined restriction on the same characteristic and nothing is left.
-    if (!io.filterValues?.length || effective.size === 0) continue;
-    const applied = effective.get(io.name);
-    if (!applied) {
-      findings.push(`${io.name}: the requested filter is not in the effective selection.`);
+type FilterValue = NonNullable<InfoObjectState['filterValues']>[number];
+
+function filterFindings(name: string, filterValues: FilterValue[], applied: AppliedValue[]): string[] {
+  const findings: string[] = [];
+  for (const fv of filterValues) {
+    const match = fv.lowInt
+      ? applied.find((a) => a.lowInt === fv.lowInt)
+      : applied.find((a) => a.low === fv.low || a.lowInt === fv.low);
+    if (!match) {
+      // An external key may have been converted, so only an internal one is reported missing.
+      if (fv.lowInt) findings.push(`${name}: ${describeValue(fv)} was requested and is not in the effective selection.`);
       continue;
     }
-    for (const fv of io.filterValues) {
-      const match = fv.lowInt
-        ? applied.find((a) => a.lowInt === fv.lowInt)
-        : applied.find((a) => a.low === fv.low || a.lowInt === fv.low);
-      if (!match) {
-        // An external key may have been converted, so only an internal one is reported missing.
-        if (fv.lowInt) findings.push(`${io.name}: ${describeValue(fv)} was requested and is not in the effective selection.`);
-        continue;
-      }
-      const differs =
-        (fv.sign ?? 'I') !== match.sign || (fv.op ?? 'EQ') !== match.op || (fv.high ?? '') !== (fv.high ? match.high : '');
-      if (differs) {
-        findings.push(
-          `${io.name}: ${describeValue(fv)} was requested, BW applied ` +
-            `${describeValue({ lowInt: match.lowInt || match.low, high: match.high, op: match.op, sign: match.sign })}.`,
-        );
-      }
+    const differs =
+      (fv.sign ?? 'I') !== match.sign || (fv.op ?? 'EQ') !== match.op || (fv.high ?? '') !== (fv.high ? match.high : '');
+    if (differs) {
+      findings.push(
+        `${name}: ${describeValue(fv)} was requested, BW applied ` +
+          `${describeValue({ lowInt: match.lowInt || match.low, high: match.high, op: match.op, sign: match.sign })}.`,
+      );
     }
   }
   return findings;
@@ -672,59 +714,13 @@ export function buildPostBody(
 
   if (variables && variables.length > 0) {
     parts.push(`    <variablesContainer>`);
-    for (const v of variables) {
-      const txt = v.txt ? ` txt="${xmlEscape(v.txt)}"` : '';
-      const altName = v.altName ? ` altName="${xmlEscape(v.altName)}"` : '';
-      const type = ` type="${xmlEscape(v.type ?? 'charMember')}"`;
-      const inputEnabled = ` inputEnabled="${v.inputEnabled !== undefined ? v.inputEnabled : true}"`;
-      const mandatory = v.mandatory !== undefined ? ` mandatory="${v.mandatory}"` : '';
-      const iobj = v.iobj ? ` iobj="${xmlEscape(v.iobj)}"` : '';
-      parts.push(`      <variable name="${xmlEscape(v.name)}" id="${xmlEscape(v.id)}"${txt}${altName}${type}${inputEnabled}${mandatory}${iobj}>`);
-      let svId = 0;
-      for (const sv of v.values) {
-        const op = sv.op ?? 'EQ';
-        const sign = sv.sign ?? 'I';
-        const high = sv.high ? ` high="${xmlEscape(sv.high)}"` : '';
-        parts.push(`        <selectValue id="${svId++}" low="${xmlEscape(sv.low)}"${high} nodeId="0" hryMinLvl="0" op="${op}" sign="${sign}" presentationMode="EXT"/>`);
-      }
-      parts.push(`      </variable>`);
-    }
+    for (const v of variables) parts.push(...variableXml(v));
     parts.push(`    </variablesContainer>`);
   }
 
   if (state && state.infoObjects.length > 0) {
     parts.push(`    <state>`);
-    for (const io of state.infoObjects) {
-      const hasFilter = io.filterValues && io.filterValues.length > 0;
-      if (hasFilter || io.hierarchy) {
-        parts.push(`      <infoObject name="${xmlEscape(io.name)}" id="${xmlEscape(io.id)}" axis="${xmlEscape(io.axis)}" pos="0">`);
-        if (io.hierarchy) {
-          const hFrom = io.hierarchy.hryDateFrom ?? '00000000';
-          const hTo = io.hierarchy.hryDateTo ?? '99991231';
-          parts.push(`        <hierarchy id="${xmlEscape(io.hierarchy.id)}" name="${xmlEscape(io.hierarchy.name)}" hryId="${xmlEscape(io.hierarchy.hryId)}" hryDateFrom="${hFrom}" hryDateTo="${hTo}"/>`);
-        }
-        let svId = 0;
-        for (const fv of (io.filterValues ?? [])) {
-          const op = fv.op ?? 'EQ';
-          const sign = fv.sign ?? 'I';
-          const lowText = fv.lowText ? ` lowText="${xmlEscape(fv.lowText)}"` : '';
-          // The upper bound is read in the format of the lower one: with an internal low the
-          // endpoint takes highInt and ignores high, so "BT 01..03" arrived as "BT 01".
-          const high = fv.high ? ` ${fv.lowInt ? 'highInt' : 'high'}="${xmlEscape(fv.high)}"` : '';
-          const nodeId = fv.nodeId ?? 0;
-          const nodeType = nodeTypeOf(io.name, fv);
-          const nodeName = nodeType ? ` nodeName="${xmlEscape(nodeType)}"` : '';
-          if (fv.lowInt) {
-            parts.push(`        <selectValue id="${svId++}" lowInt="${xmlEscape(fv.lowInt)}"${high} nodeId="${nodeId}"${nodeName} hryMinLvl="0" op="${op}" sign="${sign}" presentationMode="INT"/>`);
-          } else {
-            parts.push(`        <selectValue id="${svId++}" low="${xmlEscape(fv.low ?? '')}"${lowText}${high} nodeId="${nodeId}"${nodeName} hryMinLvl="0" op="${op}" sign="${sign}" presentationMode="EXT_NC"/>`);
-          }
-        }
-        parts.push(`      </infoObject>`);
-      } else {
-        parts.push(`      <infoObject name="${xmlEscape(io.name)}" id="${xmlEscape(io.id)}" axis="${xmlEscape(io.axis)}" pos="0"/>`);
-      }
-    }
+    for (const io of state.infoObjects) parts.push(...infoObjectXml(io));
     parts.push(`    </state>`);
   }
 
@@ -744,7 +740,114 @@ export function buildPostBody(
   return parts.join('\n');
 }
 
+function variableXml(v: VariableInput): string[] {
+  const parts: string[] = [];
+  const txt = v.txt ? ` txt="${xmlEscape(v.txt)}"` : '';
+  const altName = v.altName ? ` altName="${xmlEscape(v.altName)}"` : '';
+  const type = ` type="${xmlEscape(v.type ?? 'charMember')}"`;
+  const inputEnabled = ` inputEnabled="${v.inputEnabled !== undefined ? v.inputEnabled : true}"`;
+  const mandatory = v.mandatory !== undefined ? ` mandatory="${v.mandatory}"` : '';
+  const iobj = v.iobj ? ` iobj="${xmlEscape(v.iobj)}"` : '';
+  parts.push(`      <variable name="${xmlEscape(v.name)}" id="${xmlEscape(v.id)}"${txt}${altName}${type}${inputEnabled}${mandatory}${iobj}>`);
+  let svId = 0;
+  for (const sv of v.values) {
+    const op = sv.op ?? 'EQ';
+    const sign = sv.sign ?? 'I';
+    const high = sv.high ? ` high="${xmlEscape(sv.high)}"` : '';
+    parts.push(`        <selectValue id="${svId++}" low="${xmlEscape(sv.low)}"${high} nodeId="0" hryMinLvl="0" op="${op}" sign="${sign}" presentationMode="EXT"/>`);
+  }
+  parts.push(`      </variable>`);
+  return parts;
+}
+
+function infoObjectXml(io: InfoObjectState): string[] {
+  const hasFilter = io.filterValues && io.filterValues.length > 0;
+  if (!hasFilter && !io.hierarchy) {
+    return [`      <infoObject name="${xmlEscape(io.name)}" id="${xmlEscape(io.id)}" axis="${xmlEscape(io.axis)}" pos="0"/>`];
+  }
+  const parts: string[] = [];
+  parts.push(`      <infoObject name="${xmlEscape(io.name)}" id="${xmlEscape(io.id)}" axis="${xmlEscape(io.axis)}" pos="0">`);
+  if (io.hierarchy) {
+    const hFrom = io.hierarchy.hryDateFrom ?? '00000000';
+    const hTo = io.hierarchy.hryDateTo ?? '99991231';
+    parts.push(`        <hierarchy id="${xmlEscape(io.hierarchy.id)}" name="${xmlEscape(io.hierarchy.name)}" hryId="${xmlEscape(io.hierarchy.hryId)}" hryDateFrom="${hFrom}" hryDateTo="${hTo}"/>`);
+  }
+  let svId = 0;
+  for (const fv of (io.filterValues ?? [])) {
+    parts.push(filterValueXml(io.name, fv, svId++));
+  }
+  parts.push(`      </infoObject>`);
+  return parts;
+}
+
+function filterValueXml(iobjName: string, fv: FilterValue, svId: number): string {
+  const op = fv.op ?? 'EQ';
+  const sign = fv.sign ?? 'I';
+  const lowText = fv.lowText ? ` lowText="${xmlEscape(fv.lowText)}"` : '';
+  // The upper bound is read in the format of the lower one: with an internal low the
+  // endpoint takes highInt and ignores high, so "BT 01..03" arrived as "BT 01".
+  const high = fv.high ? ` ${fv.lowInt ? 'highInt' : 'high'}="${xmlEscape(fv.high)}"` : '';
+  const nodeId = fv.nodeId ?? 0;
+  const nodeType = nodeTypeOf(iobjName, fv);
+  const nodeName = nodeType ? ` nodeName="${xmlEscape(nodeType)}"` : '';
+  if (fv.lowInt) {
+    return `        <selectValue id="${svId}" lowInt="${xmlEscape(fv.lowInt)}"${high} nodeId="${nodeId}"${nodeName} hryMinLvl="0" op="${op}" sign="${sign}" presentationMode="INT"/>`;
+  }
+  return `        <selectValue id="${svId}" low="${xmlEscape(fv.low ?? '')}"${lowText}${high} nodeId="${nodeId}"${nodeName} hryMinLvl="0" op="${op}" sign="${sign}" presentationMode="EXT_NC"/>`;
+}
+
 // ── Exported functions ─────────────────────────────────────────────────────────
+
+async function postQuery(
+  client: BwClient,
+  url: string,
+  postBody: string,
+  fromRow: number,
+  requestToRow: number,
+): Promise<string> {
+  const doPost = async (): Promise<string> => {
+    const csrfToken = await client.getCsrfToken();
+    const postResult = await client.rawPost(url, postBody, {
+      'Content-Type': BICS_CONTENT_TYPE,
+      'X-CSRF-Token': csrfToken,
+      Accept: BICS_ACCEPT,
+      InclMetadata: 'false',
+      InclExceptDef: 'true',
+      InclObjectValues: 'true',
+      HryLvlAbsRs: 'false',
+      FromRow: String(fromRow),
+      ToRow: String(requestToRow),
+      'X-sap-adt-sessiontype': 'stateless',
+    });
+    return postResult.body;
+  };
+  try {
+    return await doPost();
+  } catch (err) {
+    // SAP returns HTTP 403 when the CSRF token has expired (session idle timeout).
+    // Retry once with a fresh token.
+    if (/csrf|403/i.test(String(err))) {
+      client.clearCsrfToken();
+      return await doPost();
+    }
+    throw err;
+  }
+}
+
+async function getQuery(client: BwClient, url: string, fromRow: number, requestToRow: number): Promise<string> {
+  const { body } = await client.rawGet(url, {
+    Accept: BICS_ACCEPT,
+    InclMetadata: 'true',
+    InclExceptDef: 'true',
+    InclObjectValues: 'true',
+    CompactMode: 'false',
+    HryLvlAbsRs: 'false',
+    FromRow: String(fromRow),
+    ToRow: String(requestToRow),
+    'X-sap-adt-sessiontype': 'stateless',
+  });
+  return body;
+}
 
 export async function bwQueryData(
   client: BwClient,
@@ -773,47 +876,9 @@ export async function bwQueryData(
   if (isPost) {
     const postBody = buildPostBody(compId, state, variables, drillOperations);
     requestBytes = Buffer.byteLength(postBody);
-    const doPost = async (): Promise<string> => {
-      const csrfToken = await client.getCsrfToken();
-      const postResult = await client.rawPost(url, postBody, {
-        'Content-Type': BICS_CONTENT_TYPE,
-        'X-CSRF-Token': csrfToken,
-        Accept: BICS_ACCEPT,
-        InclMetadata: 'false',
-        InclExceptDef: 'true',
-        InclObjectValues: 'true',
-        HryLvlAbsRs: 'false',
-        FromRow: String(fromRow),
-        ToRow: String(requestToRow),
-        'X-sap-adt-sessiontype': 'stateless',
-      });
-      return postResult.body;
-    };
-    try {
-      responseXml = await doPost();
-    } catch (err) {
-      // SAP returns HTTP 403 when the CSRF token has expired (session idle timeout).
-      // Retry once with a fresh token.
-      if (/csrf|403/i.test(String(err))) {
-        client.clearCsrfToken();
-        responseXml = await doPost();
-      } else {
-        throw err;
-      }
-    }
+    responseXml = await postQuery(client, url, postBody, fromRow, requestToRow);
   } else {
-    const { body } = await client.rawGet(url, {
-      Accept: BICS_ACCEPT,
-      InclMetadata: 'true',
-      InclExceptDef: 'true',
-      InclObjectValues: 'true',
-      CompactMode: 'false',
-      HryLvlAbsRs: 'false',
-      FromRow: String(fromRow),
-      ToRow: String(requestToRow),
-      'X-sap-adt-sessiontype': 'stateless',
-    });
-    responseXml = body;
+    responseXml = await getQuery(client, url, fromRow, requestToRow);
   }
 
   const httpMs = Date.now() - httpStart;

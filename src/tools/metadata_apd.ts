@@ -283,6 +283,26 @@ async function resolveQueryUids(client: BwClient, uids: string[]): Promise<Map<s
  * rather than by position keeps the mapping right when the structure is reordered.
  */
 export async function describeQueryFields(client: BwClient, nodes: ApdNode[]): Promise<string[]> {
+  const refs = fieldRefsOf(nodes);
+  const isUid = (v: string) => /^[A-Z0-9]{25}$/.test(v);
+  const uids = [...new Set([...refs.values()].filter(isUid))];
+
+  const { texts, measures } = await readQueryElements(client, uids);
+  const componentNames = await resolveQueryUids(client, [...measures.values()].filter(isUid));
+
+  return [...refs.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([field, name]) => {
+      if (!isUid(name)) return `${field} = ${name}`;
+      const measure = measures.get(name);
+      const behind = measure ? componentNames.get(measure) ?? measure : '';
+      const text = texts.get(name);
+      return `${field} = ${text ?? `element ${name}`}${behind ? ` (${behind})` : ''}`;
+    });
+}
+
+/** Field name to FIELD_REF NAME, the first reference of a field winning. */
+function fieldRefsOf(nodes: ApdNode[]): Map<string, string> {
   const refs = new Map<string, string>();
   for (const n of nodes) {
     for (const m of n.body.matchAll(/<FIELD_REF\b([^>]*?)\/?>/g)) {
@@ -290,9 +310,14 @@ export async function describeQueryFields(client: BwClient, nodes: ApdNode[]): P
       if (a.NAME && a.FIELDNAME && !refs.has(a.FIELDNAME)) refs.set(a.FIELDNAME, a.NAME);
     }
   }
-  const isUid = (v: string) => /^[A-Z0-9]{25}$/.test(v);
-  const uids = [...new Set([...refs.values()].filter(isUid))];
+  return refs;
+}
 
+/** Texts (RSZELTTXT) and key figure selections (RSZRANGE 1KYFNM) of query structure elements. */
+async function readQueryElements(
+  client: BwClient,
+  uids: string[],
+): Promise<{ texts: Map<string, string>; measures: Map<string, string> }> {
   const texts = new Map<string, string>();
   const measures = new Map<string, string>();
   for (const batch of inListBatches(uids, 150)) {
@@ -315,17 +340,7 @@ export async function describeQueryFields(client: BwClient, nodes: ApdNode[]): P
       // An enrichment; the field names are listed regardless.
     }
   }
-  const componentNames = await resolveQueryUids(client, [...measures.values()].filter(isUid));
-
-  return [...refs.entries()]
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([field, name]) => {
-      if (!isUid(name)) return `${field} = ${name}`;
-      const measure = measures.get(name);
-      const behind = measure ? componentNames.get(measure) ?? measure : '';
-      const text = texts.get(name);
-      return `${field} = ${text ?? `element ${name}`}${behind ? ` (${behind})` : ''}`;
-    });
+  return { texts, measures };
 }
 
 // ── Entry point ─────────────────────────────────────────────────────────────
@@ -337,6 +352,26 @@ const VERSION_LABEL: Record<string, string> = {
   D: 'delivered content (not activated on this system)',
   M: 'modified (not activated)',
 };
+
+/** Descriptions of the active versions, English first. */
+async function processTexts(client: BwClient, processes: string[]): Promise<Map<string, string>> {
+  const texts = new Map<string, string>();
+  for (const batch of inListBatches(processes, 150)) {
+    try {
+      const t = await queryTable(
+        client,
+        `SELECT process, spras, txtlg FROM rsant_processt WHERE process IN (${batch}) AND objvers = 'A'`,
+        500,
+      );
+      for (const r of t) {
+        if (r.TXTLG && (r.SPRAS === 'E' || !texts.has(r.PROCESS))) texts.set(r.PROCESS, r.TXTLG.trim());
+      }
+    } catch {
+      // A description is an enrichment; the name identifies the process.
+    }
+  }
+  return texts;
+}
 
 /**
  * The analysis processes matching a pattern. The BW search index does not contain them on
@@ -367,21 +402,7 @@ async function listAnalysisProcesses(client: BwClient, pattern: string): Promise
     );
   }
 
-  const texts = new Map<string, string>();
-  for (const batch of inListBatches([...heads.keys()], 150)) {
-    try {
-      const t = await queryTable(
-        client,
-        `SELECT process, spras, txtlg FROM rsant_processt WHERE process IN (${batch}) AND objvers = 'A'`,
-        500,
-      );
-      for (const r of t) {
-        if (r.TXTLG && (r.SPRAS === 'E' || !texts.has(r.PROCESS))) texts.set(r.PROCESS, r.TXTLG.trim());
-      }
-    } catch {
-      // A description is an enrichment; the name identifies the process.
-    }
-  }
+  const texts = await processTexts(client, [...heads.keys()]);
 
   const out = [`Analysis processes matching ${pattern.toUpperCase()}: ${heads.size}`, ''];
   for (const r of [...heads.values()].sort((a, b) => a.PROCESS.localeCompare(b.PROCESS))) {
@@ -456,46 +477,65 @@ export async function readAnalysisProcess(client: BwClient, processName: string)
   out.push('');
   out.push(`── Nodes (${nodes.length}, in execution order) ──`);
   for (const [i, node] of [...ordered, ...cyclic].entries()) {
-    const known = NODE_TYPES[node.type];
-    out.push(`  ${i + 1}. ${node.name}${node.text ? ` — ${node.text}` : ''}   [${describeType(node.type)}]`);
-
-    const preds = predecessors.get(node.name) ?? [];
-    out.push(`       after: ${preds.length > 0 ? preds.join(', ') : '(start of the process)'}`);
-
-    const objectValue = known?.objectAttr ? node.attributes[known.objectAttr] : '';
-    if (objectValue) out.push(`       ${known!.objectAttr!.toLowerCase()}: ${objectValue}`);
-
-    if (node.type === 'DS_QUERY' && queryFields.length > 0) {
-      out.push(`       output fields (${queryFields.length}):`);
-      for (const f of queryFields) out.push(`         ${f}`);
-    }
-
-    // Details that are the point of the node rather than decoration.
-    if (node.type === 'DT_FILE') {
-      const a = node.attributes;
-      const bits = [a.FILE_TYPE, a.FILE_WITH_HEADER === 'X' ? 'with header' : '', a.FILE_WRITE_MODE]
-        .filter(Boolean)
-        .join(', ');
-      if (bits) out.push(`       format: ${bits}`);
-    }
-    if (node.type === 'DST_ROUTINE' && node.attributes.CODE) {
-      out.push(`       ABAP routine:`);
-      out.push(...indentLines(node.attributes.CODE, '         '));
-    }
-    if (node.body) {
-      const filter = renderFilter(node.body, '         ');
-      if (filter.length > 0) {
-        out.push(`       filter (${filter.length}):`);
-        out.push(...filter);
-      }
-      const formulas = renderFormulas(node.body, '         ');
-      if (formulas.length > 0) {
-        out.push(`       formulas (${formulas.length}):`);
-        out.push(...formulas);
-      }
-    }
+    out.push(...renderNode(node, i, predecessors.get(node.name) ?? [], queryFields));
   }
 
+  out.push(...orderingNotes(nodes, cyclic), ...renderEdges(edges), ...(await renderUsedObjects(client, used)));
+
+  return out.join('\n');
+}
+
+function renderNode(node: ApdNode, i: number, preds: string[], queryFields: string[]): string[] {
+  const out: string[] = [];
+  const known = NODE_TYPES[node.type];
+  out.push(`  ${i + 1}. ${node.name}${node.text ? ` — ${node.text}` : ''}   [${describeType(node.type)}]`);
+
+  out.push(`       after: ${preds.length > 0 ? preds.join(', ') : '(start of the process)'}`);
+
+  const objectValue = known?.objectAttr ? node.attributes[known.objectAttr] : '';
+  if (objectValue) out.push(`       ${known!.objectAttr!.toLowerCase()}: ${objectValue}`);
+
+  if (node.type === 'DS_QUERY' && queryFields.length > 0) {
+    out.push(`       output fields (${queryFields.length}):`);
+    for (const f of queryFields) out.push(`         ${f}`);
+  }
+
+  // Details that are the point of the node rather than decoration.
+  out.push(...nodeDetails(node));
+  return out;
+}
+
+function nodeDetails(node: ApdNode): string[] {
+  const out: string[] = [];
+  if (node.type === 'DT_FILE') {
+    const a = node.attributes;
+    const bits = [a.FILE_TYPE, a.FILE_WITH_HEADER === 'X' ? 'with header' : '', a.FILE_WRITE_MODE]
+      .filter(Boolean)
+      .join(', ');
+    if (bits) out.push(`       format: ${bits}`);
+  }
+  if (node.type === 'DST_ROUTINE' && node.attributes.CODE) {
+    out.push(`       ABAP routine:`);
+    out.push(...indentLines(node.attributes.CODE, '         '));
+  }
+  if (node.body) {
+    const filter = renderFilter(node.body, '         ');
+    if (filter.length > 0) {
+      out.push(`       filter (${filter.length}):`);
+      out.push(...filter);
+    }
+    const formulas = renderFormulas(node.body, '         ');
+    if (formulas.length > 0) {
+      out.push(`       formulas (${formulas.length}):`);
+      out.push(...formulas);
+    }
+  }
+  return out;
+}
+
+/** What the node list above cannot say on its own: a cycle, and node types it has no label for. */
+function orderingNotes(nodes: ApdNode[], cyclic: ApdNode[]): string[] {
+  const out: string[] = [];
   if (cyclic.length > 0) {
     out.push('');
     out.push(
@@ -510,42 +550,44 @@ export async function readAnalysisProcess(client: BwClient, processName: string)
     out.push(`Node types not in this reader's catalogue: ${[...new Set(unknown.map((n) => n.type))].join(', ')}.`);
     out.push('They are listed above with their attributes; only the readable label is missing.');
   }
+  return out;
+}
 
-  out.push('');
-  out.push(`── Edges (${edges.length}) ──`);
+function renderEdges(edges: ApdEdge[]): string[] {
+  const out: string[] = ['', `── Edges (${edges.length}) ──`];
   if (edges.length === 0) {
     out.push('  (none — the nodes are not connected)');
-  } else {
-    for (const e of edges) {
-      out.push(`  ${e.source} → ${e.target}${e.text ? `   (${e.text})` : ''}`);
-      if (e.rules.length === 0) {
-        out.push('      (no field rules stored for this edge)');
-        continue;
-      }
-      out.push(`      field rules (${e.rules.length}):`);
-      out.push(...renderRules(e.rules, '        '));
-    }
+    return out;
   }
+  for (const e of edges) {
+    out.push(`  ${e.source} → ${e.target}${e.text ? `   (${e.text})` : ''}`);
+    if (e.rules.length === 0) {
+      out.push('      (no field rules stored for this edge)');
+      continue;
+    }
+    out.push(`      field rules (${e.rules.length}):`);
+    out.push(...renderRules(e.rules, '        '));
+  }
+  return out;
+}
 
+async function renderUsedObjects(client: BwClient, used: Row[]): Promise<string[]> {
   // One row per usage kind (ASC_TYPE), so the same object appears several times. The kind is
   // not reported here, and listing an object twice would read as two dependencies.
   const distinct = [...new Map(used.map((u) => [`${u.TLOGO}/${u.OBJNM}`, u])).values()].sort((a, b) =>
     (a.TLOGO + a.OBJNM).localeCompare(b.TLOGO + b.OBJNM),
   );
-  if (distinct.length > 0) {
-    const names = await resolveQueryUids(
-      client,
-      distinct.filter((u) => u.TLOGO === 'ELEM').map((u) => u.OBJNM),
-    );
-    out.push('');
-    out.push(`── BW objects used (${distinct.length}, from RSANT_PROCESSI) ──`);
-    for (const u of distinct) {
-      const readable = names.get(u.OBJNM);
-      out.push(`  ${u.TLOGO}  ${u.OBJNM}${readable ? ` — ${readable}` : ''}`);
-    }
+  if (distinct.length === 0) return [];
+  const names = await resolveQueryUids(
+    client,
+    distinct.filter((u) => u.TLOGO === 'ELEM').map((u) => u.OBJNM),
+  );
+  const out: string[] = ['', `── BW objects used (${distinct.length}, from RSANT_PROCESSI) ──`];
+  for (const u of distinct) {
+    const readable = names.get(u.OBJNM);
+    out.push(`  ${u.TLOGO}  ${u.OBJNM}${readable ? ` — ${readable}` : ''}`);
   }
-
-  return out.join('\n');
+  return out;
 }
 
 export type { Row };

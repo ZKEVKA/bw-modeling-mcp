@@ -84,6 +84,35 @@ async function messageTexts(client: BwClient, keys: Set<string>): Promise<Map<st
   return texts;
 }
 
+/** One RSMONMESS row into the entry of its request, collecting the T100 key it needs. */
+function addMonitorMessage(read: RequestErrorRead, r: Row, keys: Set<string>): void {
+  const entry = read.byRequest.get(r.RNR);
+  if (!entry) return;
+  const variables = [r.MSGV1, r.MSGV2, r.MSGV3, r.MSGV4].map((v) => (v ?? '').trim());
+  // The monitor repeats a message per data package; once is enough to name the cause.
+  if (entry.messages.some((m) => m.id === r.MSGID && m.number === r.MSGNO && m.variables.join('\u0000') === variables.join('\u0000'))) return;
+  if (entry.messages.length >= MESSAGES_PER_REQUEST) {
+    entry.truncated = true;
+    return;
+  }
+  entry.messages.push({ type: r.MSGTY, id: r.MSGID, number: r.MSGNO, variables, text: '' });
+  keys.add(`${r.MSGID} ${r.MSGNO}`);
+}
+
+async function readRequestFiles(client: BwClient, read: RequestErrorRead, unique: string[]): Promise<void> {
+  try {
+    for (const batch of inListBatches(unique, 180)) {
+      const rows = await queryTable(client, `SELECT rnr, filename FROM rsseldone WHERE rnr IN (${batch})`, 500);
+      for (const r of rows) {
+        const entry = read.byRequest.get(r.RNR);
+        if (entry && !entry.file && r.FILENAME?.trim()) entry.file = r.FILENAME.trim();
+      }
+    }
+  } catch {
+    // The file is an enrichment; the messages carry the cause.
+  }
+}
+
 /** The E and A messages and the file of each request, by request number. */
 export async function readRequestErrors(client: BwClient, requests: string[]): Promise<RequestErrorRead> {
   const read: RequestErrorRead = { byRequest: new Map() };
@@ -100,35 +129,13 @@ export async function readRequestErrors(client: BwClient, requests: string[]): P
           `WHERE rnr IN (${batch}) AND msgty IN ('E', 'A')`,
         400,
       );
-      for (const r of rows) {
-        const entry = read.byRequest.get(r.RNR);
-        if (!entry) continue;
-        const variables = [r.MSGV1, r.MSGV2, r.MSGV3, r.MSGV4].map((v) => (v ?? '').trim());
-        // The monitor repeats a message per data package; once is enough to name the cause.
-        if (entry.messages.some((m) => m.id === r.MSGID && m.number === r.MSGNO && m.variables.join('\u0000') === variables.join('\u0000'))) continue;
-        if (entry.messages.length >= MESSAGES_PER_REQUEST) {
-          entry.truncated = true;
-          continue;
-        }
-        entry.messages.push({ type: r.MSGTY, id: r.MSGID, number: r.MSGNO, variables, text: '' });
-        keys.add(`${r.MSGID} ${r.MSGNO}`);
-      }
+      for (const r of rows) addMonitorMessage(read, r, keys);
     }
   } catch (err) {
     read.unreadable = `RSMONMESS could not be read (${err instanceof Error ? err.message.split('\n')[0] : String(err)}).`;
   }
 
-  try {
-    for (const batch of inListBatches(unique, 180)) {
-      const rows = await queryTable(client, `SELECT rnr, filename FROM rsseldone WHERE rnr IN (${batch})`, 500);
-      for (const r of rows) {
-        const entry = read.byRequest.get(r.RNR);
-        if (entry && !entry.file && r.FILENAME?.trim()) entry.file = r.FILENAME.trim();
-      }
-    }
-  } catch {
-    // The file is an enrichment; the messages carry the cause.
-  }
+  await readRequestFiles(client, read, unique);
 
   const texts = await messageTexts(client, keys);
   for (const entry of read.byRequest.values()) {

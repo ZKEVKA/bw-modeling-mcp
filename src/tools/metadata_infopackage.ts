@@ -1,6 +1,6 @@
 import type { BwClient } from '../bw-client.js';
 import { queryTable, sqlLiteral, formatStamp, inListBatches, type Row } from './metadata_sql.js';
-import { readRequestErrors, formatRequestErrors, isRedRequest } from './metadata_reqmess.js';
+import { readRequestErrors, formatRequestErrors, isRedRequest, type RequestErrors } from './metadata_reqmess.js';
 
 /**
  * Read an InfoPackage (TLOGO ISIP) from its metadata tables.
@@ -244,34 +244,39 @@ export function renderSettings(headerRows: Row[], indent = '  '): string[] {
 
   for (const { col } of SETTING_COLUMNS) {
     if (!(col in first)) continue;
-    const value = (first[col] ?? '').trim();
 
     if (col === 'SELUPDIC') {
       if (targets.length > 0) out.push(`${indent}${'Data targets:'.padEnd(17)} ${targets.join(', ')}`);
       continue;
     }
-    // A zero is a real value for these two, but LOCATION only means something for a file.
-    if (col === 'LOCATION') {
-      if (!hasFile || value === '') continue;
-    } else if (col === 'ZIEL') {
-      if (value === '') continue;
-    } else if (isInitial(value)) {
-      continue;
-    }
+    const value = shownSetting(col, first, hasFile);
+    if (value === undefined) continue;
 
     const label = SETTING_LABELS[col];
     if (!label) {
       uninterpreted.push(`${col}=${value}`);
       continue;
     }
-    const shown = label.render ? label.render(value, first) : value;
-    out.push(`${indent}${`${label.label}:`.padEnd(17)} ${shown}`);
+    out.push(`${indent}${`${label.label}:`.padEnd(17)} ${renderSetting(label, value, first)}`);
   }
 
   if (uninterpreted.length > 0) {
     out.push(`${indent}${'Not interpreted:'.padEnd(17)} ${uninterpreted.join(', ')}  (raw RSLDPSEL values)`);
   }
   return out;
+}
+
+function renderSetting(label: { render?: (v: string, row: Row) => string }, value: string, row: Row): string {
+  return label.render ? label.render(value, row) : value;
+}
+
+/** The trimmed value of one setting column, or undefined when it holds nothing worth showing. */
+function shownSetting(col: string, row: Row, hasFile: boolean): string | undefined {
+  const value = (row[col] ?? '').trim();
+  // A zero is a real value for these two, but LOCATION only means something for a file.
+  if (col === 'LOCATION') return !hasFile || value === '' ? undefined : value;
+  if (col === 'ZIEL') return value === '' ? undefined : value;
+  return isInitial(value) ? undefined : value;
 }
 
 // ── Selections and routines ─────────────────────────────────────────────────
@@ -307,18 +312,24 @@ export function renderSelection(r: Row): string {
 
   if (vartyp) {
     const kind = SELECTION_TYPES[vartyp] ?? `selection type ${vartyp}`;
-    const details: string[] = [];
-    if (vartyp === '7' && r.BEX_VARIABLE?.trim()) details.push(`variable ${r.BEX_VARIABLE.trim()}`);
-    if (vartyp === '5') {
-      if (r.NEXT_PER?.trim()) details.push(`next period from ${r.NEXT_PER.trim()}`);
-      if (!isInitial(r.ANZ_PER)) details.push(`${Number(r.ANZ_PER)} period(s)`);
-      if (r.PERIV?.trim()) details.push(`fiscal variant ${r.PERIV.trim()}`);
-    }
+    const details = selectionDetails(r, vartyp);
     // A dynamic selection still stores the values it was last filled with.
     const current = r.LOW?.trim() ? `   (stored value: ${rangeOf(r)})` : '';
     return `${name} ${kind}${details.length ? ` — ${details.join(', ')}` : ''}${current}`;
   }
   return `${name} ${rangeOf(r)}`;
+}
+
+/** What else a dynamic selection is filled from: its variable, or its period settings. */
+function selectionDetails(r: Row, vartyp: string): string[] {
+  const details: string[] = [];
+  if (vartyp === '7' && r.BEX_VARIABLE?.trim()) details.push(`variable ${r.BEX_VARIABLE.trim()}`);
+  if (vartyp === '5') {
+    if (r.NEXT_PER?.trim()) details.push(`next period from ${r.NEXT_PER.trim()}`);
+    if (!isInitial(r.ANZ_PER)) details.push(`${Number(r.ANZ_PER)} period(s)`);
+    if (r.PERIV?.trim()) details.push(`fiscal variant ${r.PERIV.trim()}`);
+  }
+  return details;
 }
 
 function rangeOf(r: Row): string {
@@ -373,18 +384,10 @@ async function readSettingRows(client: BwClient, scope: string): Promise<{ rows:
   }
 }
 
-/** Every InfoPackage of a DataSource, for a name that is not an InfoPackage id. */
-async function listByDataSource(client: BwClient, dataSource: string): Promise<string | undefined> {
-  const name = sqlLiteral(dataSource);
-  const rows = await queryTable(
-    client,
-    `SELECT logdpid, objvers, logsys, oltptyp FROM rsldpio WHERE oltpsource = '${name}' ORDER BY logsys, logdpid`,
-    200,
-  );
-  if (rows.length === 0) return undefined;
-
+/** The description of each InfoPackage id: English, else whichever language has one. */
+async function infoPackageTexts(client: BwClient, ids: string[]): Promise<Map<string, string>> {
   const texts = new Map<string, string>();
-  for (const batch of inListBatches([...new Set(rows.map((r) => r.LOGDPID))], 120)) {
+  for (const batch of inListBatches(ids, 120)) {
     try {
       const t = await queryTable(
         client,
@@ -397,6 +400,20 @@ async function listByDataSource(client: BwClient, dataSource: string): Promise<s
       // A description is an enrichment; the id alone identifies the InfoPackage.
     }
   }
+  return texts;
+}
+
+/** Every InfoPackage of a DataSource, for a name that is not an InfoPackage id. */
+async function listByDataSource(client: BwClient, dataSource: string): Promise<string | undefined> {
+  const name = sqlLiteral(dataSource);
+  const rows = await queryTable(
+    client,
+    `SELECT logdpid, objvers, logsys, oltptyp FROM rsldpio WHERE oltpsource = '${name}' ORDER BY logsys, logdpid`,
+    200,
+  );
+  if (rows.length === 0) return undefined;
+
+  const texts = await infoPackageTexts(client, [...new Set(rows.map((r) => r.LOGDPID))]);
 
   const versions = new Map<string, Row[]>();
   for (const r of rows) versions.set(r.LOGDPID, [...(versions.get(r.LOGDPID) ?? []), r]);
@@ -445,6 +462,22 @@ async function loadHistory(client: BwClient, id: string, limit = 10): Promise<st
       : `${count} request${count === 1 ? '' : 's'}`;
   out.push(`── Load History (${shown}, newest first) ──`);
 
+  const details = await requestDetails(client, requests);
+
+  const errors = await readRequestErrors(client, requests.filter(isRedRequest).map((r) => r.RNR));
+
+  for (const r of requests) {
+    out.push(...requestLines(r, details.get(r.RNR), errors.byRequest.get(r.RNR)));
+  }
+  if (errors.unreadable) {
+    out.push('');
+    out.push(`  ${errors.unreadable}`);
+  }
+  return out;
+}
+
+/** Update mode and user of each request, from RSSELDONE. */
+async function requestDetails(client: BwClient, requests: Row[]): Promise<Map<string, Row>> {
   // RSSELDONE has one row per selection line of the request; mode and user are the same on each.
   const details = new Map<string, Row>();
   for (const batch of inListBatches(requests.map((r) => r.RNR), 120)) {
@@ -459,34 +492,29 @@ async function loadHistory(client: BwClient, id: string, limit = 10): Promise<st
       // Mode and user are enrichments; the status row carries the essentials.
     }
   }
+  return details;
+}
 
-  const errors = await readRequestErrors(client, requests.filter(isRedRequest).map((r) => r.RNR));
-
-  for (const r of requests) {
-    const tech = REQUEST_STATUS[r.TSTATUS] ?? `unknown (${r.TSTATUS || 'none'})`;
-    const d = details.get(r.RNR);
-    const mode = d?.UPDMODE ? `${UPDATE_MODES[d.UPDMODE] ?? 'unknown'} (${d.UPDMODE})` : '';
-    out.push('');
-    out.push(`  ${r.RNR}${r.STORNOFLAG === 'X' ? '   [CANCELLED]' : ''}`);
-    out.push(`      Status:   ${tech}  [${r.TSTATUS}]`);
-    if (r.QMSTATUS?.trim() && r.QMSTATUS !== r.TSTATUS) {
-      out.push(`      Overall:  ${REQUEST_STATUS[r.QMSTATUS] ?? 'unknown'}  [${r.QMSTATUS}]`);
-    }
-    if (mode) out.push(`      Mode:     ${mode}`);
-    const finished = formatStamp(r.TDATUM, r.TUZEIT);
-    out.push(
-      `      Started:  ${formatStamp(r.DATUM, r.UZEIT)}${d?.UNAME ? `  by ${d.UNAME}` : ''}` +
-        `${finished ? `   (last status change ${finished})` : ''}`,
-    );
-    out.push(`      Records:  ${(r.RECORDS ?? '').trim() || '?'}`);
-    if (r.CHAIN_LOG_ID?.trim()) out.push(`      Chain run: ${r.CHAIN_LOG_ID.trim()}`);
-    const failed = errors.byRequest.get(r.RNR);
-    if (failed) out.push(...formatRequestErrors(failed, '      '));
+/** One request of the load history: status, mode, start, records, and why it failed. */
+function requestLines(r: Row, d: Row | undefined, failed: RequestErrors | undefined): string[] {
+  const out: string[] = [];
+  const tech = REQUEST_STATUS[r.TSTATUS] ?? `unknown (${r.TSTATUS || 'none'})`;
+  const mode = d?.UPDMODE ? `${UPDATE_MODES[d.UPDMODE] ?? 'unknown'} (${d.UPDMODE})` : '';
+  out.push('');
+  out.push(`  ${r.RNR}${r.STORNOFLAG === 'X' ? '   [CANCELLED]' : ''}`);
+  out.push(`      Status:   ${tech}  [${r.TSTATUS}]`);
+  if (r.QMSTATUS?.trim() && r.QMSTATUS !== r.TSTATUS) {
+    out.push(`      Overall:  ${REQUEST_STATUS[r.QMSTATUS] ?? 'unknown'}  [${r.QMSTATUS}]`);
   }
-  if (errors.unreadable) {
-    out.push('');
-    out.push(`  ${errors.unreadable}`);
-  }
+  if (mode) out.push(`      Mode:     ${mode}`);
+  const finished = formatStamp(r.TDATUM, r.TUZEIT);
+  out.push(
+    `      Started:  ${formatStamp(r.DATUM, r.UZEIT)}${d?.UNAME ? `  by ${d.UNAME}` : ''}` +
+      `${finished ? `   (last status change ${finished})` : ''}`,
+  );
+  out.push(`      Records:  ${(r.RECORDS ?? '').trim() || '?'}`);
+  if (r.CHAIN_LOG_ID?.trim()) out.push(`      Chain run: ${r.CHAIN_LOG_ID.trim()}`);
+  if (failed) out.push(...formatRequestErrors(failed, '      '));
   return out;
 }
 
@@ -510,29 +538,7 @@ export async function readInfoPackage(client: BwClient, objectName: string): Pro
     );
   }
 
-  if (versions.length === 0) {
-    const listing = await listByDataSource(client, id).catch(() => undefined);
-    if (listing) return listing;
-    // Delivered chains name InfoPackages whose own content was never installed, so a chain
-    // step can point at an id this table does not know.
-    const referencing = await queryTable(
-      client,
-      `SELECT chain_id, objvers FROM rspcchain WHERE type = 'LOADING' AND variante = '${name}'`,
-      20,
-    ).catch(() => [] as Row[]);
-    if (referencing.length > 0) {
-      const chains = [...new Set(referencing.map((r) => `${r.CHAIN_ID} (version ${r.OBJVERS})`))];
-      return (
-        `InfoPackage ${objectName} is not on this system (no entry in RSLDPIO), but process chain ` +
-        `${chains.join(', ')} names it as a load step — typically a delivered chain whose ` +
-        `InfoPackage content was never installed.`
-      );
-    }
-    return notOnThisPlatform(
-      `InfoPackage ${objectName} not found (no entry in RSLDPIO, and no DataSource of that name ` +
-        `has an InfoPackage).`,
-    );
-  }
+  if (versions.length === 0) return notFound(client, id, name, objectName);
 
   const head = VERSION_ORDER.map((v) => versions.find((r) => r.OBJVERS === v)).find(Boolean) ?? versions[0];
   const version = head.OBJVERS;
@@ -565,6 +571,44 @@ export async function readInfoPackage(client: BwClient, objectName: string): Pro
     texts.find((t) => t.LANGU === 'E' && t.TEXT)?.TEXT ?? texts.find((t) => t.TEXT)?.TEXT ?? '';
   const header = settings.rows[0];
 
+  return [
+    ...headLines(head, versions, description),
+    ...settingsSection(settings),
+    ...selectionSections(selections, rules),
+    ...deletionSection(deletion),
+    ...accessSection(access),
+    ...schedulingSection(chains, head, header),
+    ...(await loadHistory(client, id)),
+  ].join('\n');
+}
+
+/** The answer for an id RSLDPIO does not know: a DataSource, a chain's dangling step, or nothing. */
+async function notFound(client: BwClient, id: string, name: string, objectName: string): Promise<string> {
+  const listing = await listByDataSource(client, id).catch(() => undefined);
+  if (listing) return listing;
+  // Delivered chains name InfoPackages whose own content was never installed, so a chain
+  // step can point at an id this table does not know.
+  const referencing = await queryTable(
+    client,
+    `SELECT chain_id, objvers FROM rspcchain WHERE type = 'LOADING' AND variante = '${name}'`,
+    20,
+  ).catch(() => [] as Row[]);
+  if (referencing.length > 0) {
+    const chains = [...new Set(referencing.map((r) => `${r.CHAIN_ID} (version ${r.OBJVERS})`))];
+    return (
+      `InfoPackage ${objectName} is not on this system (no entry in RSLDPIO), but process chain ` +
+      `${chains.join(', ')} names it as a load step — typically a delivered chain whose ` +
+      `InfoPackage content was never installed.`
+    );
+  }
+  return notOnThisPlatform(
+    `InfoPackage ${objectName} not found (no entry in RSLDPIO, and no DataSource of that name ` +
+      `has an InfoPackage).`,
+  );
+}
+
+function headLines(head: Row, versions: Row[], description: string): string[] {
+  const version = head.OBJVERS;
   const out: string[] = [];
   out.push(`InfoPackage: ${head.LOGDPID}`);
   out.push('Source: metadata tables (read-only — no release publishes a REST resource for the');
@@ -582,7 +626,11 @@ export async function readInfoPackage(client: BwClient, objectName: string): Pro
   if (head.MASTERIPAK?.trim()) out.push(`Master:        ${head.MASTERIPAK.trim()}`);
   out.push('Update mode:   not readable here — the definition holds it outside the relational tables;');
   out.push('               the mode each run used is in the load history below');
+  return out;
+}
 
+function settingsSection(settings: { rows: Row[]; reduced: boolean }): string[] {
+  const out: string[] = [];
   out.push('');
   out.push('── Settings ──');
   const settingLines = renderSettings(settings.rows);
@@ -591,53 +639,71 @@ export async function readInfoPackage(client: BwClient, objectName: string): Pro
   if (settings.reduced) {
     out.push('  (this release lacks some of the newer RSLDPSEL columns, so only the basic settings are shown)');
   }
+  return out;
+}
 
+function selectionSections(selections: Row[], rules: Row[]): string[] {
   const routines = groupRoutines(rules);
-  const routineFields = new Set(routines.map((r) => r.field));
 
+  const out: string[] = [];
   out.push('');
   out.push(`── Selections (${selections.length}) ──`);
   if (selections.length === 0) out.push('  none — the InfoPackage requests everything the DataSource delivers');
   const sorted = [...selections].sort((a, b) => Number(a.LNR) - Number(b.LNR));
   for (const s of sorted) out.push(`  ${renderSelection(s)}`);
 
-  if (routines.length > 0) {
-    out.push('');
-    out.push(`── Routines (${routines.filter((r) => r.field).length}, from RSLDPRULE) ──`);
-    for (const r of routines) {
-      const scopeLabel = r.field ? `selection routine for ${r.field}` : 'global declarations';
-      out.push(`  ${scopeLabel} (${r.lines.length} lines):`);
-      for (const line of r.lines) out.push(`    | ${line}`);
-    }
-    const orphans = sorted.filter((s) => s.VARTYP === '6' && !routineFields.has((s.FIELDNAME ?? '').trim()));
-    if (orphans.length > 0) {
-      out.push(`  NOTE: ${orphans.map((s) => s.FIELDNAME.trim()).join(', ')} is marked as routine but has no code in RSLDPRULE.`);
-    }
-  }
+  if (routines.length > 0) out.push(...routinesSection(routines, sorted));
+  return out;
+}
 
-  if (deletion.length > 0) {
-    out.push('');
-    out.push('── Delete previous requests in the data target ──');
-    const flags = ['ALWAYS', 'SELE', 'DEL_ROUTINE', 'DEL_IS', 'DEL_OLTPSOURCE', 'DEL_QS', 'DEL_DATE', 'DEL_LAST', 'TOTAL', 'PARTDEL'];
-    for (const d of deletion) {
-      const set = flags.filter((f) => !isInitial(d[f])).map((f) => `${f}=${d[f].trim()}`);
-      out.push(`  ${d.DELICUBE.trim()}${d.DESCRIPTION?.trim() ? ` — ${d.DESCRIPTION.trim()}` : ''}`);
-      out.push(`      ${set.length ? set.join(', ') : '(no condition set)'}  (raw RSLDPDEL flags)`);
-    }
+function routinesSection(routines: RoutineSource[], sorted: Row[]): string[] {
+  const routineFields = new Set(routines.map((r) => r.field));
+  const out: string[] = [];
+  out.push('');
+  out.push(`── Routines (${routines.filter((r) => r.field).length}, from RSLDPRULE) ──`);
+  for (const r of routines) {
+    const scopeLabel = r.field ? `selection routine for ${r.field}` : 'global declarations';
+    out.push(`  ${scopeLabel} (${r.lines.length} lines):`);
+    for (const line of r.lines) out.push(`    | ${line}`);
   }
-
-  if (access.length > 0) {
-    out.push('');
-    out.push('── Access methods (RSLDPACCESS) ──');
-    const used = access.filter((a) => a.CURRENTLY_USED === 'X').map((a) => a.ACCESSMETHOD);
-    const other = access.filter((a) => a.CURRENTLY_USED !== 'X').map((a) => a.ACCESSMETHOD);
-    out.push(`  in use:    ${used.length ? used.join(', ') : '(none marked)'}`);
-    if (other.length) out.push(`  available: ${other.join(', ')}`);
-    out.push('  The adapter parameters (RSLDPACCESS-XML) are NOT readable this way: the DataPreview');
-    out.push('  service returns only the first 255 characters of that string column. The settings that');
-    out.push('  matter are repeated in RSLDPSEL and shown above.');
+  const orphans = sorted.filter((s) => s.VARTYP === '6' && !routineFields.has((s.FIELDNAME ?? '').trim()));
+  if (orphans.length > 0) {
+    out.push(`  NOTE: ${orphans.map((s) => s.FIELDNAME.trim()).join(', ')} is marked as routine but has no code in RSLDPRULE.`);
   }
+  return out;
+}
 
+function deletionSection(deletion: Row[]): string[] {
+  if (deletion.length === 0) return [];
+  const out: string[] = [];
+  out.push('');
+  out.push('── Delete previous requests in the data target ──');
+  const flags = ['ALWAYS', 'SELE', 'DEL_ROUTINE', 'DEL_IS', 'DEL_OLTPSOURCE', 'DEL_QS', 'DEL_DATE', 'DEL_LAST', 'TOTAL', 'PARTDEL'];
+  for (const d of deletion) {
+    const set = flags.filter((f) => !isInitial(d[f])).map((f) => `${f}=${d[f].trim()}`);
+    out.push(`  ${d.DELICUBE.trim()}${d.DESCRIPTION?.trim() ? ` — ${d.DESCRIPTION.trim()}` : ''}`);
+    out.push(`      ${set.length ? set.join(', ') : '(no condition set)'}  (raw RSLDPDEL flags)`);
+  }
+  return out;
+}
+
+function accessSection(access: Row[]): string[] {
+  if (access.length === 0) return [];
+  const out: string[] = [];
+  out.push('');
+  out.push('── Access methods (RSLDPACCESS) ──');
+  const used = access.filter((a) => a.CURRENTLY_USED === 'X').map((a) => a.ACCESSMETHOD);
+  const other = access.filter((a) => a.CURRENTLY_USED !== 'X').map((a) => a.ACCESSMETHOD);
+  out.push(`  in use:    ${used.length ? used.join(', ') : '(none marked)'}`);
+  if (other.length) out.push(`  available: ${other.join(', ')}`);
+  out.push('  The adapter parameters (RSLDPACCESS-XML) are NOT readable this way: the DataPreview');
+  out.push('  service returns only the first 255 characters of that string column. The settings that');
+  out.push('  matter are repeated in RSLDPSEL and shown above.');
+  return out;
+}
+
+function schedulingSection(chains: Row[], head: Row, header: Row | undefined): string[] {
+  const out: string[] = [];
   out.push('');
   out.push('── Scheduling ──');
   const inChains = [...new Map(chains.map((c) => [c.CHAIN_ID, c])).values()];
@@ -656,8 +722,5 @@ export async function readInfoPackage(client: BwClient, objectName: string): Pro
     out.push('  the dialog — not in the background and not as a process chain step. For scheduled loads');
     out.push('  the file has to be on the application server (file location 0).');
   }
-
-  out.push(...(await loadHistory(client, id)));
-
-  return out.join('\n');
+  return out;
 }

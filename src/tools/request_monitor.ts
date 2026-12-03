@@ -163,6 +163,29 @@ export async function bwListRequests(
   return lines.join('\n').trimEnd();
 }
 
+type Settled = PromiseSettledResult<{ body: string }>;
+
+interface StepLog {
+  step: ProcessStep;
+  logs?: LogMessage[];
+  error?: string;
+}
+
+interface ChainLog {
+  logId?: string;
+  logs: NodeLog[];
+  note?: string;
+}
+
+const errMsg = (r: PromiseRejectedResult): string =>
+  r.reason instanceof Error ? r.reason.message : String(r.reason);
+
+const unavailable = (r: PromiseRejectedResult): string =>
+  `(section not available: ${errMsg(r)} — check the storage code, take it from bw_list_requests)`;
+
+const processLogUrl = (tsn: string) =>
+  `/sap/bc/http/sap/bw4/v1/manage/processes/${encodeURIComponent(tsn)}/logs?top=100&readMaximumNumberOfResults=true`;
+
 export async function bwGetRequest(
   client: BwClient,
   requestTsn: string,
@@ -182,9 +205,7 @@ export async function bwGetRequest(
   const headerUrl = `/sap/bc/http/sap/bw4/v1/manage/requests/${encodeURIComponent(requestTsn)}/${s}`;
   const dtpInfoUrl = `/sap/bc/http/sap/bw4/v1/manage/requests/${encodeURIComponent(requestTsn)}/${s}/datatransferprocessinformation`;
   const processesUrl = `/sap/bc/http/sap/bw4/v1/manage/processes?request=${encodeURIComponent(requestTsn)}&storage=${s}`;
-  const logUrlFor = (tsn: string) =>
-    `/sap/bc/http/sap/bw4/v1/manage/processes/${encodeURIComponent(tsn)}/logs?top=100&readMaximumNumberOfResults=true`;
-  const logsUrl = logUrlFor(requestTsn);
+  const logsUrl = processLogUrl(requestTsn);
 
   // The message log is the primary diagnostic source and needs no storage code, so it must
   // never die on a 404 of the storage-dependent header/DTP-info/process endpoints (a wrong
@@ -196,9 +217,6 @@ export async function bwGetRequest(
     client.rawGet(logsUrl, GET_HEADERS),
   ]);
 
-  const errMsg = (r: PromiseRejectedResult): string =>
-    r.reason instanceof Error ? r.reason.message : String(r.reason);
-
   const processes: ProcessStep[] = processesRes.status === 'fulfilled'
     ? JSON.parse(processesRes.value.body) as ProcessStep[]
     : [];
@@ -209,23 +227,7 @@ export async function bwGetRequest(
   // nowhere in the output. Read those logs as well; on a request with many steps, restrict
   // them to the steps that did not finish green.
   const ownTsnSteps = processes.filter((p) => p.processTsn && p.processTsn !== requestTsn);
-  const stepLogSteps = (ownTsnSteps.length > MAX_STEP_LOGS
-    ? ownTsnSteps.filter((p) => p.processStatus !== 'G')
-    : ownTsnSteps
-  ).slice(0, MAX_STEP_LOGS);
-
-  const stepLogsRes = await Promise.allSettled(
-    stepLogSteps.map((p) => client.rawGet(logUrlFor(p.processTsn as string), GET_HEADERS)),
-  );
-
-  const stepLogs = stepLogSteps.map((step, i) => {
-    const res = stepLogsRes[i] as PromiseSettledResult<{ body: string }>;
-    return {
-      step,
-      logs: res.status === 'fulfilled' ? JSON.parse(res.value.body) as LogMessage[] : undefined,
-      error: res.status === 'rejected' ? errMsg(res) : undefined,
-    };
-  });
+  const stepLogs = await readStepLogs(client, ownTsnSteps);
 
   // The request log above holds the request-level messages only. The messages of the data
   // packages — where a failed transformation reports its error — are kept in a compressed
@@ -236,54 +238,10 @@ export async function bwGetRequest(
     ? JSON.parse(headerRes.value.body) as RequestListItem
     : undefined;
   const finishedGreen = header?.requestStatus?.startsWith('G') ?? false;
-  let chainLog: { logId?: string; logs: NodeLog[]; note?: string } | undefined;
-  if (!finishedGreen) {
-    try {
-      const logId = await findChainRunOfRequest(client, requestTsn);
-      chainLog = logId
-        ? { logId, logs: await readChainNodeLogs(client, logId, dtpRequestInstance(requestTsn)) }
-        : { logs: [], note: 'no process chain run executed this request' };
-    } catch (err) {
-      chainLog = { logs: [], note: `chain log not readable: ${String((err as Error).message).split('\n')[0]}` };
-    }
-    if (chainLog.logId && chainLog.logs.length === 0) {
-      chainLog.note = `chain run ${chainLog.logId} has no step for this request`;
-    }
-  }
+  const chainLog = finishedGreen ? undefined : await readRequestChainLog(client, requestTsn);
 
   if (format === 'raw') {
-    return JSON.stringify({
-      header: headerRes.status === 'fulfilled'
-        ? JSON.parse(headerRes.value.body) as RequestListItem
-        : { error: errMsg(headerRes) },
-      dtpInformation: dtpInfoRes.status === 'fulfilled'
-        ? JSON.parse(dtpInfoRes.value.body) as DtpInformation
-        : { error: errMsg(dtpInfoRes) },
-      processes: processesRes.status === 'fulfilled'
-        ? processes
-        : { error: errMsg(processesRes) },
-      logs: logsRes.status === 'fulfilled'
-        ? JSON.parse(logsRes.value.body) as LogMessage[]
-        : { error: errMsg(logsRes) },
-      processStepLogs: stepLogs.map((s) => ({
-        processTsn: s.step.processTsn,
-        processTypeDescription: s.step.processTypeDescription,
-        processStatus: s.step.processStatus,
-        ...(s.logs ? { logs: s.logs } : { error: s.error }),
-      })),
-      ...(chainLog ? {
-        processChainStepLog: {
-          logId: chainLog.logId,
-          note: chainLog.note,
-          steps: chainLog.logs.map((l) => ({
-            processType: l.node.sProcessType,
-            processVariant: l.node.sProcessVariant,
-            instance: l.instance,
-            ...(l.error ? { error: l.error } : { entries: l.entries }),
-          })),
-        },
-      } : {}),
-    }, null, 2);
+    return rawRequest([headerRes, dtpInfoRes, processesRes, logsRes], processes, stepLogs, chainLog);
   }
 
   // No section is mandatory — only a request where every one of the four failed has nothing
@@ -301,16 +259,119 @@ export async function bwGetRequest(
 
   const requestStatus = await getRequestStatusMap(client);
   const processStatus = await getProcessStatusMap(client);
+  const formatLog = logFormatter();
 
+  const lines: string[] = [
+    ...headerSection(requestTsn, header, headerRes, requestStatus, processStatus),
+    ...dtpSection(dtpInfoRes),
+    ...processSection(processesRes, processes, processStatus),
+    ...messageLogSection(logsRes, formatLog),
+    ...stepLogSections(stepLogs, processStatus, formatLog),
+  ];
+
+  if (ownTsnSteps.length > stepLogs.length) {
+    lines.push('');
+    lines.push(
+      `(${ownTsnSteps.length - stepLogs.length} further process step(s) have their own log; ` +
+      `only the first ${MAX_STEP_LOGS} are read per call)`
+    );
+  }
+
+  // Section 6 — data package messages, from the process chain step that ran the request
+  if (chainLog) lines.push(...(await chainLogSection(client, chainLog)));
+
+  return lines.join('\n');
+}
+
+async function readStepLogs(client: BwClient, ownTsnSteps: ProcessStep[]): Promise<StepLog[]> {
+  const stepLogSteps = (ownTsnSteps.length > MAX_STEP_LOGS
+    ? ownTsnSteps.filter((p) => p.processStatus !== 'G')
+    : ownTsnSteps
+  ).slice(0, MAX_STEP_LOGS);
+
+  const stepLogsRes = await Promise.allSettled(
+    stepLogSteps.map((p) => client.rawGet(processLogUrl(p.processTsn as string), GET_HEADERS)),
+  );
+
+  return stepLogSteps.map((step, i) => {
+    const res = stepLogsRes[i] as PromiseSettledResult<{ body: string }>;
+    return {
+      step,
+      logs: res.status === 'fulfilled' ? JSON.parse(res.value.body) as LogMessage[] : undefined,
+      error: res.status === 'rejected' ? errMsg(res) : undefined,
+    };
+  });
+}
+
+async function readRequestChainLog(client: BwClient, requestTsn: string): Promise<ChainLog> {
+  let chainLog: ChainLog;
+  try {
+    const logId = await findChainRunOfRequest(client, requestTsn);
+    chainLog = logId
+      ? { logId, logs: await readChainNodeLogs(client, logId, dtpRequestInstance(requestTsn)) }
+      : { logs: [], note: 'no process chain run executed this request' };
+  } catch (err) {
+    chainLog = { logs: [], note: `chain log not readable: ${String((err as Error).message).split('\n')[0]}` };
+  }
+  if (chainLog.logId && chainLog.logs.length === 0) {
+    chainLog.note = `chain run ${chainLog.logId} has no step for this request`;
+  }
+  return chainLog;
+}
+
+function rawRequest(
+  [headerRes, dtpInfoRes, processesRes, logsRes]: Settled[],
+  processes: ProcessStep[],
+  stepLogs: StepLog[],
+  chainLog: ChainLog | undefined,
+): string {
+  return JSON.stringify({
+    header: headerRes.status === 'fulfilled'
+      ? JSON.parse(headerRes.value.body) as RequestListItem
+      : { error: errMsg(headerRes) },
+    dtpInformation: dtpInfoRes.status === 'fulfilled'
+      ? JSON.parse(dtpInfoRes.value.body) as DtpInformation
+      : { error: errMsg(dtpInfoRes) },
+    processes: processesRes.status === 'fulfilled'
+      ? processes
+      : { error: errMsg(processesRes) },
+    logs: logsRes.status === 'fulfilled'
+      ? JSON.parse(logsRes.value.body) as LogMessage[]
+      : { error: errMsg(logsRes) },
+    processStepLogs: stepLogs.map((s) => ({
+      processTsn: s.step.processTsn,
+      processTypeDescription: s.step.processTypeDescription,
+      processStatus: s.step.processStatus,
+      ...(s.logs ? { logs: s.logs } : { error: s.error }),
+    })),
+    ...(chainLog ? {
+      processChainStepLog: {
+        logId: chainLog.logId,
+        note: chainLog.note,
+        steps: chainLog.logs.map((l) => ({
+          processType: l.node.sProcessType,
+          processVariant: l.node.sProcessVariant,
+          instance: l.instance,
+          ...(l.error ? { error: l.error } : { entries: l.entries }),
+        })),
+      },
+    } : {}),
+  }, null, 2);
+}
+
+// Section 1 — header
+// Both the header request status and the last process status are shown: for some green
+// inbound loads requestStatus lags at "Y" (in process) while lastProcessStatus already
+// reads "G" (green). Surfacing both keeps a genuinely running request distinguishable
+// from a finished one without remapping requestStatus.
+function headerSection(
+  requestTsn: string,
+  header: RequestListItem | undefined,
+  headerRes: Settled,
+  requestStatus: Map<string, string>,
+  processStatus: Map<string, string>,
+): string[] {
   const lines: string[] = [];
-  const unavailable = (r: PromiseRejectedResult): string =>
-    `(section not available: ${errMsg(r)} — check the storage code, take it from bw_list_requests)`;
-
-  // Section 1 — header
-  // Both the header request status and the last process status are shown: for some green
-  // inbound loads requestStatus lags at "Y" (in process) while lastProcessStatus already
-  // reads "G" (green). Surfacing both keeps a genuinely running request distinguishable
-  // from a finished one without remapping requestStatus.
   if (header) {
     lines.push(`Request: ${header.requestTsnExternal ?? requestTsn}`);
     lines.push(`  Status:       ${decodeStatus(requestStatus, header.requestStatus)}`);
@@ -324,8 +385,12 @@ export async function bwGetRequest(
     lines.push(`Request: ${requestTsn}`);
     lines.push(`  ${unavailable(headerRes)}`);
   }
+  return lines;
+}
 
-  // Section 2 — DTP information
+// Section 2 — DTP information
+function dtpSection(dtpInfoRes: Settled): string[] {
+  const lines: string[] = [];
   lines.push('');
   lines.push('── DTP Information ──');
   if (dtpInfoRes.status === 'fulfilled') {
@@ -340,8 +405,12 @@ export async function bwGetRequest(
   } else {
     lines.push(`  ${unavailable(dtpInfoRes)}`);
   }
+  return lines;
+}
 
-  // Section 3 — process steps
+// Section 3 — process steps
+function processSection(processesRes: Settled, processes: ProcessStep[], processStatus: Map<string, string>): string[] {
+  const lines: string[] = [];
   lines.push('');
   if (processesRes.status === 'fulfilled') {
     lines.push(`── Process Steps (${processes.length}) ──`);
@@ -354,19 +423,25 @@ export async function bwGetRequest(
     lines.push('── Process Steps ──');
     lines.push(`  ${unavailable(processesRes)}`);
   }
+  return lines;
+}
 
-  // Section 4 — message log. longText is the SAPscript help document as HTML: it carries the
-  // message number and, for errors, the diagnosis with the message variables filled in.
-  // A document repeated by a later message of the same request is printed once.
+// Section 4 — message log. longText is the SAPscript help document as HTML: it carries the
+// message number and, for errors, the diagnosis with the message variables filled in.
+// A document repeated by a later message of the same request is printed once.
+function logFormatter(): (log: LogMessage) => string[] {
   const printedLongTexts = new Set<string>();
-  const formatLog = (log: LogMessage): string[] => {
+  return (log: LogMessage): string[] => {
     const lt = parseLongText(log.longText);
     const head = `  [${log.severity ?? ''}] ${log.message ?? ''}${lt?.number ? ` (${lt.number})` : ''}`;
     if (!isErrorSeverity(log.severity) || printedLongTexts.has(log.longText ?? '')) return [head];
     printedLongTexts.add(log.longText ?? '');
     return [head, ...formatLongText(lt, '      ')];
   };
+}
 
+function messageLogSection(logsRes: Settled, formatLog: (log: LogMessage) => string[]): string[] {
+  const lines: string[] = [];
   lines.push('');
   if (logsRes.status === 'fulfilled') {
     const logs = JSON.parse(logsRes.value.body) as LogMessage[];
@@ -381,8 +456,16 @@ export async function bwGetRequest(
     const reason = errMsg(logsRes).split('\n').map((l) => l.trim()).filter(Boolean).join(' — ');
     lines.push(`  (no message log for this request: ${reason})`);
   }
+  return lines;
+}
 
-  // Section 5 — message log of each process step that runs under its own TSN
+// Section 5 — message log of each process step that runs under its own TSN
+function stepLogSections(
+  stepLogs: StepLog[],
+  processStatus: Map<string, string>,
+  formatLog: (log: LogMessage) => string[],
+): string[] {
+  const lines: string[] = [];
   for (const { step, logs, error } of stepLogs) {
     const title =
       `${step.processTypeDescription ?? step.processType ?? 'Process'} ` +
@@ -400,33 +483,25 @@ export async function bwGetRequest(
       lines.push(`  (not available: ${reason})`);
     }
   }
+  return lines;
+}
 
-  if (ownTsnSteps.length > stepLogs.length) {
+async function chainLogSection(client: BwClient, chainLog: ChainLog): Promise<string[]> {
+  const lines: string[] = [];
+  if (chainLog.logs.length > 0) {
     lines.push('');
+    lines.push(`Data package messages, from process chain run ${chainLog.logId}:`);
+    lines.push(...(await formatNodeLogs(client, chainLog.logs, false)).slice(1));
+  } else {
+    lines.push('');
+    lines.push('── Data Package Messages ──');
     lines.push(
-      `(${ownTsnSteps.length - stepLogs.length} further process step(s) have their own log; ` +
-      `only the first ${MAX_STEP_LOGS} are read per call)`
+      `  (not available: ${chainLog.note}. The request log above does not include the ` +
+      `messages of the data packages; BW returns them only through the step log of the ` +
+      `process chain run that executed the request.)`,
     );
   }
-
-  // Section 6 — data package messages, from the process chain step that ran the request
-  if (chainLog) {
-    if (chainLog.logs.length > 0) {
-      lines.push('');
-      lines.push(`Data package messages, from process chain run ${chainLog.logId}:`);
-      lines.push(...(await formatNodeLogs(client, chainLog.logs, false)).slice(1));
-    } else {
-      lines.push('');
-      lines.push('── Data Package Messages ──');
-      lines.push(
-        `  (not available: ${chainLog.note}. The request log above does not include the ` +
-        `messages of the data packages; BW returns them only through the step log of the ` +
-        `process chain run that executed the request.)`,
-      );
-    }
-  }
-
-  return lines.join('\n');
+  return lines;
 }
 
 /**
@@ -631,93 +706,17 @@ export async function bwDeleteRequest(
   const runClient = createClientFromEnv();
   const csrfToken = await runClient.getCsrfToken();
 
-  const rolledBack: RequestRef[] = [];
-  const deleted: DeleteResultEntry[] = [];
-  const failed: DeleteResultEntry[] = [];
-  const notes: string[] = [];
+  const ctx: DeleteContext = { client, runClient, csrfToken, targetType };
+  const outcome: DeleteOutcome = { rolledBack: [], deleted: [], failed: [], notes: [] };
 
   if (!allRequests) {
-    const ref: RequestRef = { tsn: requestTsn!, storage: storage.toUpperCase() };
-    if (isActivationStorage(ref.storage)) {
-      // Snapshot first so the caller learns which requests the cascade took with it.
-      const before = target ? await listRequestRefs(client, target, targetType, 50) : [];
-      await rollbackRequest(runClient, ref, csrfToken);
-      rolledBack.push(ref);
-      if (target) {
-        const after = await listRequestRefs(client, target, targetType, 50);
-        const left = new Set(after.map((r) => `${r.tsn}/${r.storage}`));
-        for (const b of before) {
-          if (!left.has(`${b.tsn}/${b.storage}`) && b.tsn !== ref.tsn) {
-            deleted.push({ request: b.tsn, storage: b.storage, requestExternal: b.external });
-          }
-        }
-      } else {
-        notes.push(
-          'Rollback also removes later activation requests and the load request underneath; ' +
-          'pass target to have the tool report exactly which ones went.',
-        );
-      }
-    } else {
-      const res = await deleteRequests(runClient, [ref], csrfToken);
-      deleted.push(...(res.successfulRequests ?? []));
-      failed.push(...(res.failedRequests ?? []));
-    }
+    await deleteOneRequest(ctx, { tsn: requestTsn!, storage: storage.toUpperCase() }, target, outcome);
   } else {
-    const refs = await listRequestRefs(client, target!, targetType, 200);
-    if (refs.length === 0) {
-      return JSON.stringify({
-        success: true,
-        target: target!.toUpperCase(),
-        deleted_requests: [],
-        message: `${target!.toUpperCase()} holds no requests — nothing to delete.`,
-      });
-    }
-
-    // Oldest first: rolling back the oldest activation cascades through every later one of
-    // the same storage. An InfoObject keeps one storage per subtype, each with its own chain.
-    const activated = refs
-      .filter((r) => isActivationStorage(r.storage))
-      .sort((a, b) => a.tsn.localeCompare(b.tsn));
-
-    const oldestPerStorage = new Map<string, RequestRef>();
-    for (const r of activated) {
-      if (!oldestPerStorage.has(r.storage)) oldestPerStorage.set(r.storage, r);
-    }
-    for (const oldest of oldestPerStorage.values()) {
-      try {
-        await rollbackRequest(runClient, oldest, csrfToken);
-        rolledBack.push(...activated.filter((r) => r.storage === oldest.storage));
-      } catch (err) {
-        // One refused storage of an InfoObject must not stop the others from being cleared.
-        if (!isMasterDataStorage(oldest.storage)) throw err;
-        failed.push({ request: oldest.tsn, storage: oldest.storage, requestExternal: oldest.external });
-        notes.push((err as Error).message);
-      }
-    }
-
-    // The rollback returns its load requests to the inbound queue, so re-read instead of
-    // deleting the pre-rollback list.
-    const remaining = await listRequestRefs(client, target!, targetType, 200);
-    const deletable = remaining.filter((r) => !isActivationStorage(r.storage));
-    if (deletable.length > 0) {
-      const res = await deleteRequests(runClient, deletable, csrfToken);
-      deleted.push(...(res.successfulRequests ?? []));
-      failed.push(...(res.failedRequests ?? []));
-    }
-
-    const refused = new Set(failed.map((f) => `${f.request}/${f.storage}`));
-    const stillThere = (await listRequestRefs(client, target!, targetType, 200)).filter(
-      (r) => !refused.has(`${r.tsn}/${r.storage}`),
-    );
-    if (stillThere.length > 0) {
-      notes.push(
-        `${stillThere.length} request(s) still present after the run: ` +
-        stillThere.map((r) => `${r.tsn} (${r.storage})`).join(', ') +
-        '. Deletion is asynchronous — re-check with bw_list_requests before concluding it failed.',
-      );
-    }
+    const nothingToDo = await deleteAllRequests(ctx, target!, outcome);
+    if (nothingToDo) return nothingToDo;
   }
 
+  const { rolledBack, deleted, failed, notes } = outcome;
   return JSON.stringify({
     success: failed.length === 0,
     target: target ? target.toUpperCase() : undefined,
@@ -731,4 +730,115 @@ export async function bwDeleteRequest(
       (failed.length > 0 ? `, ${failed.length} failed` : '') +
       '. BW runs the deletion asynchronously; confirm with bw_list_requests.',
   });
+}
+
+interface DeleteContext {
+  /** Reads the request list. */
+  client: BwClient;
+  /** The fresh session the rollbacks and deletions run in. */
+  runClient: BwClient;
+  csrfToken: string;
+  targetType: string;
+}
+
+interface DeleteOutcome {
+  rolledBack: RequestRef[];
+  deleted: DeleteResultEntry[];
+  failed: DeleteResultEntry[];
+  notes: string[];
+}
+
+async function deleteOneRequest(
+  ctx: DeleteContext,
+  ref: RequestRef,
+  target: string | undefined,
+  outcome: DeleteOutcome,
+): Promise<void> {
+  if (!isActivationStorage(ref.storage)) {
+    const res = await deleteRequests(ctx.runClient, [ref], ctx.csrfToken);
+    outcome.deleted.push(...(res.successfulRequests ?? []));
+    outcome.failed.push(...(res.failedRequests ?? []));
+    return;
+  }
+
+  // Snapshot first so the caller learns which requests the cascade took with it.
+  const before = target ? await listRequestRefs(ctx.client, target, ctx.targetType, 50) : [];
+  await rollbackRequest(ctx.runClient, ref, ctx.csrfToken);
+  outcome.rolledBack.push(ref);
+  if (!target) {
+    outcome.notes.push(
+      'Rollback also removes later activation requests and the load request underneath; ' +
+      'pass target to have the tool report exactly which ones went.',
+    );
+    return;
+  }
+  const after = await listRequestRefs(ctx.client, target, ctx.targetType, 50);
+  const left = new Set(after.map((r) => `${r.tsn}/${r.storage}`));
+  for (const b of before) {
+    if (!left.has(`${b.tsn}/${b.storage}`) && b.tsn !== ref.tsn) {
+      outcome.deleted.push({ request: b.tsn, storage: b.storage, requestExternal: b.external });
+    }
+  }
+}
+
+/** Clear a provider. Answers the final JSON itself when there is nothing to delete. */
+async function deleteAllRequests(ctx: DeleteContext, target: string, outcome: DeleteOutcome): Promise<string | undefined> {
+  const refs = await listRequestRefs(ctx.client, target, ctx.targetType, 200);
+  if (refs.length === 0) {
+    return JSON.stringify({
+      success: true,
+      target: target.toUpperCase(),
+      deleted_requests: [],
+      message: `${target.toUpperCase()} holds no requests — nothing to delete.`,
+    });
+  }
+
+  await rollBackOldest(ctx, refs, outcome);
+
+  // The rollback returns its load requests to the inbound queue, so re-read instead of
+  // deleting the pre-rollback list.
+  const remaining = await listRequestRefs(ctx.client, target, ctx.targetType, 200);
+  const deletable = remaining.filter((r) => !isActivationStorage(r.storage));
+  if (deletable.length > 0) {
+    const res = await deleteRequests(ctx.runClient, deletable, ctx.csrfToken);
+    outcome.deleted.push(...(res.successfulRequests ?? []));
+    outcome.failed.push(...(res.failedRequests ?? []));
+  }
+
+  const refused = new Set(outcome.failed.map((f) => `${f.request}/${f.storage}`));
+  const stillThere = (await listRequestRefs(ctx.client, target, ctx.targetType, 200)).filter(
+    (r) => !refused.has(`${r.tsn}/${r.storage}`),
+  );
+  if (stillThere.length > 0) {
+    outcome.notes.push(
+      `${stillThere.length} request(s) still present after the run: ` +
+      stillThere.map((r) => `${r.tsn} (${r.storage})`).join(', ') +
+      '. Deletion is asynchronous — re-check with bw_list_requests before concluding it failed.',
+    );
+  }
+  return undefined;
+}
+
+async function rollBackOldest(ctx: DeleteContext, refs: RequestRef[], outcome: DeleteOutcome): Promise<void> {
+  // Oldest first: rolling back the oldest activation cascades through every later one of
+  // the same storage. An InfoObject keeps one storage per subtype, each with its own chain.
+  const activated = refs
+    .filter((r) => isActivationStorage(r.storage))
+    .sort((a, b) => a.tsn.localeCompare(b.tsn));
+
+  const oldestPerStorage = new Map<string, RequestRef>();
+  for (const r of activated) {
+    if (!oldestPerStorage.has(r.storage)) oldestPerStorage.set(r.storage, r);
+  }
+  for (const oldest of oldestPerStorage.values()) {
+    try {
+      await rollbackRequest(ctx.runClient, oldest, ctx.csrfToken);
+      outcome.rolledBack.push(...activated.filter((r) => r.storage === oldest.storage));
+    } catch (err) {
+      // One refused storage of an InfoObject must not stop the others from being cleared.
+      if (!isMasterDataStorage(oldest.storage)) throw err;
+      outcome.failed.push({ request: oldest.tsn, storage: oldest.storage, requestExternal: oldest.external });
+      outcome.notes.push((err as Error).message);
+    }
+  }
 }

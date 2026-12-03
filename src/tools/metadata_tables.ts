@@ -116,6 +116,14 @@ async function loadHistorySection(
       : `${count} request${count === 1 ? '' : 's'}`;
   out.push(`── Load History (${shown}, newest first) ──`);
 
+  const runs = await dtpRuns(client, name, limit);
+
+  for (const r of requests) out.push(...historyRequestLines(r, runs.get(r.RNR)));
+  return out;
+}
+
+/** The RSBKREQUEST rows of a data target, by request. */
+async function dtpRuns(client: BwClient, name: string, limit: number): Promise<Map<string, Row>> {
   // Only DTP requests appear here; an InfoPackage load has no RSBKREQUEST row.
   let runs = new Map<string, Row>();
   try {
@@ -129,31 +137,32 @@ async function loadHistorySection(
   } catch {
     // Enrichment is optional — the status rows above already carry the essentials.
   }
+  return runs;
+}
 
-  for (const r of requests) {
-    const status = REQUEST_STATUS[r.STATUS] ?? `unknown (${r.STATUS})`;
-    const mode = REQUEST_UPDATE_MODES[r.UPDMODE] ?? r.UPDMODE ?? '';
-    const flags = [
-      r.STORNOFLAG === 'X' ? 'CANCELLED' : '',
-      r.ARCHIVFLAG === 'X' ? 'archived' : '',
-    ].filter(Boolean);
-    out.push('');
-    out.push(`  ${r.RNR}${flags.length ? `   [${flags.join(', ')}]` : ''}`);
-    out.push(`      Status:   ${status}  [${r.STATUS}]`);
-    out.push(`      Mode:     ${mode}${r.UPDMODE ? ` (${r.UPDMODE})` : ''}`);
-    const run = runs.get(r.RNR);
-    const started = formatStamp(r.DATUM_ANF, r.ZEIT_ANF);
-    const by = run?.UNAME ? `  by ${run.UNAME}` : '';
-    const took = run ? durationSeconds(run.TSTMP_START, run.TSTMP_FINISH) : '';
-    out.push(`      Started:  ${started}${by}${took ? `  (${took})` : ''}`);
-    out.push(`      Records:  ${r.ANZ_RECS ?? '?'} transferred / ${r.INSERT_RECS ?? '?'} added`);
-    if (r.SOURCE_DTA) {
-      // A DataSource source is stored as name plus logical system, padded apart; and the
-      // status table spells that type DTASRC where every other table says RSDS.
-      const src = r.SOURCE_DTA.replace(/\s+/g, ' ').trim();
-      const srcType = r.SOURCE_DTA_TYPE === 'DTASRC' ? 'RSDS' : r.SOURCE_DTA_TYPE || '';
-      out.push(`      Source:   ${srcType} ${src}`.trimEnd());
-    }
+function historyRequestLines(r: Row, run: Row | undefined): string[] {
+  const out: string[] = [];
+  const status = REQUEST_STATUS[r.STATUS] ?? `unknown (${r.STATUS})`;
+  const mode = REQUEST_UPDATE_MODES[r.UPDMODE] ?? r.UPDMODE ?? '';
+  const flags = [
+    r.STORNOFLAG === 'X' ? 'CANCELLED' : '',
+    r.ARCHIVFLAG === 'X' ? 'archived' : '',
+  ].filter(Boolean);
+  out.push('');
+  out.push(`  ${r.RNR}${flags.length ? `   [${flags.join(', ')}]` : ''}`);
+  out.push(`      Status:   ${status}  [${r.STATUS}]`);
+  out.push(`      Mode:     ${mode}${r.UPDMODE ? ` (${r.UPDMODE})` : ''}`);
+  const started = formatStamp(r.DATUM_ANF, r.ZEIT_ANF);
+  const by = run?.UNAME ? `  by ${run.UNAME}` : '';
+  const took = run ? durationSeconds(run.TSTMP_START, run.TSTMP_FINISH) : '';
+  out.push(`      Started:  ${started}${by}${took ? `  (${took})` : ''}`);
+  out.push(`      Records:  ${r.ANZ_RECS ?? '?'} transferred / ${r.INSERT_RECS ?? '?'} added`);
+  if (r.SOURCE_DTA) {
+    // A DataSource source is stored as name plus logical system, padded apart; and the
+    // status table spells that type DTASRC where every other table says RSDS.
+    const src = r.SOURCE_DTA.replace(/\s+/g, ' ').trim();
+    const srcType = r.SOURCE_DTA_TYPE === 'DTASRC' ? 'RSDS' : r.SOURCE_DTA_TYPE || '';
+    out.push(`      Source:   ${srcType} ${src}`.trimEnd());
   }
   return out;
 }
@@ -238,6 +247,50 @@ async function readTransformation(client: BwClient, tranId: string): Promise<str
     queryTable(client, `SELECT ruleid, stepid, kind, codeid FROM rstransteprout WHERE ${scope}`, 100),
   ]);
 
+  const codeOf = await readCodeSources(client, header, routines);
+
+  /**
+   * Fields belonging to one rule, by side: PARAMTYPE 0 is inbound, 1 is outbound.
+   * RSTRANSTEPMAP would give the same answer via segment/position pairs, but only for
+   * rules whose ports it records — a start routine, for instance, lists its 14 inbound
+   * fields here and nothing there.
+   */
+  const fieldsOf = (ruleId: string, paramType: string): string[] =>
+    fields
+      .filter((f) => f.RULEID === ruleId && f.PARAMTYPE === paramType && f.FIELDNM)
+      .sort((a, b) => Number(a.RULEPOSIT) - Number(b.RULEPOSIT))
+      .map((f) => toDisplayName(f.FIELDNM));
+
+  const out: string[] = [];
+  out.push(`Transformation: ${header.TRANID}`);
+  out.push(`Source: metadata tables (read-only — this system publishes no REST resource for TRFN)`);
+  out.push(`Status: ${header.OBJSTAT === 'ACT' ? 'active' : header.OBJSTAT || '?'}`);
+  const text = texts.find((t) => t.TXTLG)?.TXTLG;
+  if (text) out.push(`Description: ${text}`);
+  out.push(`ABAP Program: ${header.TRANPROG || '(none)'}`);
+  out.push(`Source: ${header.SOURCETYPE} ${header.SOURCENAME}`);
+  out.push(`Target: ${header.TARGETTYPE} ${header.TARGETNAME}`);
+  if (header.IS_SHADOW === 'X') out.push('NOTE: this is a shadow transformation.');
+
+  out.push(...routineLines(header, routines, codeOf));
+
+  // ── Field mappings ──
+  const mappings = fieldMappingLines(rules, steps, constants, fieldsOf);
+  out.push(...mappings.lines);
+
+  const allTargets = await targetFieldNames(client, header.TARGETTYPE, header.TARGETNAME);
+  const notUpdated = allTargets.map(toDisplayName).filter((f) => !mappings.mappedTargets.has(f));
+  for (const field of notUpdated) {
+    out.push(`  [NOUPDATE]  (none)  →  ${field}`);
+  }
+
+  out.push(...fieldListLines(fields, notUpdated));
+
+  return out.join('\n');
+}
+
+/** ABAP source of every code ID the transformation refers to, by code ID. */
+async function readCodeSources(client: BwClient, header: Row, routines: Row[]): Promise<Map<string, string>> {
   // RSTRAN carries the code IDs of the start/end/expert routines directly. Relying on those
   // rather than on RSTRANSTEPROUT.KIND matters: the KIND values differ between releases.
   const codeIds = [
@@ -264,31 +317,11 @@ async function readTransformation(client: BwClient, tranId: string): Promise<str
       ).then((lines) => [codeId, lines.map((l) => l.LINE).join('\n')] as const),
     ),
   );
-  const codeOf = new Map(sources);
+  return new Map(sources);
+}
 
-  /**
-   * Fields belonging to one rule, by side: PARAMTYPE 0 is inbound, 1 is outbound.
-   * RSTRANSTEPMAP would give the same answer via segment/position pairs, but only for
-   * rules whose ports it records — a start routine, for instance, lists its 14 inbound
-   * fields here and nothing there.
-   */
-  const fieldsOf = (ruleId: string, paramType: string): string[] =>
-    fields
-      .filter((f) => f.RULEID === ruleId && f.PARAMTYPE === paramType && f.FIELDNM)
-      .sort((a, b) => Number(a.RULEPOSIT) - Number(b.RULEPOSIT))
-      .map((f) => toDisplayName(f.FIELDNM));
-
+function routineLines(header: Row, routines: Row[], codeOf: Map<string, string>): string[] {
   const out: string[] = [];
-  out.push(`Transformation: ${header.TRANID}`);
-  out.push(`Source: metadata tables (read-only — this system publishes no REST resource for TRFN)`);
-  out.push(`Status: ${header.OBJSTAT === 'ACT' ? 'active' : header.OBJSTAT || '?'}`);
-  const text = texts.find((t) => t.TXTLG)?.TXTLG;
-  if (text) out.push(`Description: ${text}`);
-  out.push(`ABAP Program: ${header.TRANPROG || '(none)'}`);
-  out.push(`Source: ${header.SOURCETYPE} ${header.SOURCENAME}`);
-  out.push(`Target: ${header.TARGETTYPE} ${header.TARGETNAME}`);
-  if (header.IS_SHADOW === 'X') out.push('NOTE: this is a shadow transformation.');
-
   // ── Routines ──
   out.push('');
   out.push('── Routines ──');
@@ -330,8 +363,16 @@ async function readTransformation(client: BwClient, tranId: string): Promise<str
     out.push(`  ${r.KIND || 'routine'} (rule ${r.RULEID}, step ${r.STEPID}, code id ${r.CODEID}):`);
     out.push(indent(code));
   }
+  return out;
+}
 
-  // ── Field mappings ──
+function fieldMappingLines(
+  rules: Row[],
+  steps: Row[],
+  constants: Row[],
+  fieldsOf: (ruleId: string, paramType: string) => string[],
+): { lines: string[]; mappedTargets: Set<string> } {
+  const out: string[] = [];
   out.push('');
   out.push('── Field Mappings ──');
   const stepTypeOf = new Map(steps.map((s) => [s.RULEID, s.STEPTYPE]));
@@ -351,21 +392,14 @@ async function readTransformation(client: BwClient, tranId: string): Promise<str
         `${targets.length ? targets.join(', ') : '(none)'}${aggr ? `  {AGGREGATION: ${aggr}}` : ''}`,
     );
   }
+  return { lines: out, mappedTargets };
+}
 
-  const allTargets = await targetFieldNames(client, header.TARGETTYPE, header.TARGETNAME);
-  const notUpdated = allTargets.map(toDisplayName).filter((f) => !mappedTargets.has(f));
-  for (const field of notUpdated) {
-    out.push(`  [NOUPDATE]  (none)  →  ${field}`);
-  }
-
-  // ── Field lists ──
+// ── Field lists ──
+function fieldListLines(fields: Row[], notUpdated: string[]): string[] {
+  const out: string[] = [];
   for (const [label, paramType] of [['Source Fields', '0'], ['Target Fields', '1']] as const) {
-    const seen = new Map<string, Row>();
-    for (const f of fields) {
-      if (f.PARAMTYPE !== paramType || !f.FIELDNM) continue;
-      if (!seen.has(f.FIELDNM)) seen.set(f.FIELDNM, f);
-    }
-    const all = [...seen.values()];
+    const all = distinctFields(fields, paramType);
     const keys = all.filter((f) => f.KEYFLAG === 'X').map((f) => toDisplayName(f.FIELDNM));
     const values = all.filter((f) => f.KEYFLAG !== 'X').map((f) => toDisplayName(f.FIELDNM));
     const extra = paramType === '1' ? notUpdated : [];
@@ -375,8 +409,17 @@ async function readTransformation(client: BwClient, tranId: string): Promise<str
     if (values.length) out.push(`  Value fields (${values.length}): ${values.join(', ')}`);
     if (extra.length) out.push(`  Not updated (${extra.length}): ${extra.join(', ')}`);
   }
+  return out;
+}
 
-  return out.join('\n');
+/** The fields of one side, each name once, in the order first seen. */
+function distinctFields(fields: Row[], paramType: string): Row[] {
+  const seen = new Map<string, Row>();
+  for (const f of fields) {
+    if (f.PARAMTYPE !== paramType || !f.FIELDNM) continue;
+    if (!seen.has(f.FIELDNM)) seen.set(f.FIELDNM, f);
+  }
+  return [...seen.values()];
 }
 
 function indent(code: string): string {
@@ -536,12 +579,7 @@ function renderDtpFilter(f: DtpFilter): string[] {
     out.push(`  ${s.field.padEnd(22)} ${s.sign} ${s.option} ${range}`);
   }
   for (const d of f.dynamic) {
-    const by = d.sel_routine
-      ? `routine "${d.sel_routine}"`
-      : d.bex_variable
-        ? `BEx variable ${d.bex_variable}`
-        : `selection type ${d.sel_type}`;
-    out.push(`  ${d.field.padEnd(22)} filled at run time by ${by}`);
+    out.push(`  ${d.field.padEnd(22)} filled at run time by ${dynamicSource(d)}`);
   }
 
   for (const r of f.routines) {
@@ -559,6 +597,13 @@ function renderDtpFilter(f: DtpFilter): string[] {
   out.push(`Filter source: helper endpoint ${HELPER_PATH} (the metadata tables cannot answer this)`);
 
   return out;
+}
+
+/** What fills a dynamic filter field: its routine, its BEx variable, or its selection type. */
+function dynamicSource(d: DtpFilter['dynamic'][number]): string {
+  if (d.sel_routine) return `routine "${d.sel_routine}"`;
+  if (d.bex_variable) return `BEx variable ${d.bex_variable}`;
+  return `selection type ${d.sel_type}`;
 }
 
 // ── Classic DSO (ODSO) ──────────────────────────────────────────────────────
@@ -899,36 +944,9 @@ async function readCube(client: BwClient, cubeName: string): Promise<string> {
   if (head.FUNCNAME) out.push(`Function module: ${head.FUNCNAME}`);
 
   if (isMulti) {
-    const parts = await queryTable(
-      client,
-      `SELECT posit, partcube FROM rsdcubemulti WHERE ${scope} ORDER BY posit ASCENDING`,
-      200,
-    );
-    const partTypes = await providerTypes(client, parts.map((p) => p.PARTCUBE));
-    out.push('');
-    out.push(`── Part Providers (${parts.length}) ──`);
-    for (const p of parts) {
-      const type = partTypes.get(p.PARTCUBE);
-      out.push(`  ${String(Number(p.POSIT)).padStart(3)}  ${type ?? '????'}  ${p.PARTCUBE}${type ? '' : '   (type not resolved)'}`);
-    }
-    out.push('  Pass the type with the name to bw_xref or bw_read_metadata_tables to follow a part.');
+    out.push(...(await partProviderLines(client, scope)));
   } else {
-    // Dimensions only exist on cubes that physically store data.
-    const byDimension = new Map<string, string[]>();
-    for (const f of dimFields) {
-      if (!byDimension.has(f.DIMENSION)) byDimension.set(f.DIMENSION, []);
-      byDimension.get(f.DIMENSION)!.push(toDisplayName(f.IOBJNM));
-    }
-    out.push('');
-    out.push(`── Dimensions (${dimensions.length}) ──`);
-    for (const d of dimensions) {
-      const flags = [d.HIGHCARD === 'X' ? 'high cardinality' : '', d.LINITFL === 'X' ? 'line item' : '']
-        .filter(Boolean)
-        .join(', ');
-      out.push(`  ${d.DIMENSION}${d.TABLNM ? `  (${d.TABLNM})` : ''}${flags ? `  [${flags}]` : ''}`);
-      const members = byDimension.get(d.DIMENSION) ?? [];
-      if (members.length) out.push(`      ${members.join(', ')}`);
-    }
+    out.push(...dimensionLines(dimensions, dimFields));
   }
 
   // Characteristics and key figures apart: in a cube the key figures are otherwise only
@@ -936,19 +954,7 @@ async function readCube(client: BwClient, cubeName: string): Promise<string> {
   const cubeDetails = await infoObjectDetails(client, fields.map((f) => f.IOBJNM));
   const isKeyFigure = (n: string) => cubeDetails.get(n)?.kind === 'KYF';
 
-  // A MultiProvider identifies each of its InfoObjects in some of its parts, not necessarily
-  // all — that is what separates, say, an actuals part from a plan part.
-  const sourcesOf = new Map<string, string[]>();
-  if (isMulti) {
-    for (const r of await queryTable(
-      client,
-      `SELECT iobjnm, partcube, partiobj FROM rsdicmultiiobj WHERE ${scope}`,
-      5000,
-    )) {
-      const via = r.PARTIOBJ && r.PARTIOBJ !== r.IOBJNM ? `${r.PARTCUBE}.${toDisplayName(r.PARTIOBJ)}` : r.PARTCUBE;
-      sourcesOf.set(r.IOBJNM, [...(sourcesOf.get(r.IOBJNM) ?? []), via]);
-    }
-  }
+  const sourcesOf = isMulti ? await multiSources(client, scope) : new Map<string, string[]>();
   const fromColumn = (n: string) => {
     if (!isMulti) return '';
     const from = sourcesOf.get(n);
@@ -971,6 +977,62 @@ async function readCube(client: BwClient, cubeName: string): Promise<string> {
   // A MultiProvider holds no data of its own — its parts do, and each is readable here.
   if (head.CUBETYPE !== 'M') out.push(...(await loadHistorySection(client, cubeName)));
   return out.join('\n');
+}
+
+async function partProviderLines(client: BwClient, scope: string): Promise<string[]> {
+  const out: string[] = [];
+  const parts = await queryTable(
+    client,
+    `SELECT posit, partcube FROM rsdcubemulti WHERE ${scope} ORDER BY posit ASCENDING`,
+    200,
+  );
+  const partTypes = await providerTypes(client, parts.map((p) => p.PARTCUBE));
+  out.push('');
+  out.push(`── Part Providers (${parts.length}) ──`);
+  for (const p of parts) {
+    const type = partTypes.get(p.PARTCUBE);
+    out.push(`  ${String(Number(p.POSIT)).padStart(3)}  ${type ?? '????'}  ${p.PARTCUBE}${type ? '' : '   (type not resolved)'}`);
+  }
+  out.push('  Pass the type with the name to bw_xref or bw_read_metadata_tables to follow a part.');
+  return out;
+}
+
+function dimensionLines(dimensions: Row[], dimFields: Row[]): string[] {
+  const out: string[] = [];
+  // Dimensions only exist on cubes that physically store data.
+  const byDimension = new Map<string, string[]>();
+  for (const f of dimFields) {
+    if (!byDimension.has(f.DIMENSION)) byDimension.set(f.DIMENSION, []);
+    byDimension.get(f.DIMENSION)!.push(toDisplayName(f.IOBJNM));
+  }
+  out.push('');
+  out.push(`── Dimensions (${dimensions.length}) ──`);
+  for (const d of dimensions) {
+    const flags = [d.HIGHCARD === 'X' ? 'high cardinality' : '', d.LINITFL === 'X' ? 'line item' : '']
+      .filter(Boolean)
+      .join(', ');
+    out.push(`  ${d.DIMENSION}${d.TABLNM ? `  (${d.TABLNM})` : ''}${flags ? `  [${flags}]` : ''}`);
+    const members = byDimension.get(d.DIMENSION) ?? [];
+    if (members.length) out.push(`      ${members.join(', ')}`);
+  }
+  return out;
+}
+
+/**
+ * A MultiProvider identifies each of its InfoObjects in some of its parts, not necessarily
+ * all — that is what separates, say, an actuals part from a plan part.
+ */
+async function multiSources(client: BwClient, scope: string): Promise<Map<string, string[]>> {
+  const sourcesOf = new Map<string, string[]>();
+  for (const r of await queryTable(
+    client,
+    `SELECT iobjnm, partcube, partiobj FROM rsdicmultiiobj WHERE ${scope}`,
+    5000,
+  )) {
+    const via = r.PARTIOBJ && r.PARTIOBJ !== r.IOBJNM ? `${r.PARTCUBE}.${toDisplayName(r.PARTIOBJ)}` : r.PARTCUBE;
+    sourcesOf.set(r.IOBJNM, [...(sourcesOf.get(r.IOBJNM) ?? []), via]);
+  }
+  return sourcesOf;
 }
 
 // ── Process chain (RSPC) ────────────────────────────────────────────────────
@@ -1007,8 +1069,18 @@ export interface ChainTopology {
  * runs in, which is the whole point of computing this.
  */
 export function buildChainTopology(rows: Row[]): ChainTopology {
+  const { steps, producer } = collectChainSteps(rows);
+  const { predecessors, successors } = linkChainSteps(steps, producer);
+  const ordered = orderChainSteps(steps, predecessors, successors);
+  return { steps, predecessors, ordered };
+}
+
+type ChainLink = { key: string; condition: string };
+
+/** Steps by TYPE|VARIANTE, and the step that raises each event with the condition it raises it on. */
+function collectChainSteps(rows: Row[]): { steps: Map<string, ChainStep>; producer: Map<string, ChainLink> } {
   const steps = new Map<string, ChainStep>();
-  const producer = new Map<string, { key: string; condition: string }>();
+  const producer = new Map<string, ChainLink>();
   for (const r of rows) {
     const key = `${r.TYPE}|${r.VARIANTE}`;
     const step = steps.get(key) ?? { type: r.TYPE, variante: r.VARIANTE, rows: [] };
@@ -1027,11 +1099,17 @@ export function buildChainTopology(rows: Row[]): ChainTopology {
       producer.set(eventKey(r.EVENT_RED, r.EVENTP_RED), { key, condition: 'on error' });
     }
   }
+  return { steps, producer };
+}
 
-  const predecessors = new Map<string, { key: string; condition: string }[]>();
+function linkChainSteps(
+  steps: Map<string, ChainStep>,
+  producer: Map<string, ChainLink>,
+): { predecessors: Map<string, ChainLink[]>; successors: Map<string, string[]> } {
+  const predecessors = new Map<string, ChainLink[]>();
   const successors = new Map<string, string[]>();
   for (const [key, step] of steps) {
-    const preds: { key: string; condition: string }[] = [];
+    const preds: ChainLink[] = [];
     for (const r of step.rows) {
       if (!r.EVENTP_START) continue;
       const from = producer.get(eventKey(r.EVENT_START, r.EVENTP_START));
@@ -1041,7 +1119,14 @@ export function buildChainTopology(rows: Row[]): ChainTopology {
     }
     predecessors.set(key, preds);
   }
+  return { predecessors, successors };
+}
 
+function orderChainSteps(
+  steps: Map<string, ChainStep>,
+  predecessors: Map<string, ChainLink[]>,
+  successors: Map<string, string[]>,
+): string[] {
   // Breadth-first from the steps nothing feeds, holding a step back while any predecessor is
   // still unplaced so a collector lands after the branches it joins. The queue guard stops the
   // hold from looping forever on a cycle.
@@ -1066,8 +1151,7 @@ export function buildChainTopology(rows: Row[]): ChainTopology {
   }
   // Anything the walk never reached still belongs in the output.
   for (const key of steps.keys()) if (!placed.has(key)) ordered.push(key);
-
-  return { steps, predecessors, ordered };
+  return ordered;
 }
 
 /**
@@ -1119,6 +1203,50 @@ async function readProcessChain(client: BwClient, chainName: string): Promise<st
 
   const { steps, predecessors, ordered } = buildChainTopology(rows);
 
+  const { params, variantTexts } = await readVariants(client, steps);
+
+  // ── Render ───────────────────────────────────────────────────────────────
+  const out: string[] = [];
+  out.push(`Process Chain: ${head?.CHAIN_ID ?? chainName.toUpperCase()}`);
+  out.push('Source: metadata tables (read-only — this system publishes no REST resource for RSPC)');
+  const text = texts.find((t) => t.TXTLG)?.TXTLG;
+  if (text) out.push(`Description: ${text}`);
+  if (head) {
+    out.push(`Status:      ${head.ACTIVFL === 'X' ? 'active' : 'inactive'}${head.OBJSTAT ? ` (${head.OBJSTAT})` : ''}`);
+    if (head.BATCHUSER) out.push(`Batch user:  ${head.BATCHUSER}`);
+    if (head.KEEP_LOGS) out.push(`Keep logs:   ${head.KEEP_LOGS} days`);
+  }
+
+  out.push('');
+  out.push(`── Steps (${steps.size}, in execution order) ──`);
+  const label = (key: string) => {
+    const st = steps.get(key);
+    return st ? `${st.type} ${st.variante}` : key;
+  };
+  for (const key of ordered) {
+    out.push(...chainStepLines(steps.get(key) as ChainStep, variantTexts.get(key), predecessors.get(key) ?? [], params.get(key) ?? [], label));
+  }
+
+  const unreachable = ordered.filter(
+    (k) => (predecessors.get(k) ?? []).length === 0 && steps.get(k)?.type !== 'TRIGGER',
+  );
+  if (unreachable.length > 0) {
+    out.push('');
+    out.push(
+      `NOTE: ${unreachable.length} step(s) have no predecessor and are not the TRIGGER — ` +
+      `they are unreachable from the start unless another chain raises their start event: ` +
+      `${unreachable.map(label).join(', ')}.`,
+    );
+  }
+
+  return out.join('\n');
+}
+
+/** Variant parameters and descriptions of the chain's steps, by TYPE|VARIANTE. */
+async function readVariants(
+  client: BwClient,
+  steps: Map<string, ChainStep>,
+): Promise<{ params: Map<string, Row[]>; variantTexts: Map<string, string> }> {
   // ── Variant parameters and descriptions, in batches the statement can carry ──
   const variantNames = [...new Set([...steps.values()].map((s) => s.variante))].filter(Boolean);
   const params = new Map<string, Row[]>();
@@ -1150,56 +1278,30 @@ async function readProcessChain(client: BwClient, chainName: string): Promise<st
       // Parameters are detail — the step list above stands without them.
     }
   }
+  return { params, variantTexts };
+}
 
-  // ── Render ───────────────────────────────────────────────────────────────
+function chainStepLines(
+  step: ChainStep,
+  desc: string | undefined,
+  preds: ChainLink[],
+  stepParams: Row[],
+  label: (key: string) => string,
+): string[] {
   const out: string[] = [];
-  out.push(`Process Chain: ${head?.CHAIN_ID ?? chainName.toUpperCase()}`);
-  out.push('Source: metadata tables (read-only — this system publishes no REST resource for RSPC)');
-  const text = texts.find((t) => t.TXTLG)?.TXTLG;
-  if (text) out.push(`Description: ${text}`);
-  if (head) {
-    out.push(`Status:      ${head.ACTIVFL === 'X' ? 'active' : 'inactive'}${head.OBJSTAT ? ` (${head.OBJSTAT})` : ''}`);
-    if (head.BATCHUSER) out.push(`Batch user:  ${head.BATCHUSER}`);
-    if (head.KEEP_LOGS) out.push(`Keep logs:   ${head.KEEP_LOGS} days`);
-  }
-
   out.push('');
-  out.push(`── Steps (${steps.size}, in execution order) ──`);
-  const label = (key: string) => {
-    const st = steps.get(key);
-    return st ? `${st.type} ${st.variante}` : key;
-  };
-  for (const key of ordered) {
-    const step = steps.get(key) as ChainStep;
-    const desc = variantTexts.get(key);
-    out.push('');
-    out.push(`  ${step.type}  ${step.variante}${desc ? `  — ${desc}` : ''}`);
-    const preds = predecessors.get(key) ?? [];
-    if (preds.length === 0) {
-      out.push('      Runs:     at the start of the chain');
-    } else {
-      for (const p of preds) out.push(`      After:    ${label(p.key)}  (${p.condition})`);
-    }
-    const values = (params.get(key) ?? []).filter((r) => r.LOW || r.HIGH);
-    if (values.length > 0) {
-      const rendered = values.map((r) => `${r.FNAM} = ${renderVariantValue(r)}`).join(', ');
-      out.push(`      Variant:  ${rendered}`);
-    }
+  out.push(`  ${step.type}  ${step.variante}${desc ? `  — ${desc}` : ''}`);
+  if (preds.length === 0) {
+    out.push('      Runs:     at the start of the chain');
+  } else {
+    for (const p of preds) out.push(`      After:    ${label(p.key)}  (${p.condition})`);
   }
-
-  const unreachable = ordered.filter(
-    (k) => (predecessors.get(k) ?? []).length === 0 && steps.get(k)?.type !== 'TRIGGER',
-  );
-  if (unreachable.length > 0) {
-    out.push('');
-    out.push(
-      `NOTE: ${unreachable.length} step(s) have no predecessor and are not the TRIGGER — ` +
-      `they are unreachable from the start unless another chain raises their start event: ` +
-      `${unreachable.map(label).join(', ')}.`,
-    );
+  const values = stepParams.filter((r) => r.LOW || r.HIGH);
+  if (values.length > 0) {
+    const rendered = values.map((r) => `${r.FNAM} = ${renderVariantValue(r)}`).join(', ');
+    out.push(`      Variant:  ${rendered}`);
   }
-
-  return out.join('\n');
+  return out;
 }
 
 // ── Dispatcher ──────────────────────────────────────────────────────────────

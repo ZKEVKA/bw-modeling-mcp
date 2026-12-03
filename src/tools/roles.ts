@@ -52,61 +52,22 @@ function parseNodes(xml: string): RoleNode[] {
     const nodeStart = xml.indexOf('<node', pos);
     if (nodeStart === -1) break;
 
-    const tagEnd = xml.indexOf('>', nodeStart);
-    if (tagEnd === -1) break;
+    const tag = readNodeTag(xml, nodeStart);
+    if (!tag) break;
 
-    const tagInner = xml.substring(nodeStart + 5, tagEnd);
-    const isSelfClosing = tagInner.trimEnd().endsWith('/');
-    const attrStr = isSelfClosing ? tagInner.trimEnd().slice(0, -1) : tagInner;
-    const attrs = parseAttrs(attrStr);
+    const node = roleNodeOf(tag.attrs);
 
-    const node: RoleNode = {
-      nodeid: attrs['nodeid'] ?? '',
-      role: attrs['role'] ?? '',
-      name: attrs['name'] ?? '',
-      type: (attrs['type'] as 'FOLDER' | 'ROLE') ?? 'FOLDER',
-      txt: attrs['txt'] ?? '',
-      children: [],
-    };
-    if (attrs['attribKey'] !== undefined) node.attribKey = attrs['attribKey'];
-    if (attrs['attribTxt'] !== undefined) node.attribTxt = attrs['attribTxt'];
-
-    if (isSelfClosing) {
-      pos = tagEnd + 1;
+    if (tag.isSelfClosing) {
+      pos = tag.tagEnd + 1;
     } else {
       // Find the matching </node> tracking nesting depth
-      let depth = 1;
-      let searchPos = tagEnd + 1;
-      let closingPos = -1;
-
-      while (depth > 0 && searchPos < xml.length) {
-        const nextOpen = xml.indexOf('<node', searchPos);
-        const nextClose = xml.indexOf('</node>', searchPos);
-
-        if (nextClose === -1) break;
-
-        if (nextOpen !== -1 && nextOpen < nextClose) {
-          const innerTagEnd = xml.indexOf('>', nextOpen);
-          const innerTagInner = xml.substring(nextOpen + 5, innerTagEnd);
-          if (!innerTagInner.trimEnd().endsWith('/')) {
-            depth++;
-          }
-          searchPos = innerTagEnd + 1;
-        } else {
-          depth--;
-          if (depth === 0) {
-            closingPos = nextClose;
-          }
-          searchPos = nextClose + 7; // '</node>'.length === 7
-        }
-      }
-
+      const closingPos = findClosingNode(xml, tag.tagEnd + 1);
       if (closingPos !== -1) {
-        const childXml = xml.substring(tagEnd + 1, closingPos);
+        const childXml = xml.substring(tag.tagEnd + 1, closingPos);
         node.children = parseNodes(childXml);
         pos = closingPos + 7;
       } else {
-        pos = tagEnd + 1;
+        pos = tag.tagEnd + 1;
       }
     }
 
@@ -114,6 +75,67 @@ function parseNodes(xml: string): RoleNode[] {
   }
 
   return nodes;
+}
+
+/** The opening `<node` tag at `nodeStart`: where it ends, whether it closes itself, its attributes. */
+function readNodeTag(
+  xml: string,
+  nodeStart: number,
+): { tagEnd: number; isSelfClosing: boolean; attrs: Record<string, string> } | null {
+  const tagEnd = xml.indexOf('>', nodeStart);
+  if (tagEnd === -1) return null;
+
+  const tagInner = xml.substring(nodeStart + 5, tagEnd);
+  const isSelfClosing = tagInner.trimEnd().endsWith('/');
+  const attrStr = isSelfClosing ? tagInner.trimEnd().slice(0, -1) : tagInner;
+  return { tagEnd, isSelfClosing, attrs: parseAttrs(attrStr) };
+}
+
+function roleNodeOf(attrs: Record<string, string>): RoleNode {
+  const node: RoleNode = {
+    nodeid: attrs['nodeid'] ?? '',
+    role: attrs['role'] ?? '',
+    name: attrs['name'] ?? '',
+    type: (attrs['type'] as 'FOLDER' | 'ROLE') ?? 'FOLDER',
+    txt: attrs['txt'] ?? '',
+    children: [],
+  };
+  if (attrs['attribKey'] !== undefined) node.attribKey = attrs['attribKey'];
+  if (attrs['attribTxt'] !== undefined) node.attribTxt = attrs['attribTxt'];
+  return node;
+}
+
+/**
+ * Position of the `</node>` that closes a node whose opening tag ends just before `start`,
+ * tracking the nesting depth; -1 when it is never closed.
+ */
+function findClosingNode(xml: string, start: number): number {
+  let depth = 1;
+  let searchPos = start;
+
+  while (depth > 0 && searchPos < xml.length) {
+    const nextOpen = xml.indexOf('<node', searchPos);
+    const nextClose = xml.indexOf('</node>', searchPos);
+
+    if (nextClose === -1) break;
+
+    if (nextOpen !== -1 && nextOpen < nextClose) {
+      const innerTagEnd = xml.indexOf('>', nextOpen);
+      const innerTagInner = xml.substring(nextOpen + 5, innerTagEnd);
+      if (!innerTagInner.trimEnd().endsWith('/')) {
+        depth++;
+      }
+      searchPos = innerTagEnd + 1;
+    } else {
+      depth--;
+      if (depth === 0) {
+        return nextClose;
+      }
+      searchPos = nextClose + 7; // '</node>'.length === 7
+    }
+  }
+
+  return -1;
 }
 
 // ── Rendering ─────────────────────────────────────────────────────────────────
@@ -337,62 +359,43 @@ function parseLeaves(xml: string): LeafNode[] {
 
 function parseRolesWithLeaves(xml: string): RoleWithLeaves[] {
   const result: RoleWithLeaves[] = [];
-
-  function walk(content: string): void {
-    let pos = 0;
-    while (pos < content.length) {
-      const nodeStart = content.indexOf('<node', pos);
-      if (nodeStart === -1) break;
-
-      const tagEnd = content.indexOf('>', nodeStart);
-      if (tagEnd === -1) break;
-
-      const tagInner = content.substring(nodeStart + 5, tagEnd);
-      const isSelfClosing = tagInner.trimEnd().endsWith('/');
-      const attrStr = isSelfClosing ? tagInner.trimEnd().slice(0, -1) : tagInner;
-      const attrs = parseAttrs(attrStr);
-
-      if (isSelfClosing) {
-        pos = tagEnd + 1;
-        continue;
-      }
-
-      let depth = 1;
-      let searchPos = tagEnd + 1;
-      let closingPos = -1;
-      while (depth > 0 && searchPos < content.length) {
-        const nextOpen = content.indexOf('<node', searchPos);
-        const nextClose = content.indexOf('</node>', searchPos);
-        if (nextClose === -1) break;
-        if (nextOpen !== -1 && nextOpen < nextClose) {
-          const innerTagEnd = content.indexOf('>', nextOpen);
-          const innerTagInner = content.substring(nextOpen + 5, innerTagEnd);
-          if (!innerTagInner.trimEnd().endsWith('/')) depth++;
-          searchPos = innerTagEnd + 1;
-        } else {
-          depth--;
-          if (depth === 0) closingPos = nextClose;
-          searchPos = nextClose + 7;
-        }
-      }
-
-      const childContent = closingPos !== -1 ? content.substring(tagEnd + 1, closingPos) : '';
-
-      if (attrs['type'] === 'ROLE') {
-        const leaves = parseLeaves(childContent);
-        if (leaves.length > 0) {
-          result.push({ roleName: attrs['name'] ?? '', roleTxt: attrs['txt'] ?? '', leaves });
-        }
-      } else {
-        walk(childContent);
-      }
-
-      pos = closingPos !== -1 ? closingPos + 7 : tagEnd + 1;
-    }
-  }
-
-  walk(xml);
+  walkRoles(xml, result);
   return result;
+}
+
+function walkRoles(content: string, result: RoleWithLeaves[]): void {
+  let pos = 0;
+  while (pos < content.length) {
+    const nodeStart = content.indexOf('<node', pos);
+    if (nodeStart === -1) break;
+
+    const tag = readNodeTag(content, nodeStart);
+    if (!tag) break;
+
+    if (tag.isSelfClosing) {
+      pos = tag.tagEnd + 1;
+      continue;
+    }
+
+    const closingPos = findClosingNode(content, tag.tagEnd + 1);
+    const childContent = closingPos !== -1 ? content.substring(tag.tagEnd + 1, closingPos) : '';
+
+    collectRoleLeaves(tag.attrs, childContent, result);
+
+    pos = closingPos !== -1 ? closingPos + 7 : tag.tagEnd + 1;
+  }
+}
+
+/** A role contributes its leaves; anything else is a container to descend into. */
+function collectRoleLeaves(attrs: Record<string, string>, childContent: string, result: RoleWithLeaves[]): void {
+  if (attrs['type'] === 'ROLE') {
+    const leaves = parseLeaves(childContent);
+    if (leaves.length > 0) {
+      result.push({ roleName: attrs['name'] ?? '', roleTxt: attrs['txt'] ?? '', leaves });
+    }
+  } else {
+    walkRoles(childContent, result);
+  }
 }
 
 // ── Exported functions ────────────────────────────────────────────────────────
@@ -490,82 +493,10 @@ export async function bwSetQueryRoles(
   let putBody: string;
 
   if (action === 'add') {
-    const tree = await fetchRolesTree(client);
-
-    if (targetType === 'role') {
-      function findRole(nodes: RoleNode[]): RoleNode | undefined {
-        for (const n of nodes) {
-          if (n.type === 'ROLE' && n.name === targetName) return n;
-          const found = findRole(n.children);
-          if (found) return found;
-        }
-        return undefined;
-      }
-      const roleNode = findRole(tree);
-      if (!roleNode) throw new Error(`Role "${targetName}" not found in role tree.`);
-      putBody = buildAddRoleBody(qName, roleNode);
-
-    } else {
-      if (!parentRoleName) throw new Error('parent_role_name is required when target_type is "folder".');
-
-      function findParentRole(nodes: RoleNode[]): RoleNode | undefined {
-        for (const n of nodes) {
-          if (n.type === 'ROLE' && n.name === parentRoleName) return n;
-          const found = findParentRole(n.children);
-          if (found) return found;
-        }
-        return undefined;
-      }
-      const parentRole = findParentRole(tree);
-      if (!parentRole) throw new Error(`Role "${parentRoleName}" not found in role tree.`);
-
-      function findFolder(nodes: RoleNode[]): RoleNode | undefined {
-        for (const n of nodes) {
-          if (n.type === 'FOLDER' && n.txt === targetName) return n;
-          const found = findFolder(n.children);
-          if (found) return found;
-        }
-        return undefined;
-      }
-      const folderNode = findFolder(parentRole.children);
-      if (!folderNode) throw new Error(`Folder "${targetName}" not found in role "${parentRoleName}".`);
-      putBody = buildAddFolderBody(qName, folderNode);
-    }
-
+    putBody = await addAssignmentBody(client, qName, targetName, targetType, parentRoleName);
   } else {
     // action === 'remove'
-    const { assignments } = await fetchQueryAssignments(client, qName);
-    if (assignments.length === 0) throw new Error(`Query "${qName}" is not published in any role.`);
-
-    if (targetType === 'role') {
-      const a = assignments.find(x => x.roleName === targetName);
-      if (!a) throw new Error(`Query "${qName}" is not published in role "${targetName}".`);
-      putBody = buildDeleteBody(qName, {
-        nodeid: a.roleNodeid,
-        role: a.roleRole,
-        name: a.roleName,
-        type: 'ROLE',
-        txt: a.roleTxt,
-        attribKey: a.attribKey,
-        attribTxt: a.attribTxt,
-        children: [],
-      });
-
-    } else {
-      if (!parentRoleName) throw new Error('parent_role_name is required when target_type is "folder".');
-      const a = assignments.find(x => x.roleName === parentRoleName && x.folder?.txt === targetName);
-      if (!a || !a.folder) throw new Error(`Query "${qName}" is not published in folder "${targetName}" of role "${parentRoleName}".`);
-      putBody = buildDeleteBody(qName, {
-        nodeid: a.folder.nodeid,
-        role: a.folder.role,
-        name: '',
-        type: 'FOLDER',
-        txt: a.folder.txt,
-        attribKey: a.attribKey,
-        attribTxt: a.attribTxt,
-        children: [],
-      });
-    }
+    putBody = await removeAssignmentBody(client, qName, targetName, targetType, parentRoleName);
   }
 
   const csrfToken = await client.getCsrfToken();
@@ -576,6 +507,81 @@ export async function bwSetQueryRoles(
   });
 
   return parsePutResponse(putResponse);
+}
+
+/** The first node, depth first, that satisfies `match`. */
+function findNode(nodes: RoleNode[], match: (n: RoleNode) => boolean): RoleNode | undefined {
+  for (const n of nodes) {
+    if (match(n)) return n;
+    const found = findNode(n.children, match);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+async function addAssignmentBody(
+  client: BwClient,
+  qName: string,
+  targetName: string,
+  targetType: 'role' | 'folder',
+  parentRoleName?: string
+): Promise<string> {
+  const tree = await fetchRolesTree(client);
+
+  if (targetType === 'role') {
+    const roleNode = findNode(tree, (n) => n.type === 'ROLE' && n.name === targetName);
+    if (!roleNode) throw new Error(`Role "${targetName}" not found in role tree.`);
+    return buildAddRoleBody(qName, roleNode);
+  }
+
+  if (!parentRoleName) throw new Error('parent_role_name is required when target_type is "folder".');
+
+  const parentRole = findNode(tree, (n) => n.type === 'ROLE' && n.name === parentRoleName);
+  if (!parentRole) throw new Error(`Role "${parentRoleName}" not found in role tree.`);
+
+  const folderNode = findNode(parentRole.children, (n) => n.type === 'FOLDER' && n.txt === targetName);
+  if (!folderNode) throw new Error(`Folder "${targetName}" not found in role "${parentRoleName}".`);
+  return buildAddFolderBody(qName, folderNode);
+}
+
+async function removeAssignmentBody(
+  client: BwClient,
+  qName: string,
+  targetName: string,
+  targetType: 'role' | 'folder',
+  parentRoleName?: string
+): Promise<string> {
+  const { assignments } = await fetchQueryAssignments(client, qName);
+  if (assignments.length === 0) throw new Error(`Query "${qName}" is not published in any role.`);
+
+  if (targetType === 'role') {
+    const a = assignments.find(x => x.roleName === targetName);
+    if (!a) throw new Error(`Query "${qName}" is not published in role "${targetName}".`);
+    return buildDeleteBody(qName, {
+      nodeid: a.roleNodeid,
+      role: a.roleRole,
+      name: a.roleName,
+      type: 'ROLE',
+      txt: a.roleTxt,
+      attribKey: a.attribKey,
+      attribTxt: a.attribTxt,
+      children: [],
+    });
+  }
+
+  if (!parentRoleName) throw new Error('parent_role_name is required when target_type is "folder".');
+  const a = assignments.find(x => x.roleName === parentRoleName && x.folder?.txt === targetName);
+  if (!a || !a.folder) throw new Error(`Query "${qName}" is not published in folder "${targetName}" of role "${parentRoleName}".`);
+  return buildDeleteBody(qName, {
+    nodeid: a.folder.nodeid,
+    role: a.folder.role,
+    name: '',
+    type: 'FOLDER',
+    txt: a.folder.txt,
+    attribKey: a.attribKey,
+    attribTxt: a.attribTxt,
+    children: [],
+  });
 }
 
 export async function bwGetRoleQueries(
