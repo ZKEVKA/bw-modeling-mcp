@@ -63,16 +63,14 @@ interface AggLevelInfo {
   keyfigures: AggLevelKeyfigure[];
 }
 
-export function parseAggLevelXml(xml: string, status: string): AggLevelInfo {
-  const rootMatch = xml.match(/<Alvl:aggregationLevel([^>]*)>/);
-  if (!rootMatch) {
-    throw new Error('Unexpected XML: <Alvl:aggregationLevel> root element not found.');
-  }
-  const name = attr(rootMatch[1], 'name');
+/** Everything after the last `/` of a reference, or the whole value when it has none. */
+function afterLastSlash(raw: string): string {
+  const lastSlash = raw.lastIndexOf('/');
+  return lastSlash >= 0 ? raw.slice(lastSlash + 1) : raw;
+}
 
-  const descMatch = xml.match(/<endUserTexts\b[^>]*\blabel="([^"]*)"/);
-  const description = decodeXmlEntities(descMatch ? descMatch[1] : '');
-
+/** The body of the one view node of an ALVL document; any other count is refused. */
+function aggLevelViewNodeBody(xml: string): string {
   const viewNodeCount = (xml.match(/<viewNode\b/g) ?? []).length;
   if (viewNodeCount === 0) {
     throw new Error('No <viewNode> element found. Cannot parse this ALVL structure.');
@@ -88,7 +86,136 @@ export function parseAggLevelXml(xml: string, status: string): AggLevelInfo {
   if (!viewNodeBodyMatch) {
     throw new Error('Could not extract <viewNode> body.');
   }
-  const viewNodeBody = viewNodeBodyMatch[1];
+  return viewNodeBodyMatch[1];
+}
+
+/** Dimension name → label. */
+function aggLevelDimensionLabels(xml: string): Map<string, string> {
+  const dimensionMap = new Map<string, string>();
+  const dimRegex = /<dimension\b[^>]*\bname="([^"]*)"[^>]*>([\s\S]*?)<\/dimension>/g;
+  let dm: RegExpExecArray | null;
+  while ((dm = dimRegex.exec(xml)) !== null) {
+    const dimName = dm[1];
+    const dimLabel = dm[2].match(/<descriptions\b[^>]*\blabel="([^"]*)"/)?.[1] ?? dimName;
+    dimensionMap.set(dimName, dimLabel);
+  }
+  return dimensionMap;
+}
+
+/** The type attributes of an element's `<inlineType>`. */
+function aggLevelInlineType(elBody: string): { typeName: string; length?: string; precision?: string; scale?: string } {
+  const inlineMatch = elBody.match(/<inlineType\b([^>]*)\/?>/);
+  const inlineAttrs = inlineMatch?.[1] ?? '';
+  return {
+    typeName: attr(inlineAttrs, 'name'),
+    length: attr(inlineAttrs, 'length') || undefined,
+    precision: attr(inlineAttrs, 'precision') || undefined,
+    scale: attr(inlineAttrs, 'scale') || undefined,
+  };
+}
+
+/** Compounding: strip everything up to and including the last / */
+function aggLevelCompounding(elBody: string): string[] {
+  const compounding: string[] = [];
+  const compRegex = /<compoundInfoObject>([^<]+)<\/compoundInfoObject>/g;
+  let cm: RegExpExecArray | null;
+  while ((cm = compRegex.exec(elBody)) !== null) {
+    compounding.push(afterLastSlash(cm[1].trim()));
+  }
+  return compounding;
+}
+
+function aggLevelUnitCurrency(elBody: string): string | undefined {
+  const unitCurrencyRaw = elBody.match(/<unitCurrencyElement>([^<]+)<\/unitCurrencyElement>/)?.[1] ?? '';
+  if (!unitCurrencyRaw) return undefined;
+  return afterLastSlash(unitCurrencyRaw) || undefined;
+}
+
+/** The attributes characteristics and key figures of an aggregation level share. */
+interface AggLevelElementCommon {
+  elName: string;
+  infoObjectName: string;
+  aggregationBehavior: string;
+  baseInfoObjectName?: string;
+  conversionRoutine?: string;
+  dimensionName: string;
+  dimensionLabel: string;
+  label: string;
+}
+
+function aggLevelElementCommon(elAttrs: string, elBody: string, dimensionMap: Map<string, string>): AggLevelElementCommon {
+  // dimension="#///<DIM>§" → extract DIM
+  const dimensionRaw = attr(elAttrs, 'dimension');
+  const dimMatch = dimensionRaw.match(/#\/\/\/([^§]+)§/);
+  const dimensionName = dimMatch ? dimMatch[1] : '';
+
+  const labelMatch = elBody.match(/<endUserTexts\b[^>]*\blabel="([^"]*)"/);
+  return {
+    elName: attr(elAttrs, 'name'),
+    infoObjectName: attr(elAttrs, 'infoObjectName'),
+    aggregationBehavior: attr(elAttrs, 'aggregationBehavior'),
+    baseInfoObjectName: attr(elAttrs, 'baseInfoObjectName') || undefined,
+    conversionRoutine: attr(elAttrs, 'conversionRoutine') || undefined,
+    dimensionName,
+    dimensionLabel: dimensionMap.get(dimensionName) ?? dimensionName,
+    label: decodeXmlEntities(labelMatch ? labelMatch[1] : ''),
+  };
+}
+
+function aggLevelKeyfigure(c: AggLevelElementCommon, elBody: string): AggLevelKeyfigure {
+  const { typeName, precision, scale } = aggLevelInlineType(elBody);
+  return {
+    name: c.elName,
+    infoObjectName: c.infoObjectName,
+    label: c.label,
+    typeName,
+    precision,
+    scale,
+    conversionRoutine: c.conversionRoutine,
+    baseInfoObjectName: c.baseInfoObjectName,
+    compounding: aggLevelCompounding(elBody),
+    dimensionName: c.dimensionName,
+    dimensionLabel: c.dimensionLabel,
+    aggregationBehavior: c.aggregationBehavior,
+    semantics: elBody.match(/<semantics>([^<]+)<\/semantics>/)?.[1] ?? '',
+    unitCurrencyElement: aggLevelUnitCurrency(elBody),
+    fixedUnit: elBody.match(/<fixedUnit\b[^>]*\bintValue="([^"]*)"/)?.[1] ?? undefined,
+    fixedCurrency: elBody.match(/<fixedCurrency>([^<]+)<\/fixedCurrency>/)?.[1] ?? undefined,
+  };
+}
+
+function aggLevelCharacteristic(c: AggLevelElementCommon, elBody: string): AggLevelCharacteristic {
+  const { typeName, length, precision, scale } = aggLevelInlineType(elBody);
+  const cvpMatch = elBody.match(/<consumptionViewProperties\b([^>]*)/);
+  const objectType = cvpMatch ? (attr(cvpMatch[1], 'objectType') || 'CHA') : 'CHA';
+  return {
+    name: c.elName,
+    infoObjectName: c.infoObjectName,
+    label: c.label,
+    typeName,
+    length,
+    precision,
+    scale,
+    conversionRoutine: c.conversionRoutine,
+    baseInfoObjectName: c.baseInfoObjectName,
+    compounding: aggLevelCompounding(elBody),
+    dimensionName: c.dimensionName,
+    dimensionLabel: c.dimensionLabel,
+    objectType,
+  };
+}
+
+export function parseAggLevelXml(xml: string, status: string): AggLevelInfo {
+  const rootMatch = xml.match(/<Alvl:aggregationLevel([^>]*)>/);
+  if (!rootMatch) {
+    throw new Error('Unexpected XML: <Alvl:aggregationLevel> root element not found.');
+  }
+  const name = attr(rootMatch[1], 'name');
+
+  const descMatch = xml.match(/<endUserTexts\b[^>]*\blabel="([^"]*)"/);
+  const description = decodeXmlEntities(descMatch ? descMatch[1] : '');
+
+  const viewNodeBody = aggLevelViewNodeBody(xml);
 
   const compositeInputMatch = viewNodeBody.match(/<input\b[^>]*xsi:type="Composite:CompositeInput"[^>]*>/);
   if (!compositeInputMatch) {
@@ -102,15 +229,7 @@ export function parseAggLevelXml(xml: string, status: string): AggLevelInfo {
   const tlogoPkg = xml.match(/<adtcore:packageRef\b[^>]*\bname="([^"]*)"/)?.[1] ?? '';
   const infoArea = stripInfoAreaSentinel(xml.match(/<infoArea[^>]*>([^<]+)<\/infoArea>/)?.[1]?.trim() ?? '');
 
-  // Build dimension name → label map
-  const dimensionMap = new Map<string, string>();
-  const dimRegex = /<dimension\b[^>]*\bname="([^"]*)"[^>]*>([\s\S]*?)<\/dimension>/g;
-  let dm: RegExpExecArray | null;
-  while ((dm = dimRegex.exec(xml)) !== null) {
-    const dimName = dm[1];
-    const dimLabel = dm[2].match(/<descriptions\b[^>]*\blabel="([^"]*)"/)?.[1] ?? dimName;
-    dimensionMap.set(dimName, dimLabel);
-  }
+  const dimensionMap = aggLevelDimensionLabels(xml);
 
   const characteristics: AggLevelCharacteristic[] = [];
   const keyfigures: AggLevelKeyfigure[] = [];
@@ -118,100 +237,65 @@ export function parseAggLevelXml(xml: string, status: string): AggLevelInfo {
   const elementRegex = /<element\b([^>]*)>([\s\S]*?)<\/element>/g;
   let em: RegExpExecArray | null;
   while ((em = elementRegex.exec(viewNodeBody)) !== null) {
-    const elAttrs = em[1];
     const elBody = em[2];
-
-    const elName = attr(elAttrs, 'name');
-    const infoObjectName = attr(elAttrs, 'infoObjectName');
-    const aggregationBehavior = attr(elAttrs, 'aggregationBehavior');
-    const baseInfoObjectName = attr(elAttrs, 'baseInfoObjectName') || undefined;
-    const conversionRoutine = attr(elAttrs, 'conversionRoutine') || undefined;
-
-    // dimension="#///<DIM>§" → extract DIM
-    const dimensionRaw = attr(elAttrs, 'dimension');
-    const dimMatch = dimensionRaw.match(/#\/\/\/([^§]+)§/);
-    const dimensionName = dimMatch ? dimMatch[1] : '';
-    const dimensionLabel = dimensionMap.get(dimensionName) ?? dimensionName;
-
-    const labelMatch = elBody.match(/<endUserTexts\b[^>]*\blabel="([^"]*)"/);
-    const label = decodeXmlEntities(labelMatch ? labelMatch[1] : '');
-
-    const inlineMatch = elBody.match(/<inlineType\b([^>]*)\/?>/);
-    const inlineAttrs = inlineMatch?.[1] ?? '';
-    const typeName = attr(inlineAttrs, 'name');
-    const length = attr(inlineAttrs, 'length') || undefined;
-    const precision = attr(inlineAttrs, 'precision') || undefined;
-    const scale = attr(inlineAttrs, 'scale') || undefined;
-
-    // Compounding: strip everything up to and including the last /
-    const compounding: string[] = [];
-    const compRegex = /<compoundInfoObject>([^<]+)<\/compoundInfoObject>/g;
-    let cm: RegExpExecArray | null;
-    while ((cm = compRegex.exec(elBody)) !== null) {
-      const raw = cm[1].trim();
-      const lastSlash = raw.lastIndexOf('/');
-      compounding.push(lastSlash >= 0 ? raw.slice(lastSlash + 1) : raw);
-    }
+    const common = aggLevelElementCommon(em[1], elBody, dimensionMap);
 
     // Decision signal: localProperties xsi:type
     const localPropMatch = elBody.match(/<localProperties\b[^>]*xsi:type="([^"]*)"/);
     const isKeyFigure = localPropMatch
       ? localPropMatch[1].includes('LocalKeyfigureProperties')
-      : aggregationBehavior !== '';
+      : common.aggregationBehavior !== '';
 
-    if (isKeyFigure) {
-      const semantics = elBody.match(/<semantics>([^<]+)<\/semantics>/)?.[1] ?? '';
-
-      const unitCurrencyRaw = elBody.match(/<unitCurrencyElement>([^<]+)<\/unitCurrencyElement>/)?.[1] ?? '';
-      let unitCurrencyElement: string | undefined;
-      if (unitCurrencyRaw) {
-        const lastSlash = unitCurrencyRaw.lastIndexOf('/');
-        unitCurrencyElement = lastSlash >= 0 ? unitCurrencyRaw.slice(lastSlash + 1) : unitCurrencyRaw;
-      }
-      const fixedUnit = elBody.match(/<fixedUnit\b[^>]*\bintValue="([^"]*)"/)?.[1] ?? undefined;
-      const fixedCurrency = elBody.match(/<fixedCurrency>([^<]+)<\/fixedCurrency>/)?.[1] ?? undefined;
-
-      keyfigures.push({
-        name: elName,
-        infoObjectName,
-        label,
-        typeName,
-        precision,
-        scale,
-        conversionRoutine,
-        baseInfoObjectName,
-        compounding,
-        dimensionName,
-        dimensionLabel,
-        aggregationBehavior,
-        semantics,
-        unitCurrencyElement: unitCurrencyElement || undefined,
-        fixedUnit,
-        fixedCurrency,
-      });
-    } else {
-      const cvpMatch = elBody.match(/<consumptionViewProperties\b([^>]*)/);
-      const objectType = cvpMatch ? (attr(cvpMatch[1], 'objectType') || 'CHA') : 'CHA';
-
-      characteristics.push({
-        name: elName,
-        infoObjectName,
-        label,
-        typeName,
-        length,
-        precision,
-        scale,
-        conversionRoutine,
-        baseInfoObjectName,
-        compounding,
-        dimensionName,
-        dimensionLabel,
-        objectType,
-      });
-    }
+    if (isKeyFigure) keyfigures.push(aggLevelKeyfigure(common, elBody));
+    else characteristics.push(aggLevelCharacteristic(common, elBody));
   }
 
   return { name, description, status, infoArea, package: tlogoPkg, infoProvider, characteristics, keyfigures };
+}
+
+/** The line of a characteristic, then its compounding when it has one. */
+function aggLevelCharacteristicLines(c: AggLevelCharacteristic): string[] {
+  let typeInfo = c.typeName;
+  if (c.precision !== undefined && c.scale !== undefined) {
+    typeInfo += `(${c.precision},${c.scale})`;
+  } else if (c.length !== undefined) {
+    typeInfo += `(${c.length})`;
+  }
+  let line = `  ${c.name}  ${typeInfo}`;
+  if (c.label) line += `  "${c.label}"`;
+  if (c.infoObjectName && c.infoObjectName !== c.name) line += `  [IOBJ: ${c.infoObjectName}]`;
+  if (c.objectType && c.objectType !== 'CHA') line += `  [${c.objectType}]`;
+  if (c.conversionRoutine) line += `  [conv: ${c.conversionRoutine}]`;
+  if (c.baseInfoObjectName) line += `  [base: ${c.baseInfoObjectName}]`;
+  if (c.dimensionLabel) line += `  [dim: ${c.dimensionLabel}]`;
+  return c.compounding.length > 0 ? [line, `    Compounding: ${c.compounding.join(', ')}`] : [line];
+}
+
+function keyfigureUnitInfo(k: AggLevelKeyfigure): string {
+  if (k.unitCurrencyElement) return `  [unit/curr: ${k.unitCurrencyElement}]`;
+  if (k.fixedUnit) return `  [unit: ${k.fixedUnit}]`;
+  if (k.fixedCurrency) return `  [currency: ${k.fixedCurrency}]`;
+  return '';
+}
+
+/** The line of a key figure, then its compounding when it has one. */
+function aggLevelKeyfigureLines(k: AggLevelKeyfigure): string[] {
+  let typeInfo = k.typeName;
+  if (k.precision !== undefined && k.scale !== undefined) {
+    typeInfo += `(${k.precision},${k.scale})`;
+  } else if (k.precision !== undefined) {
+    typeInfo += `(${k.precision})`;
+  }
+  let line = `  ${k.name}  ${typeInfo}`;
+  if (k.label) line += `  "${k.label}"`;
+  if (k.infoObjectName && k.infoObjectName !== k.name) line += `  [IOBJ: ${k.infoObjectName}]`;
+  if (k.aggregationBehavior) line += `  [agg: ${k.aggregationBehavior}]`;
+  if (k.semantics) line += `  [sem: ${k.semantics}]`;
+  if (k.conversionRoutine) line += `  [conv: ${k.conversionRoutine}]`;
+  if (k.baseInfoObjectName) line += `  [base: ${k.baseInfoObjectName}]`;
+  if (k.dimensionLabel) line += `  [dim: ${k.dimensionLabel}]`;
+  line += keyfigureUnitInfo(k);
+  return k.compounding.length > 0 ? [line, `    Compounding: ${k.compounding.join(', ')}`] : [line];
 }
 
 export async function bwGetAggregationLevel(
@@ -240,25 +324,7 @@ export async function bwGetAggregationLevel(
   if (info.characteristics.length === 0) {
     lines.push('  (none)');
   } else {
-    for (const c of info.characteristics) {
-      let typeInfo = c.typeName;
-      if (c.precision !== undefined && c.scale !== undefined) {
-        typeInfo += `(${c.precision},${c.scale})`;
-      } else if (c.length !== undefined) {
-        typeInfo += `(${c.length})`;
-      }
-      let line = `  ${c.name}  ${typeInfo}`;
-      if (c.label) line += `  "${c.label}"`;
-      if (c.infoObjectName && c.infoObjectName !== c.name) line += `  [IOBJ: ${c.infoObjectName}]`;
-      if (c.objectType && c.objectType !== 'CHA') line += `  [${c.objectType}]`;
-      if (c.conversionRoutine) line += `  [conv: ${c.conversionRoutine}]`;
-      if (c.baseInfoObjectName) line += `  [base: ${c.baseInfoObjectName}]`;
-      if (c.dimensionLabel) line += `  [dim: ${c.dimensionLabel}]`;
-      lines.push(line);
-      if (c.compounding.length > 0) {
-        lines.push(`    Compounding: ${c.compounding.join(', ')}`);
-      }
-    }
+    for (const c of info.characteristics) lines.push(...aggLevelCharacteristicLines(c));
   }
 
   lines.push('', `── Key Figures (${info.keyfigures.length}) ──`);
@@ -266,29 +332,7 @@ export async function bwGetAggregationLevel(
   if (info.keyfigures.length === 0) {
     lines.push('  (none)');
   } else {
-    for (const k of info.keyfigures) {
-      let typeInfo = k.typeName;
-      if (k.precision !== undefined && k.scale !== undefined) {
-        typeInfo += `(${k.precision},${k.scale})`;
-      } else if (k.precision !== undefined) {
-        typeInfo += `(${k.precision})`;
-      }
-      let line = `  ${k.name}  ${typeInfo}`;
-      if (k.label) line += `  "${k.label}"`;
-      if (k.infoObjectName && k.infoObjectName !== k.name) line += `  [IOBJ: ${k.infoObjectName}]`;
-      if (k.aggregationBehavior) line += `  [agg: ${k.aggregationBehavior}]`;
-      if (k.semantics) line += `  [sem: ${k.semantics}]`;
-      if (k.conversionRoutine) line += `  [conv: ${k.conversionRoutine}]`;
-      if (k.baseInfoObjectName) line += `  [base: ${k.baseInfoObjectName}]`;
-      if (k.dimensionLabel) line += `  [dim: ${k.dimensionLabel}]`;
-      if (k.unitCurrencyElement) line += `  [unit/curr: ${k.unitCurrencyElement}]`;
-      else if (k.fixedUnit) line += `  [unit: ${k.fixedUnit}]`;
-      else if (k.fixedCurrency) line += `  [currency: ${k.fixedCurrency}]`;
-      lines.push(line);
-      if (k.compounding.length > 0) {
-        lines.push(`    Compounding: ${k.compounding.join(', ')}`);
-      }
-    }
+    for (const k of info.keyfigures) lines.push(...aggLevelKeyfigureLines(k));
   }
 
   return lines.join('\n');
@@ -605,6 +649,69 @@ function parseAlvlElements(xml: string): Array<{ name: string; isKeyFigure: bool
   return elements;
 }
 
+/** Deletes the element block of each requested field, recording what was removed and what was not there. */
+function removeAlvlFields(
+  xmlIn: string,
+  requested: ProviderElement[],
+  existing: Array<{ name: string; isKeyFigure: boolean }>,
+  existingNames: Set<string>,
+  applied: string[],
+  skipped: string[],
+): string {
+  let xml = xmlIn;
+  const remaining = existing.filter(
+    (e) => !requested.some((r) => r.name.toUpperCase() === e.name.toUpperCase())
+  );
+  assertAlvlFieldMix(remaining);
+
+  for (const field of requested) {
+    if (!existingNames.has(field.name.toUpperCase())) {
+      skipped.push(field.name);
+      continue;
+    }
+    const blockRegex = new RegExp(
+      `[ \\t]*<element\\b(?=[^>]*\\bname="${escapeRegex(field.name)}")` +
+      `[^>]*(?:\\/>|>[\\s\\S]*?<\\/element>)\\n?`
+    );
+    const stripped = xml.replace(blockRegex, '');
+    if (stripped === xml) {
+      skipped.push(field.name);
+      continue;
+    }
+    xml = stripped;
+    applied.push(field.name);
+  }
+  return xml;
+}
+
+/** Injects an element block for each requested field the level does not expose yet. */
+function addAlvlFields(
+  xml: string,
+  requested: ProviderElement[],
+  existingNames: Set<string>,
+  applied: string[],
+  skipped: string[],
+  nameUpper: string,
+): string {
+  const toAdd = requested.filter((f) => {
+    if (existingNames.has(f.name.toUpperCase())) {
+      skipped.push(f.name);
+      return false;
+    }
+    return true;
+  });
+  if (toAdd.length === 0) return xml;
+  const elementsXml = toAdd.map(buildAlvlElementXml).join('\n');
+  const injected = xml.replace(/(<viewNode\b[^>]*>)/, `$1\n${elementsXml}\n`);
+  if (injected === xml) {
+    throw new Error(
+      `Could not locate the view node of Aggregation Level ${nameUpper}. No fields were added.`
+    );
+  }
+  applied.push(...toAdd.map((f) => f.name));
+  return injected;
+}
+
 export type AggregationLevelFieldAction = 'add_fields' | 'remove_fields';
 
 /**
@@ -662,47 +769,9 @@ export async function bwUpdateAggregationLevelFields(
   const skipped: string[] = [];
 
   if (action === 'remove_fields') {
-    const remaining = existing.filter(
-      (e) => !requested.some((r) => r.name.toUpperCase() === e.name.toUpperCase())
-    );
-    assertAlvlFieldMix(remaining);
-
-    for (const field of requested) {
-      if (!existingNames.has(field.name.toUpperCase())) {
-        skipped.push(field.name);
-        continue;
-      }
-      const blockRegex = new RegExp(
-        `[ \\t]*<element\\b(?=[^>]*\\bname="${escapeRegex(field.name)}")` +
-        `[^>]*(?:\\/>|>[\\s\\S]*?<\\/element>)\\n?`
-      );
-      const stripped = xml.replace(blockRegex, '');
-      if (stripped === xml) {
-        skipped.push(field.name);
-        continue;
-      }
-      xml = stripped;
-      applied.push(field.name);
-    }
+    xml = removeAlvlFields(xml, requested, existing, existingNames, applied, skipped);
   } else {
-    const toAdd = requested.filter((f) => {
-      if (existingNames.has(f.name.toUpperCase())) {
-        skipped.push(f.name);
-        return false;
-      }
-      return true;
-    });
-    if (toAdd.length > 0) {
-      const elementsXml = toAdd.map(buildAlvlElementXml).join('\n');
-      const injected = xml.replace(/(<viewNode\b[^>]*>)/, `$1\n${elementsXml}\n`);
-      if (injected === xml) {
-        throw new Error(
-          `Could not locate the view node of Aggregation Level ${nameUpper}. No fields were added.`
-        );
-      }
-      xml = injected;
-      applied.push(...toAdd.map((f) => f.name));
-    }
+    xml = addAlvlFields(xml, requested, existingNames, applied, skipped, nameUpper);
   }
 
   if (applied.length === 0) {
@@ -1122,6 +1191,13 @@ function parseQryValue(block: string): PlseQryValue {
   };
 }
 
+/** Whether the open tag at `index` closes itself, and the offset just past it. */
+function scanOpenTag(xml: string, index: number): { isSelfClosing: boolean; next: number } {
+  const tagEnd = xml.indexOf('>', index);
+  const isSelfClosing = tagEnd > 0 && xml.slice(index, tagEnd + 1).endsWith('/>');
+  return { isSelfClosing, next: (tagEnd >= 0 ? tagEnd : index) + 1 };
+}
+
 // Find the index of the matching </tagName> for an open tag whose body starts at bodyStart.
 // Tracks nesting depth so nested same-name elements are handled correctly.
 function findMatchingClose(xml: string, tagName: string, bodyStart: number): number {
@@ -1138,11 +1214,10 @@ function findMatchingClose(xml: string, tagName: string, bodyStart: number): num
     if (closeIdx === -1) return -1;
 
     if (openMatch && openMatch.index < closeIdx) {
+      const open = scanOpenTag(xml, openMatch.index);
       // Only count non-self-closing open tags
-      const tagEnd = xml.indexOf('>', openMatch.index);
-      const isSelfClosing = tagEnd > 0 && xml.slice(openMatch.index, tagEnd + 1).endsWith('/>');
-      if (!isSelfClosing) depth++;
-      pos = (tagEnd >= 0 ? tagEnd : openMatch.index) + 1;
+      if (!open.isSelfClosing) depth++;
+      pos = open.next;
     } else {
       depth--;
       if (depth === 0) return closeIdx;
@@ -1193,6 +1268,29 @@ function parseFieldSelections(body: string, tag: 'fieldSelection' | 'FieldSelect
   return out;
 }
 
+/** The `<selectionRange>` values of a parameter body. */
+function parseSelectionRanges(body: string): PlseSelectionRange[] {
+  const selections: PlseSelectionRange[] = [];
+  const selRe = /<selectionRange\b([^>]*)>([\s\S]*?)<\/selectionRange>/g;
+  let sm: RegExpExecArray | null;
+  while ((sm = selRe.exec(body)) !== null) {
+    const fromBlock = sm[2].match(/<qry:fromValue>([\s\S]*?)<\/qry:fromValue>/)?.[1] ?? '';
+    const toBlock = sm[2].match(/<qry:toValue>([\s\S]*?)<\/qry:toValue>/)?.[1];
+    const fromQry = parseQryValue(fromBlock);
+    const toQry = toBlock ? parseQryValue(toBlock) : undefined;
+    selections.push({
+      selectionType: attr(sm[1], 'selectionType'),
+      operator: attr(sm[1], 'operator'),
+      exclude: attr(sm[1], 'exclude') === 'true',
+      fromType: fromQry.type,
+      fromValue: fromQry.value,
+      toType: toQry?.type,
+      toValue: toQry?.value,
+    });
+  }
+  return selections;
+}
+
 // Parse <parameter> elements from xml, returning only top-level ones (nested handled by recursion).
 function parsePlseParameters(xml: string): PlseParameter[] {
   const params: PlseParameter[] = [];
@@ -1224,26 +1322,7 @@ function parsePlseParameters(xml: string): PlseParameter[] {
     const body = xml.slice(bodyStart, closeIdx);
     const children = parsePlseParameters(body);
 
-    const selections: PlseSelectionRange[] = [];
-    if (children.length === 0) {
-      const selRe = /<selectionRange\b([^>]*)>([\s\S]*?)<\/selectionRange>/g;
-      let sm: RegExpExecArray | null;
-      while ((sm = selRe.exec(body)) !== null) {
-        const fromBlock = sm[2].match(/<qry:fromValue>([\s\S]*?)<\/qry:fromValue>/)?.[1] ?? '';
-        const toBlock = sm[2].match(/<qry:toValue>([\s\S]*?)<\/qry:toValue>/)?.[1];
-        const fromQry = parseQryValue(fromBlock);
-        const toQry = toBlock ? parseQryValue(toBlock) : undefined;
-        selections.push({
-          selectionType: attr(sm[1], 'selectionType'),
-          operator: attr(sm[1], 'operator'),
-          exclude: attr(sm[1], 'exclude') === 'true',
-          fromType: fromQry.type,
-          fromValue: fromQry.value,
-          toType: toQry?.type,
-          toValue: toQry?.value,
-        });
-      }
-    }
+    const selections = children.length === 0 ? parseSelectionRanges(body) : [];
 
     params.push({
       ...base,
@@ -1281,6 +1360,34 @@ function formatOperator(operator: string, selectionType: string, exclude: boolea
   return `[${exclude ? 'exclude ' : ''}${operator} | ${selectionType}]`;
 }
 
+/** One value of a parameter; a value spanning several lines (FOX code) is printed as a block. */
+function formatPlseSelection(s: PlseSelectionRange, pad: string): string[] {
+  const lines: string[] = [];
+  const op = formatOperator(s.operator, s.selectionType, s.exclude);
+  if (s.fromValue.includes('\n')) {
+    lines.push(`${pad}  = ${op} ${s.fromType}:`);
+    for (const codeLine of s.fromValue.split('\n')) {
+      lines.push(`${pad}    | ${codeLine}`);
+    }
+  } else {
+    lines.push(`${pad}  = ${op} ${s.fromType}: "${s.fromValue}"`);
+  }
+  if (s.toValue !== undefined) {
+    lines.push(`${pad}    to ${s.toType}: "${s.toValue}"`);
+  }
+  return lines;
+}
+
+function formatPlseFieldSelection(fs: PlseCondition, pad: string): string[] {
+  const lines = [`${pad}  ${fs.characteristic}`];
+  for (const c of fs.constraints) {
+    let line = `${pad}    ${formatOperator(c.operator, c.selectionType, c.exclude)}  ${formatQryValue(c.from)}`;
+    if (c.to) line += `  to  ${formatQryValue(c.to)}`;
+    lines.push(line);
+  }
+  return lines;
+}
+
 function formatPlseParameters(params: PlseParameter[], indent: number): string[] {
   const lines: string[] = [];
   const pad = '  '.repeat(indent);
@@ -1294,34 +1401,14 @@ function formatPlseParameters(params: PlseParameter[], indent: number): string[]
       lines.push(...formatPlseParameters(p.children, indent + 1));
     }
 
-    for (const s of p.selections) {
-      const op = formatOperator(s.operator, s.selectionType, s.exclude);
-      if (s.fromValue.includes('\n')) {
-        lines.push(`${pad}  = ${op} ${s.fromType}:`);
-        for (const codeLine of s.fromValue.split('\n')) {
-          lines.push(`${pad}    | ${codeLine}`);
-        }
-      } else {
-        lines.push(`${pad}  = ${op} ${s.fromType}: "${s.fromValue}"`);
-      }
-      if (s.toValue !== undefined) {
-        lines.push(`${pad}    to ${s.toType}: "${s.toValue}"`);
-      }
-    }
+    for (const s of p.selections) lines.push(...formatPlseSelection(s, pad));
 
     if (p.allKeyFigures) lines.push(`${pad}  = all key figures`);
     for (const r of p.restrictions) {
       lines.push(`${pad}  = ${r}`);
     }
 
-    for (const fs of p.fieldSelections) {
-      lines.push(`${pad}  ${fs.characteristic}`);
-      for (const c of fs.constraints) {
-        let line = `${pad}    ${formatOperator(c.operator, c.selectionType, c.exclude)}  ${formatQryValue(c.from)}`;
-        if (c.to) line += `  to  ${formatQryValue(c.to)}`;
-        lines.push(line);
-      }
-    }
+    for (const fs of p.fieldSelections) lines.push(...formatPlseFieldSelection(fs, pad));
   }
 
   return lines;
@@ -1481,6 +1568,44 @@ export function decodeDocumentation(value: string): string {
     .replace(/\r\n?/g, '\n');
 }
 
+function plseCharUsageLines(charUsages: PlseCharUsage[]): string[] {
+  if (charUsages.length === 0) return ['  (none)'];
+  const lines: string[] = [];
+  for (const c of charUsages) {
+    let line = `  ${c.infoObject}  [${c.fieldUsage}]`;
+    if (c.isChangeable === 'true') line += '  changeable';
+    lines.push(line);
+  }
+
+  // Easy to overlook in the list above, and the usual reason why records that a function is
+  // meant to combine never reach it together.
+  const block = charUsages.filter((c) => c.fieldUsage !== 'FIELDS_TO_BE_CHANGED');
+  lines.push('', `── Block Characteristics (${block.length}) ──`);
+  if (block.length === 0) {
+    lines.push('  (none — every characteristic is to be changed)');
+  } else {
+    lines.push(
+      '  Not to be changed, so the function runs once per combination of their values:',
+      '  records that differ in one of them are never processed in the same call.',
+      `  ${block.map((c) => c.infoObject).join(', ')}`,
+    );
+  }
+  return lines;
+}
+
+function plseConditionLines(rules: PlseRule[], multiRule: boolean): string[] {
+  const conditionCount = rules.reduce((n, r) => n + r.conditions.length, 0);
+  if (conditionCount === 0) return [];
+  const lines = ['', `── Conditions (${conditionCount}) ──`];
+  rules.forEach((rule, i) => {
+    if (multiRule) lines.push(`  Rule ${i + 1}`);
+    // Same layout as the field selections of a parameter, one level further in per rule.
+    const pad = multiRule ? '  ' : '';
+    for (const cond of rule.conditions) lines.push(...formatPlseFieldSelection(cond, pad));
+  });
+  return lines;
+}
+
 export async function bwGetPlanningFunction(
   client: BwClient,
   funcName: string,
@@ -1507,52 +1632,10 @@ export async function bwGetPlanningFunction(
     lines.push('', `── Documentation ──`, info.documentation);
   }
 
-  lines.push('', `── Characteristic Usage (${info.charUsages.length}) ──`);
-  if (info.charUsages.length === 0) {
-    lines.push('  (none)');
-  } else {
-    for (const c of info.charUsages) {
-      let line = `  ${c.infoObject}  [${c.fieldUsage}]`;
-      if (c.isChangeable === 'true') line += '  changeable';
-      lines.push(line);
-    }
-
-    // Easy to overlook in the list above, and the usual reason why records that a function is
-    // meant to combine never reach it together.
-    const block = info.charUsages.filter((c) => c.fieldUsage !== 'FIELDS_TO_BE_CHANGED');
-    lines.push('', `── Block Characteristics (${block.length}) ──`);
-    if (block.length === 0) {
-      lines.push('  (none — every characteristic is to be changed)');
-    } else {
-      lines.push(
-        '  Not to be changed, so the function runs once per combination of their values:',
-        '  records that differ in one of them are never processed in the same call.'
-      );
-      lines.push(`  ${block.map((c) => c.infoObject).join(', ')}`);
-    }
-  }
+  lines.push('', `── Characteristic Usage (${info.charUsages.length}) ──`, ...plseCharUsageLines(info.charUsages));
 
   const multiRule = info.rules.length > 1;
-  const conditionCount = info.rules.reduce((n, r) => n + r.conditions.length, 0);
-
-  if (conditionCount > 0) {
-    lines.push('', `── Conditions (${conditionCount}) ──`);
-    info.rules.forEach((rule, i) => {
-      if (multiRule) lines.push(`  Rule ${i + 1}`);
-      const pad = multiRule ? '    ' : '  ';
-      for (const cond of rule.conditions) {
-        lines.push(`${pad}${cond.characteristic}`);
-        for (const c of cond.constraints) {
-          let constrLine =
-            `${pad}  ${formatOperator(c.operator, c.selectionType, c.exclude)}  ${formatQryValue(c.from)}`;
-          if (c.to) constrLine += `  to  ${formatQryValue(c.to)}`;
-          lines.push(constrLine);
-        }
-      }
-    });
-  }
-
-  lines.push('', `── Parameter Tree ──`);
+  lines.push(...plseConditionLines(info.rules, multiRule), '', `── Parameter Tree ──`);
   if (info.rules.every((r) => r.parameters.length === 0)) {
     lines.push('  (no parameters)');
   } else {

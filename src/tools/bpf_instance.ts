@@ -427,6 +427,22 @@ export interface CreateInstanceArgs extends PeopleArgs {
 const hasPeople = (args: PeopleArgs): boolean =>
   cleaned(args.performers).length + cleaned(args.performer_teams).length + cleaned(args.reviewers).length + cleaned(args.reviewer_teams).length > 0;
 
+/** One context value per identity dimension, in the order of the dimensions; anything else is refused. */
+function instanceContext(dims: string[], values: ContextValue[] | undefined, key: string, version: string): Array<{ dimension: string; member: string }> {
+  const given = new Map((values ?? []).map((c) => [upper(c.dimension), c]));
+  const missing = dims.filter((d) => !given.has(upper(d)) || !text(given.get(upper(d))?.member).trim());
+  const unknown = [...given.keys()].filter((d) => !dims.some((x) => upper(x) === d));
+  if (missing.length > 0 || unknown.length > 0) {
+    throw new Error(
+      `Nothing was created. An instance needs one context value per identity dimension of template ${key} version ${version} ` +
+        `(${dims.join(', ') || 'none'}).` +
+        (missing.length ? ` Missing: ${missing.join(', ')}.` : '') +
+        (unknown.length ? ` Not an identity dimension: ${unknown.join(', ')}.` : ''),
+    );
+  }
+  return dims.map((d) => ({ dimension: d, member: text(given.get(upper(d))?.member).trim() }));
+}
+
 export async function bwCreateBpfInstance(client: BpfClient, args: CreateInstanceArgs): Promise<string> {
   const key = templateKey(args.environment, args.template_id);
   if (!args.owners?.length) throw new Error('owners is required: at least one user who owns the instance.');
@@ -441,19 +457,7 @@ export async function bwCreateBpfInstance(client: BpfClient, args: CreateInstanc
   }
 
   const template = await readTemplate(client, args.environment, args.template_id, version);
-  const dims = identityDimensions(template);
-  const given = new Map((args.context ?? []).map((c) => [upper(c.dimension), c]));
-  const missing = dims.filter((d) => !given.has(upper(d)) || !text(given.get(upper(d))?.member).trim());
-  const unknown = [...given.keys()].filter((d) => !dims.some((x) => upper(x) === d));
-  if (missing.length > 0 || unknown.length > 0) {
-    throw new Error(
-      `Nothing was created. An instance needs one context value per identity dimension of template ${key} version ${version} ` +
-        `(${dims.join(', ') || 'none'}).` +
-        (missing.length ? ` Missing: ${missing.join(', ')}.` : '') +
-        (unknown.length ? ` Not an identity dimension: ${unknown.join(', ')}.` : ''),
-    );
-  }
-  const context = dims.map((d) => ({ dimension: d, member: text(given.get(upper(d))?.member).trim() }));
+  const context = instanceContext(identityDimensions(template), args.context, key, version);
 
   const { data } = await ina(client, args.environment, 'CREATE', {
     What: 'INST',

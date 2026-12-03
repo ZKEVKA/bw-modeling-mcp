@@ -304,6 +304,157 @@ export function joinFormulaChunks(rows: Row[]): string[] {
   return stream.split('\n').map((line) => line.replace(/\s+$/, ''));
 }
 
+/** Shared inputs of the parameter tree renderers. */
+interface ParameterTreeContext {
+  defs: ParamDef[];
+  vars: Map<string, string>;
+  label: (name: string) => string;
+}
+
+function renderParameterValues(vals: Row[], sels: Row[], padStr: string, vars: Map<string, string>): string[] {
+  const lines: string[] = [];
+  for (const s of sels) lines.push(`${padStr}${formatSelection(s, vars)}`);
+  for (const v of vals) lines.push(`${padStr}= ${parameterValue(v, vars)}`);
+  return lines;
+}
+
+/**
+ * A formula table is the source code of the function; printing it row by row would scatter
+ * one FOX program over dozens of "Row n" headings.
+ */
+function formatFormulaParameter(
+  ctx: ParameterTreeContext,
+  formulaChild: ParamDef,
+  children: ParamDef[],
+  ruleValues: Row[],
+  base: string,
+): string[] {
+  const out: string[] = [];
+  const code = joinFormulaChunks(ruleValues.filter((v) => v.PARNM === formulaChild.name));
+  out.push(`${base}  ${ctx.label(formulaChild.name)}  [${code.length} line(s)]`);
+  for (const l of code) out.push(`${base}    | ${l}`);
+  for (const other of children.filter((c) => c !== formulaChild)) {
+    // One row per chunk, and the chunk number carries nothing the order does not
+    // already say — printing it buries the formula under its own bookkeeping.
+    if (other.infoObject === FORMULA_SEQNO_IOBJ) continue;
+    const vals = ruleValues.filter((v) => v.PARNM === other.name);
+    for (const v of vals) out.push(`${base}  ${ctx.label(other.name)} = ${parameterValue(v, ctx.vars)}`);
+  }
+  return out;
+}
+
+/** The values of the child parameters of a structure, one block per table row. */
+function formatChildRows(
+  ctx: ParameterTreeContext,
+  root: ParamDef,
+  children: ParamDef[],
+  childRows: Row[],
+  ruleValues: Row[],
+  ruleSelections: Row[],
+  base: string,
+): string[] {
+  const out: string[] = [];
+  const indices = [...new Set(childRows.map((r) => r.INDX || '1'))].sort(
+    (a, b) => Number(a) - Number(b),
+  );
+  for (const indx of indices) {
+    if (root.isTable) out.push(`${base}  Row ${indx}`);
+    const rowPad = root.isTable ? `${base}    ` : `${base}  `;
+    out.push(...formatChildRow(ctx, children, ruleValues, ruleSelections, indx, rowPad));
+  }
+  return out;
+}
+
+/** The child parameter values of one table row (INDX). */
+function formatChildRow(
+  ctx: ParameterTreeContext,
+  children: ParamDef[],
+  ruleValues: Row[],
+  ruleSelections: Row[],
+  indx: string,
+  rowPad: string,
+): string[] {
+  const out: string[] = [];
+  const inRow = (r: Row, child: ParamDef) => r.PARNM === child.name && (r.INDX || '1') === indx;
+  for (const child of children) {
+    const vals = ruleValues.filter((v) => inRow(v, child));
+    const sels = ruleSelections.filter((s) => inRow(s, child));
+    if (sels.length > 0) {
+      out.push(`${rowPad}${ctx.label(child.name)}  [${describe(PARAM_TYPES, child.type)}]`);
+      for (const s of sels) out.push(`${rowPad}  ${formatSelection(s, ctx.vars)}`);
+    }
+    for (const v of vals) out.push(`${rowPad}${ctx.label(child.name)} = ${parameterValue(v, ctx.vars)}`);
+  }
+  return out;
+}
+
+/** One declared top-level parameter with everything below it, or nothing when it holds no value. */
+function formatRootParameter(
+  ctx: ParameterTreeContext,
+  root: ParamDef,
+  ruleValues: Row[],
+  ruleSelections: Row[],
+  base: string,
+): string[] {
+  const children = ctx.defs.filter((d) => d.parent === root.name);
+  const ownValues = ruleValues.filter((v) => v.PARNM === root.name);
+  const ownSelections = ruleSelections.filter((s) => s.PARNM === root.name);
+  const childRows = [...ruleValues, ...ruleSelections].filter((r) =>
+    children.some((c) => c.name === r.PARNM),
+  );
+  if (ownValues.length === 0 && ownSelections.length === 0 && childRows.length === 0) return [];
+
+  const out = [`${base}${ctx.label(root.name)}  [${describe(PARAM_TYPES, root.type)}${root.isTable ? ', table' : ''}]`];
+
+  const formulaChild = children.find((c) => c.infoObject === FORMULA_LINE_IOBJ);
+  if (formulaChild) {
+    out.push(...formatFormulaParameter(ctx, formulaChild, children, ruleValues, base));
+    return out;
+  }
+
+  out.push(
+    ...renderParameterValues(ownValues, ownSelections, `${base}  `, ctx.vars),
+    ...formatChildRows(ctx, root, children, childRows, ruleValues, ruleSelections, base),
+  );
+  return out;
+}
+
+function formatRuleParameters(
+  ctx: ParameterTreeContext,
+  values: Row[],
+  selections: Row[],
+  rule: string,
+  base: string,
+): string[] {
+  const out: string[] = [];
+  const inRule = (rows: Row[]) => rows.filter((r) => (r.RULEPOS || '1') === rule);
+  const ruleValues = inRule(values);
+  const ruleSelections = inRule(selections);
+
+  const roots = ctx.defs.filter((d) => !d.parent);
+  // A parameter the declaration does not mention is still reported: a function type whose
+  // declaration could not be read must not silently drop the values that were read.
+  const declared = new Set(ctx.defs.map((d) => d.name));
+  const orphans = [...new Set([...ruleValues, ...ruleSelections].map((r) => r.PARNM))].filter(
+    (p) => p && !declared.has(p),
+  );
+
+  for (const root of roots) out.push(...formatRootParameter(ctx, root, ruleValues, ruleSelections, base));
+
+  for (const name of orphans) {
+    out.push(
+      `${base}${ctx.label(name)}  [not declared by the function type]`,
+      ...renderParameterValues(
+        ruleValues.filter((v) => v.PARNM === name),
+        ruleSelections.filter((s) => s.PARNM === name),
+        `${base}  `,
+        ctx.vars,
+      ),
+    );
+  }
+  return out;
+}
+
 /**
  * The parameter tree of a planning function, rendered from three tables at once.
  *
@@ -329,6 +480,7 @@ export function formatParameterTree(
     const text = texts.get(name);
     return text ? `${name} — ${text}` : name;
   };
+  const ctx: ParameterTreeContext = { defs, vars, label };
 
   const rules = [...new Set([...values, ...selections].map((r) => r.RULEPOS || '1'))].sort(
     (a, b) => Number(a) - Number(b),
@@ -336,90 +488,93 @@ export function formatParameterTree(
 
   for (const rule of rules) {
     if (rules.length > 1) out.push(`  Rule ${rule}`);
-    const inRule = (rows: Row[]) => rows.filter((r) => (r.RULEPOS || '1') === rule);
-    const ruleValues = inRule(values);
-    const ruleSelections = inRule(selections);
     const base = rules.length > 1 ? '    ' : '  ';
-
-    const roots = defs.filter((d) => !d.parent);
-    // A parameter the declaration does not mention is still reported: a function type whose
-    // declaration could not be read must not silently drop the values that were read.
-    const declared = new Set(defs.map((d) => d.name));
-    const orphans = [...new Set([...ruleValues, ...ruleSelections].map((r) => r.PARNM))].filter(
-      (p) => p && !declared.has(p),
-    );
-
-    for (const root of roots) {
-      const children = defs.filter((d) => d.parent === root.name);
-      const ownValues = ruleValues.filter((v) => v.PARNM === root.name);
-      const ownSelections = ruleSelections.filter((s) => s.PARNM === root.name);
-      const childRows = [...ruleValues, ...ruleSelections].filter((r) =>
-        children.some((c) => c.name === r.PARNM),
-      );
-      if (ownValues.length === 0 && ownSelections.length === 0 && childRows.length === 0) continue;
-
-      out.push(`${base}${label(root.name)}  [${describe(PARAM_TYPES, root.type)}${root.isTable ? ', table' : ''}]`);
-
-      // A formula table is the source code of the function; printing it row by row would
-      // scatter one FOX program over dozens of "Row n" headings.
-      const formulaChild = children.find((c) => c.infoObject === FORMULA_LINE_IOBJ);
-      if (formulaChild) {
-        const code = joinFormulaChunks(ruleValues.filter((v) => v.PARNM === formulaChild.name));
-        out.push(`${base}  ${label(formulaChild.name)}  [${code.length} line(s)]`);
-        for (const l of code) out.push(`${base}    | ${l}`);
-        for (const other of children.filter((c) => c !== formulaChild)) {
-          // One row per chunk, and the chunk number carries nothing the order does not
-          // already say — printing it buries the formula under its own bookkeeping.
-          if (other.infoObject === FORMULA_SEQNO_IOBJ) continue;
-          const vals = ruleValues.filter((v) => v.PARNM === other.name);
-          for (const v of vals) out.push(`${base}  ${label(other.name)} = ${parameterValue(v, vars)}`);
-        }
-        continue;
-      }
-
-      out.push(...renderValues(ownValues, ownSelections, `${base}  `));
-
-      const indices = [...new Set(childRows.map((r) => r.INDX || '1'))].sort(
-        (a, b) => Number(a) - Number(b),
-      );
-      for (const indx of indices) {
-        if (root.isTable) out.push(`${base}  Row ${indx}`);
-        const rowPad = root.isTable ? `${base}    ` : `${base}  `;
-        for (const child of children) {
-          const vals = ruleValues.filter((v) => v.PARNM === child.name && (v.INDX || '1') === indx);
-          const sels = ruleSelections.filter(
-            (s) => s.PARNM === child.name && (s.INDX || '1') === indx,
-          );
-          if (vals.length === 0 && sels.length === 0) continue;
-          if (sels.length > 0) {
-            out.push(`${rowPad}${label(child.name)}  [${describe(PARAM_TYPES, child.type)}]`);
-            for (const s of sels) out.push(`${rowPad}  ${formatSelection(s, vars)}`);
-          }
-          for (const v of vals) out.push(`${rowPad}${label(child.name)} = ${parameterValue(v, vars)}`);
-        }
-      }
-    }
-
-    for (const name of orphans) {
-      out.push(`${base}${label(name)}  [not declared by the function type]`);
-      out.push(
-        ...renderValues(
-          ruleValues.filter((v) => v.PARNM === name),
-          ruleSelections.filter((s) => s.PARNM === name),
-          `${base}  `,
-        ),
-      );
-    }
-  }
-
-  function renderValues(vals: Row[], sels: Row[], padStr: string): string[] {
-    const lines: string[] = [];
-    for (const s of sels) lines.push(`${padStr}${formatSelection(s, vars)}`);
-    for (const v of vals) lines.push(`${padStr}= ${parameterValue(v, vars)}`);
-    return lines;
+    out.push(...formatRuleParameters(ctx, values, selections, rule, base));
   }
 
   return out.length > 0 ? out : ['  (no parameter values)'];
+}
+
+function parameterDefinitions(paramDefs: Row[]): ParamDef[] {
+  return paramDefs
+    .map((d) => ({
+      name: d.PARNM,
+      position: Number(d.PARAM_POS || 0),
+      type: d.PARAM_TYPE,
+      isTable: d.IS_TABLE === 'X',
+      parent: (d.STRUC_PARNM ?? '').trim(),
+      infoObject: (d.IOBJNM ?? '').trim(),
+    }))
+    .sort((a, b) => a.position - b.position);
+}
+
+/** English first, so a parameter labelled in several languages reads the same everywhere. */
+function parameterLabels(paramTexts: Row[]): Map<string, string> {
+  const paramLabels = new Map<string, string>();
+  for (const t of paramTexts.filter((t) => t.LANGU === 'E')) paramLabels.set(t.PARNM, t.TXTLG);
+  for (const t of paramTexts) if (!paramLabels.has(t.PARNM)) paramLabels.set(t.PARNM, t.TXTLG);
+  return paramLabels;
+}
+
+/** The aggregation level carries the InfoArea; RSPLF_SRV itself has none. */
+async function aggregationLevelLines(client: BwClient, head: Row): Promise<string[]> {
+  if (!head.INFOPROV) return [];
+  const [alvl] = await queryTable(
+    client,
+    `SELECT infoprov, infoarea, alvltype FROM rspls_alvl ` +
+      `WHERE aggrlevel = '${sqlLiteral(head.INFOPROV)}' AND objvers = 'A'`,
+    1,
+  );
+  if (!alvl) return [];
+  return [`  on InfoProvider: ${alvl.INFOPROV || '(unknown)'}`, `  InfoArea:        ${alvl.INFOAREA || '(none)'}`];
+}
+
+function exitClassLines(head: Row, typeRows: Row[]): string[] {
+  const exitClass = (typeRows[0]?.CLASSNM ?? '').trim();
+  if (!exitClass) return [];
+  const out = [`Exit class:        ${exitClass}`];
+  // A customer function type is where the actual logic lives; without this pointer the
+  // parameter list below is the whole answer, and it explains nothing.
+  if (!(head.SRVTYPENM ?? '').startsWith('0')) {
+    out.push('                   (customer function type — read the class for the logic)');
+  }
+  return out;
+}
+
+function characteristicUsageLines(charUsage: Row[]): string[] {
+  const out = [`── Characteristic Usage (${charUsage.length}) ──`];
+  if (charUsage.length === 0) {
+    out.push('  (none — the function works on every characteristic of the aggregation level)');
+    return out;
+  }
+  for (const c of [...charUsage].sort((a, b) => a.CHARNM.localeCompare(b.CHARNM))) {
+    const roles: string[] = [];
+    if (c.IS_CHNG_CHAR === 'X') roles.push('to be changed');
+    if (c.IS_COND_CHAR === 'X') roles.push('condition');
+    out.push(`  ${pad(toDisplayName(c.CHARNM), 22)} ${roles.length ? roles.join(', ') : '(no role)'}`.trimEnd());
+  }
+  return out;
+}
+
+function conditionLines(realConditions: Row[], vars: Map<string, string>): string[] {
+  if (realConditions.length === 0) return [];
+  const out = ['', `── Conditions (${realConditions.length}) ──`];
+  // Conditions are per rule, and a rule is what selects the data block it works on. Listed
+  // flat, two rules restricted to different value types read as one function with four
+  // conditions — which no data block can satisfy at once.
+  const rules = [...new Set(realConditions.map((c) => c.RULEPOS || '1'))].sort(
+    (a, b) => Number(a) - Number(b),
+  );
+  for (const rule of rules) {
+    if (rules.length > 1) out.push(`  Rule ${rule}`);
+    const indent = rules.length > 1 ? '    ' : '  ';
+    for (const c of realConditions
+      .filter((c) => (c.RULEPOS || '1') === rule)
+      .sort((a, b) => Number(a.ENUM) - Number(b.ENUM))) {
+      out.push(`${indent}${formatSelection(c, vars)}`);
+    }
+  }
+  return out;
 }
 
 export async function readPlanningFunction(client: BwClient, funcName: string): Promise<string> {
@@ -481,21 +636,8 @@ export async function readPlanningFunction(client: BwClient, funcName: string): 
     ...values.filter((v) => v.VAL_TYPE === 'V').map((v) => (v.VALUE ?? '').trim()),
     ]);
 
-  const defs: ParamDef[] = paramDefs
-    .map((d) => ({
-      name: d.PARNM,
-      position: Number(d.PARAM_POS || 0),
-      type: d.PARAM_TYPE,
-      isTable: d.IS_TABLE === 'X',
-      parent: (d.STRUC_PARNM ?? '').trim(),
-      infoObject: (d.IOBJNM ?? '').trim(),
-    }))
-    .sort((a, b) => a.position - b.position);
-
-  // English first, so a parameter labelled in several languages reads the same everywhere.
-  const paramLabels = new Map<string, string>();
-  for (const t of paramTexts.filter((t) => t.LANGU === 'E')) paramLabels.set(t.PARNM, t.TXTLG);
-  for (const t of paramTexts) if (!paramLabels.has(t.PARNM)) paramLabels.set(t.PARNM, t.TXTLG);
+  const defs = parameterDefinitions(paramDefs);
+  const paramLabels = parameterLabels(paramTexts);
 
   const out: string[] = [];
   out.push(`Planning Function: ${head.SRVNM}`);
@@ -505,77 +647,63 @@ export async function readPlanningFunction(client: BwClient, funcName: string): 
   if (description) out.push(`Description:       ${description}`);
   const typeText = pickText(typeTexts);
   out.push(`Function Type:     ${head.SRVTYPENM}${typeText ? ` — ${typeText}` : ''}`);
-  out.push(`Aggregation Level: ${head.INFOPROV || '(none)'}`);
-
-  // The aggregation level carries the InfoArea; RSPLF_SRV itself has none.
-  if (head.INFOPROV) {
-    const [alvl] = await queryTable(
-      client,
-      `SELECT infoprov, infoarea, alvltype FROM rspls_alvl ` +
-        `WHERE aggrlevel = '${sqlLiteral(head.INFOPROV)}' AND objvers = 'A'`,
-      1,
-    );
-    if (alvl) {
-      out.push(`  on InfoProvider: ${alvl.INFOPROV || '(unknown)'}`);
-      out.push(`  InfoArea:        ${alvl.INFOAREA || '(none)'}`);
-    }
-  }
+  out.push(`Aggregation Level: ${head.INFOPROV || '(none)'}`, ...(await aggregationLevelLines(client, head)));
 
   const pkg = await packageOf(client, 'PLSE', head.SRVNM);
   if (pkg) out.push(`Package:           ${pkg}`);
 
-  const exitClass = (typeRows[0]?.CLASSNM ?? '').trim();
-  if (exitClass) {
-    out.push(`Exit class:        ${exitClass}`);
-    // A customer function type is where the actual logic lives; without this pointer the
-    // parameter list below is the whole answer, and it explains nothing.
-    if (!(head.SRVTYPENM ?? '').startsWith('0')) {
-      out.push('                   (customer function type — read the class for the logic)');
-    }
-  }
-  out.push(`Last changed:      ${formatStamp(head.TIMESTMP)} by ${head.TSTPNM || '(unknown)'}`);
-
-  out.push('');
-  out.push(`── Characteristic Usage (${charUsage.length}) ──`);
-  if (charUsage.length === 0) {
-    out.push('  (none — the function works on every characteristic of the aggregation level)');
-  } else {
-    for (const c of [...charUsage].sort((a, b) => a.CHARNM.localeCompare(b.CHARNM))) {
-      const roles: string[] = [];
-      if (c.IS_CHNG_CHAR === 'X') roles.push('to be changed');
-      if (c.IS_COND_CHAR === 'X') roles.push('condition');
-      out.push(`  ${pad(toDisplayName(c.CHARNM), 22)} ${roles.length ? roles.join(', ') : '(no role)'}`.trimEnd());
-    }
-  }
-
-  if (realConditions.length > 0) {
-    out.push('');
-    out.push(`── Conditions (${realConditions.length}) ──`);
-    // Conditions are per rule, and a rule is what selects the data block it works on. Listed
-    // flat, two rules restricted to different value types read as one function with four
-    // conditions — which no data block can satisfy at once.
-    const rules = [...new Set(realConditions.map((c) => c.RULEPOS || '1'))].sort(
-      (a, b) => Number(a) - Number(b),
-    );
-    for (const rule of rules) {
-      if (rules.length > 1) out.push(`  Rule ${rule}`);
-      const indent = rules.length > 1 ? '    ' : '  ';
-      for (const c of realConditions
-        .filter((c) => (c.RULEPOS || '1') === rule)
-        .sort((a, b) => Number(a.ENUM) - Number(b.ENUM))) {
-        out.push(`${indent}${formatSelection(c, vars)}`);
-      }
-    }
-  }
-
-  out.push('');
-  out.push('── Parameters ──');
-  out.push(...formatParameterTree(defs, values, selections, paramLabels, vars));
+  out.push(
+    ...exitClassLines(head, typeRows),
+    `Last changed:      ${formatStamp(head.TIMESTMP)} by ${head.TSTPNM || '(unknown)'}`,
+    '',
+    ...characteristicUsageLines(charUsage),
+    ...conditionLines(realConditions, vars),
+    '',
+    '── Parameters ──',
+    ...formatParameterTree(defs, values, selections, paramLabels, vars),
+  );
 
   return out.join('\n');
 }
 
 // ── Planning sequence (PLSQ) ────────────────────────────────────────────────
+
+/** The descriptions of the step functions: one statement for all of them rather than one per step. */
+async function stepFunctionTexts(client: BwClient, ordered: Row[]): Promise<Map<string, string>> {
+  const functionTexts = new Map<string, string>();
+  const funcNames = [...new Set(ordered.map((s) => (s.SRVNM ?? '').trim()).filter(Boolean))];
+  for (const batch of inListBatches(funcNames, 120)) {
+    try {
+      const rows = await queryTable(
+        client,
+        `SELECT srvnm, txtlg, langu FROM rsplf_srvt WHERE srvnm IN (${batch}) AND objvers = 'A'`,
+        200,
+      );
+      for (const r of rows.filter((r) => r.LANGU === 'E')) functionTexts.set(r.SRVNM, r.TXTLG);
+      for (const r of rows) if (!functionTexts.has(r.SRVNM)) functionTexts.set(r.SRVNM, r.TXTLG);
+    } catch {
+      // Descriptions are an enrichment; the technical names carry the sequence.
+    }
+  }
+  return functionTexts;
+}
+
+function sequenceStepLines(ordered: Row[], functionTexts: Map<string, string>): string[] {
+  if (ordered.length === 0) return ['  (no steps)'];
+  const out: string[] = [];
+  for (const s of ordered) {
+    out.push(`  ${s.STEPID}. ${describe(STEP_TYPES, s.STEPTYPE)}`);
+    if (s.AGGRLEVEL) out.push(`       Aggregation Level: ${s.AGGRLEVEL}`);
+    if (s.SRVNM) {
+      const text = functionTexts.get(s.SRVNM);
+      out.push(`       Planning Function: ${s.SRVNM}${text ? ` — ${text}` : ''}`);
+    }
+    if (s.SELOBJ) out.push(`       Filter:            ${s.SELOBJ}`);
+    if (s.QUERYNM) out.push(`       Query:             ${s.QUERYNM}`);
+  }
+  out.push('', 'Steps run strictly in STEPID order — a planning sequence has no parallel branches.');
+  return out;
+}
 
 export async function readPlanningSequence(client: BwClient, seqName: string): Promise<string> {
   const name = sqlLiteral(seqName.trim().toUpperCase());
@@ -606,22 +734,7 @@ export async function readPlanningSequence(client: BwClient, seqName: string): P
   // Numeric, not alphabetic: STEPID is an INT4 and would otherwise order 10 before 2.
   const ordered = [...steps].sort((a, b) => Number(a.STEPID) - Number(b.STEPID));
 
-  // One statement for all step functions rather than one per step.
-  const functionTexts = new Map<string, string>();
-  const funcNames = [...new Set(ordered.map((s) => (s.SRVNM ?? '').trim()).filter(Boolean))];
-  for (const batch of inListBatches(funcNames, 120)) {
-    try {
-      const rows = await queryTable(
-        client,
-        `SELECT srvnm, txtlg, langu FROM rsplf_srvt WHERE srvnm IN (${batch}) AND objvers = 'A'`,
-        200,
-      );
-      for (const r of rows.filter((r) => r.LANGU === 'E')) functionTexts.set(r.SRVNM, r.TXTLG);
-      for (const r of rows) if (!functionTexts.has(r.SRVNM)) functionTexts.set(r.SRVNM, r.TXTLG);
-    } catch {
-      // Descriptions are an enrichment; the technical names carry the sequence.
-    }
-  }
+  const functionTexts = await stepFunctionTexts(client, ordered);
 
   const out: string[] = [];
   out.push(`Planning Sequence: ${head.SEQNM}`);
@@ -636,29 +749,93 @@ export async function readPlanningSequence(client: BwClient, seqName: string): P
   out.push(`Variable re-prompt: ${head.VAR_REPROC === 'X' ? 'yes' : 'no'}`);
   out.push(`Last changed:      ${formatStamp(head.TIMESTMP)} by ${head.TSTPNM || '(unknown)'}`);
 
-  out.push('');
-  out.push(`── Steps (${ordered.length}, in execution order) ──`);
-  if (ordered.length === 0) {
-    out.push('  (no steps)');
-  } else {
-    for (const s of ordered) {
-      out.push(`  ${s.STEPID}. ${describe(STEP_TYPES, s.STEPTYPE)}`);
-      if (s.AGGRLEVEL) out.push(`       Aggregation Level: ${s.AGGRLEVEL}`);
-      if (s.SRVNM) {
-        const text = functionTexts.get(s.SRVNM);
-        out.push(`       Planning Function: ${s.SRVNM}${text ? ` — ${text}` : ''}`);
-      }
-      if (s.SELOBJ) out.push(`       Filter:            ${s.SELOBJ}`);
-      if (s.QUERYNM) out.push(`       Query:             ${s.QUERYNM}`);
-    }
-    out.push('');
-    out.push('Steps run strictly in STEPID order — a planning sequence has no parallel branches.');
-  }
+  out.push('', `── Steps (${ordered.length}, in execution order) ──`, ...sequenceStepLines(ordered, functionTexts));
 
   return out.join('\n');
 }
 
 // ── Planning properties and characteristic relationships (PLCR) ─────────────
+
+function generalSettingsLines(props: Row | undefined): string[] {
+  if (!props) return ['  (no entry in RSPLS_CR_PROP — settings are at their defaults)'];
+  const out = [`  Key date:          ${describe(KEY_DATE_OPTIONS, props.DATETO_OPT)}`];
+  const fixed = (props.DATETO ?? '').trim();
+  if (fixed && !/^0+$/.test(fixed)) out.push(`    fixed value:     ${fixed}`);
+  out.push(`  Max combinations:  ${props.MAX_ROWS_CREATE || '(not set)'}`);
+  if (props.EXITCLASS_EV) out.push(`  Event exit class:  ${props.EXITCLASS_EV}`);
+  out.push(
+    '  Save strategy:',
+    `    Planning sequence: ${props.SEQUENCE || '(none)'}`,
+    `    Delta read:        ${props.DELTA === 'X' ? 'yes' : 'no'}`,
+  );
+  if (props.DELTA_ALVL) out.push(`    Delta agg. level:  ${props.DELTA_ALVL}`);
+  return out;
+}
+
+/** The header lines of one characteristic relationship step: type, derivation, and its settings. */
+function relationshipStepHeader(s: Row): string[] {
+  const out = [
+    `  Step ${s.STEP}: ${describe(RELATION_TYPES, s.MTYPE)}${s.USED === 'X' ? '' : '  [not active]'}`,
+    `    Derivation:      ${s.DERIVE === 'X' ? 'yes' : 'no (check only)'}`,
+  ];
+  if (s.CHANM) {
+    // Verified against the master data: for an attribute relationship CHANM is the
+    // characteristic that *carries* the attributes the relationship is built from, and
+    // the role rows list it together with those attributes.
+    const role = s.MTYPE === 'A' ? 'Attributes of:  ' : 'Characteristic: ';
+    out.push(`    ${role} ${toDisplayName(s.CHANM)}`);
+  }
+  if (s.EXITCLASS) out.push(`    Exit class:      ${s.EXITCLASS}`);
+  if (s.COMBITAB) out.push(`    Reference data:  ${s.COMBITAB}`);
+  if (s.HIENM) out.push(`    Hierarchy:       ${s.HIENM}${s.HIEVER ? ` version ${s.HIEVER}` : ''}`);
+  return out;
+}
+
+function relationshipRoleLines(stepRoles: Row[]): string[] {
+  const out: string[] = [];
+  for (const role of ['S', 'T']) {
+    const chars = stepRoles.filter((r) => r.ROLE === role).map((r) => toDisplayName(r.CHANM));
+    if (chars.length > 0) {
+      out.push(`    ${pad(`${CHAR_ROLES[role]}:`, 16)} ${chars.join(', ')}`);
+    }
+  }
+  // Named rather than omitted: a role BW writes but this reader does not know would
+  // otherwise silently drop characteristics from a relationship.
+  const other = stepRoles.filter((r) => !CHAR_ROLES[r.ROLE]);
+  for (const r of other) out.push(`    role "${r.ROLE}":     ${toDisplayName(r.CHANM)}`);
+  return out;
+}
+
+function relationshipRangeLines(stepRanges: Row[], vars: Map<string, string>): string[] {
+  if (stepRanges.length === 0) return [];
+  const out = [`    Validity range (${stepRanges.length}):`];
+  for (const r of [...stepRanges].sort((a, b) => Number(a.ENUM) - Number(b.ENUM))) {
+    out.push(`      ${formatSelection(r, vars, 'LOWINT', 'HIGHINT')}`);
+  }
+  return out;
+}
+
+function relationshipLines(steps: Row[], roles: Row[], ranges: Row[], vars: Map<string, string>): string[] {
+  if (steps.length === 0) return ['  (none)'];
+  const out: string[] = [];
+  for (const s of [...steps].sort((a, b) => Number(a.STEP) - Number(b.STEP))) {
+    out.push(
+      ...relationshipStepHeader(s),
+      ...relationshipRoleLines(roles.filter((r) => r.STEP === s.STEP)),
+      ...relationshipRangeLines(ranges.filter((r) => r.STEP === s.STEP), vars),
+    );
+  }
+  return out;
+}
+
+function dataSliceSummary(slices: Row[]): string {
+  if (slices.length === 0) return 'Data slices: none.';
+  const active = slices.filter((s) => s.USED === 'X').length;
+  return (
+    `Data slices: ${slices.length} (${active} active) — read them with object_type="PLDS" ` +
+    `on this provider.`
+  );
+}
 
 export async function readPlanningProperties(client: BwClient, providerName: string): Promise<string> {
   const name = sqlLiteral(providerName.trim().toUpperCase());
@@ -715,82 +892,62 @@ export async function readPlanningProperties(client: BwClient, providerName: str
     out.push(`Last changed:        ${formatStamp(head.TIMESTMP)} by ${head.TSTPNM || '(unknown)'}`);
   }
 
-  out.push('');
-  out.push('── General Settings ──');
-  if (props) {
-    out.push(`  Key date:          ${describe(KEY_DATE_OPTIONS, props.DATETO_OPT)}`);
-    const fixed = (props.DATETO ?? '').trim();
-    if (fixed && !/^0+$/.test(fixed)) out.push(`    fixed value:     ${fixed}`);
-    out.push(`  Max combinations:  ${props.MAX_ROWS_CREATE || '(not set)'}`);
-    if (props.EXITCLASS_EV) out.push(`  Event exit class:  ${props.EXITCLASS_EV}`);
-    out.push('  Save strategy:');
-    out.push(`    Planning sequence: ${props.SEQUENCE || '(none)'}`);
-    out.push(`    Delta read:        ${props.DELTA === 'X' ? 'yes' : 'no'}`);
-    if (props.DELTA_ALVL) out.push(`    Delta agg. level:  ${props.DELTA_ALVL}`);
-  } else {
-    out.push('  (no entry in RSPLS_CR_PROP — settings are at their defaults)');
-  }
-
-  out.push('');
-  out.push(`── Characteristic Relationships (${steps.length}) ──`);
-  if (steps.length === 0) {
-    out.push('  (none)');
-  } else {
-    for (const s of [...steps].sort((a, b) => Number(a.STEP) - Number(b.STEP))) {
-      out.push(`  Step ${s.STEP}: ${describe(RELATION_TYPES, s.MTYPE)}${s.USED === 'X' ? '' : '  [not active]'}`);
-      out.push(`    Derivation:      ${s.DERIVE === 'X' ? 'yes' : 'no (check only)'}`);
-      if (s.CHANM) {
-        // Verified against the master data: for an attribute relationship CHANM is the
-        // characteristic that *carries* the attributes the relationship is built from, and
-        // the role rows list it together with those attributes.
-        const role = s.MTYPE === 'A' ? 'Attributes of:  ' : 'Characteristic: ';
-        out.push(`    ${role} ${toDisplayName(s.CHANM)}`);
-      }
-      if (s.EXITCLASS) out.push(`    Exit class:      ${s.EXITCLASS}`);
-      if (s.COMBITAB) out.push(`    Reference data:  ${s.COMBITAB}`);
-      if (s.HIENM) out.push(`    Hierarchy:       ${s.HIENM}${s.HIEVER ? ` version ${s.HIEVER}` : ''}`);
-
-      const stepRoles = roles.filter((r) => r.STEP === s.STEP);
-      for (const role of ['S', 'T']) {
-        const chars = stepRoles.filter((r) => r.ROLE === role).map((r) => toDisplayName(r.CHANM));
-        if (chars.length > 0) {
-          out.push(`    ${pad(`${CHAR_ROLES[role]}:`, 16)} ${chars.join(', ')}`);
-        }
-      }
-      // Named rather than omitted: a role BW writes but this reader does not know would
-      // otherwise silently drop characteristics from a relationship.
-      const other = stepRoles.filter((r) => !CHAR_ROLES[r.ROLE]);
-      if (other.length > 0) {
-        for (const r of other) out.push(`    role "${r.ROLE}":     ${toDisplayName(r.CHANM)}`);
-      }
-
-      const stepRanges = ranges.filter((r) => r.STEP === s.STEP);
-      if (stepRanges.length > 0) {
-        out.push(`    Validity range (${stepRanges.length}):`);
-        for (const r of [...stepRanges].sort((a, b) => Number(a.ENUM) - Number(b.ENUM))) {
-          out.push(`      ${formatSelection(r, vars, 'LOWINT', 'HIGHINT')}`);
-        }
-      }
-    }
-  }
-
-  out.push('');
-  if (slices.length > 0) {
-    const active = slices.filter((s) => s.USED === 'X').length;
-    out.push(
-      `Data slices: ${slices.length} (${active} active) — read them with object_type="PLDS" ` +
-        `on this provider.`,
-    );
-  } else {
-    out.push('Data slices: none.');
-  }
-  out.push('Aggregation levels on this provider are published as a REST resource — use');
-  out.push('bw_get_aggregation_level, which every release serves.');
+  out.push(
+    '',
+    '── General Settings ──',
+    ...generalSettingsLines(props),
+    '',
+    `── Characteristic Relationships (${steps.length}) ──`,
+    ...relationshipLines(steps, roles, ranges, vars),
+    '',
+    dataSliceSummary(slices),
+    'Aggregation levels on this provider are published as a REST resource — use',
+    'bw_get_aggregation_level, which every release serves.',
+  );
 
   return out.join('\n');
 }
 
 // ── Data slices (PLDS) ──────────────────────────────────────────────────────
+
+function sliceHeaderLines(s: Row, texts: Row[]): string[] {
+  const description = pickText(texts.filter((t) => t.DSNR === s.DSNR));
+  const out = [
+    `── Slice ${s.DSNR}${description ? `: ${description}` : ''} ──`,
+    `  Type:    ${describe(SLICE_TYPES, s.DSTYPE)}`,
+    `  Active:  ${s.USED === 'X' ? 'yes' : 'no'}`,
+  ];
+  if (s.EXITCLASS) {
+    out.push(
+      `  Exit class: ${s.EXITCLASS}`,
+      '  (the class decides which records are protected — the selection below, if any,',
+      '   only narrows what it is asked about)',
+    );
+  }
+  out.push(`  Changed: ${formatStamp(s.TIMESTMP)} by ${s.TSTPNM || '(unknown)'}`);
+  return out;
+}
+
+function sliceFieldLines(sliceFields: Row[]): string[] {
+  if (sliceFields.length === 0) return [];
+  const out = [`  Characteristics (${sliceFields.length}):`];
+  for (const f of sliceFields) {
+    const init = f.CONTAINS_INIT === 'X' ? '  includes the initial value' : '';
+    out.push(`    ${pad(toDisplayName(f.IOBJNM), 22)}${init}`.trimEnd());
+  }
+  return out;
+}
+
+function sliceSelectionLines(s: Row, sliceRanges: Row[], vars: Map<string, string>): string[] {
+  if (sliceRanges.length === 0) {
+    return s.DSTYPE === 'S' ? ['  Selection: (none — this slice selects everything)'] : [];
+  }
+  const out = [`  Selection (${sliceRanges.length}):`];
+  for (const r of [...sliceRanges].sort((a, b) => Number(a.ENUM) - Number(b.ENUM))) {
+    out.push(`    ${formatSelection(r, vars, 'LOWINT', 'HIGHINT')}`);
+  }
+  return out;
+}
 
 /** `embedded` leaves out the title, for a caller that shows the slices under its own heading. */
 export async function readDataSlices(client: BwClient, providerName: string, embedded = false): Promise<string> {
@@ -844,36 +1001,12 @@ export async function readDataSlices(client: BwClient, providerName: string, emb
   out.push('or by a planning function, whatever the lock and authorization situation allows.');
 
   for (const s of [...slices].sort((a, b) => Number(a.DSNR) - Number(b.DSNR))) {
-    out.push('');
-    const description = pickText(texts.filter((t) => t.DSNR === s.DSNR));
-    out.push(`── Slice ${s.DSNR}${description ? `: ${description}` : ''} ──`);
-    out.push(`  Type:    ${describe(SLICE_TYPES, s.DSTYPE)}`);
-    out.push(`  Active:  ${s.USED === 'X' ? 'yes' : 'no'}`);
-    if (s.EXITCLASS) {
-      out.push(`  Exit class: ${s.EXITCLASS}`);
-      out.push('  (the class decides which records are protected — the selection below, if any,');
-      out.push('   only narrows what it is asked about)');
-    }
-    out.push(`  Changed: ${formatStamp(s.TIMESTMP)} by ${s.TSTPNM || '(unknown)'}`);
-
-    const sliceFields = fields.filter((f) => f.DSNR === s.DSNR);
-    if (sliceFields.length > 0) {
-      out.push(`  Characteristics (${sliceFields.length}):`);
-      for (const f of sliceFields) {
-        const init = f.CONTAINS_INIT === 'X' ? '  includes the initial value' : '';
-        out.push(`    ${pad(toDisplayName(f.IOBJNM), 22)}${init}`.trimEnd());
-      }
-    }
-
-    const sliceRanges = ranges.filter((r) => r.DSNR === s.DSNR);
-    if (sliceRanges.length > 0) {
-      out.push(`  Selection (${sliceRanges.length}):`);
-      for (const r of [...sliceRanges].sort((a, b) => Number(a.ENUM) - Number(b.ENUM))) {
-        out.push(`    ${formatSelection(r, vars, 'LOWINT', 'HIGHINT')}`);
-      }
-    } else if (s.DSTYPE === 'S') {
-      out.push('  Selection: (none — this slice selects everything)');
-    }
+    out.push(
+      '',
+      ...sliceHeaderLines(s, texts),
+      ...sliceFieldLines(fields.filter((f) => f.DSNR === s.DSNR)),
+      ...sliceSelectionLines(s, ranges.filter((r) => r.DSNR === s.DSNR), vars),
+    );
   }
 
   return out.join('\n');

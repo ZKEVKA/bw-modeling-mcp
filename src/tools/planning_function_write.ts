@@ -315,6 +315,234 @@ function findParameter(nodes: ParamNode[], requested: string, funcName: string):
   );
 }
 
+/** What the edits of one call share: the function, the rule they address, and the lookups made so far. */
+interface ChangeContext {
+  client: BwClient;
+  funcName: string;
+  rule: number;
+  /** Variable ids by name, so that each variable is looked up once. */
+  uids: Map<string, string>;
+  charRefs: string[];
+  alvlRef: string;
+  keyFigureNames: string[];
+}
+
+/** One applied change: the document after it and the line that reports it. */
+interface ChangeEdit {
+  xml: string;
+  applied: string;
+}
+
+/** The parameter a change addresses, with what decides which kind of input it takes. */
+interface ParameterTarget {
+  node: ParamNode;
+  label: string;
+  paramType: string;
+  isKeyFigureSelection: boolean;
+  isDataSelection: boolean;
+  /** The opening tag in its paired form, ready to take a body. */
+  openTag: string;
+  rowNote: string;
+}
+
+function replaceNode(xml: string, node: ParamNode, element: string): string {
+  return xml.slice(0, node.start) + element + xml.slice(node.end);
+}
+
+function applyDescription(xml: string, description: string, funcName: string): string {
+  const replaced = xml.replace(
+    /(<description\b[^>]*?\blabel=")[^"]*(")/,
+    `$1${escapeXmlAttr(description)}$2`
+  );
+  if (replaced === xml && !/<description\b[^>]*?\blabel="/.test(xml)) {
+    throw new Error(`Planning Function ${funcName} has no description element to change.`);
+  }
+  return replaced;
+}
+
+function applyCharUsage(xml: string, change: CharUsageChange, ctx: ChangeContext): ChangeEdit {
+  const { funcName } = ctx;
+  if (!(CHAR_USAGES as readonly string[]).includes(change.usage)) {
+    throw new Error(`Unknown characteristic usage "${change.usage}". Use one of: ${CHAR_USAGES.join(', ')}.`);
+  }
+  const name = resolveCharacteristic(change.characteristic, ctx.charRefs, funcName);
+  const re = new RegExp(`<charUsage\\b[^>]*?\\binfoObject="[^"]*/${escapeRegex(name)}"[^>]*?/?>`);
+  const tag = xml.match(re)?.[0];
+  if (!tag) throw new Error(`Characteristic usage of ${name} not found in Planning Function ${funcName}.`);
+  // The backend decides per function type and level which characteristics a function may
+  // change — a forecast only its time characteristic — and saves anything else with a
+  // follow-up error that points elsewhere.
+  if (change.usage === 'FIELDS_TO_BE_CHANGED' && /\bisChangeable="false"/.test(tag)) {
+    const changeable = [...xml.matchAll(/<charUsage\b[^>]*?\binfoObject="([^"]*)"[^>]*?\bisChangeable="true"/g)].map((m) => refName(m[1]));
+    throw new Error(
+      `${name} cannot be a characteristic to be changed in Planning Function ${funcName}: its function type ` +
+      `does not allow it on this aggregation level. Changeable: ${changeable.join(', ') || 'none'}.`
+    );
+  }
+  return {
+    xml: xml.replace(tag, tag.replace(/\bfieldUsage="[^"]*"/, `fieldUsage="${change.usage}"`)),
+    applied: `char_usage ${name} = ${change.usage}`,
+  };
+}
+
+/** Conditions and parameters are edited inside one rule, which has to exist. */
+function assertRuleExists(xml: string, changes: PlanningFunctionChanges, ctx: ChangeContext): void {
+  if ((changes.conditions?.length ?? 0) === 0 && (changes.parameters?.length ?? 0) === 0) return;
+  if (conditionSpan(xml, ctx.rule)) return;
+  const count = [...xml.matchAll(/<condition>/g)].length;
+  throw new Error(`Planning Function ${ctx.funcName} has ${count} rule(s); rule ${ctx.rule} does not exist.`);
+}
+
+async function applyCondition(xml: string, change: ConditionChange, ctx: ChangeContext): Promise<ChangeEdit> {
+  const name = resolveCharacteristic(change.characteristic, ctx.charRefs, ctx.funcName);
+  const span = conditionSpan(xml, ctx.rule)!;
+  const body = xml.slice(span.start, span.end);
+  const existingRe = new RegExp(
+    `<fieldSelection\\b[^>]*?\\bcharacteristic="[^"]*/${escapeRegex(name)}"[^>]*>[\\s\\S]*?</fieldSelection>`
+  );
+  const existing = body.match(existingRe);
+  const constraints = change.constraints ?? [];
+
+  let element = '';
+  if (constraints.length > 0) {
+    element =
+      `<fieldSelection characteristic="${ctx.alvlRef}/${name}">` +
+      `${await constraintsXml(ctx.client, name, constraints, ctx.uids)}</fieldSelection>`;
+  }
+
+  if (existing && existing.index !== undefined) {
+    const at = span.start + existing.index;
+    return {
+      xml: xml.slice(0, at) + element + xml.slice(at + existing[0].length),
+      applied: element ? `condition ${name} replaced` : `condition ${name} removed`,
+    };
+  }
+  if (element) {
+    // Conditions precede the parameters inside a rule.
+    const lastSel = [...body.matchAll(/<\/fieldSelection>/g)].pop();
+    const at = lastSel?.index !== undefined ? span.start + lastSel.index + lastSel[0].length : span.start;
+    return { xml: xml.slice(0, at) + element + xml.slice(at), applied: `condition ${name} added` };
+  }
+  return { xml, applied: `condition ${name} not present, nothing removed` };
+}
+
+/**
+ * An InfoObject parameter names one key figure, in a table one per row, with the same
+ * restriction element a key figure selection uses.
+ */
+function applyInfoObjectParameter(xml: string, change: ParameterChange, keyFigures: string[], t: ParameterTarget, ctx: ChangeContext): ChangeEdit {
+  const { node, label } = t;
+  if (keyFigures.length !== 1 || keyFigures[0] === '*') {
+    throw new Error(`Parameter ${label} takes exactly one key figure${node.path.length > 1 ? ' per row' : ''}.`);
+  }
+  const kyf = resolveKeyFigure(keyFigures[0], ctx.keyFigureNames, ctx.funcName);
+  const restriction = `<restriction characteristic="${ctx.alvlRef}/${kyf}" initialValuesUsed="true"/>`;
+  const existing = [...node.body.matchAll(/<restriction\b[^>]*?(?:\/>|>[\s\S]*?<\/restriction>)/g)];
+  const newBody = placeRow(node.body, existing, restriction, change.row, label);
+  return {
+    xml: replaceNode(xml, node, `${t.openTag}${newBody}</parameter>`),
+    applied: `parameter ${label}${t.rowNote} = ${kyf}`,
+  };
+}
+
+function applyKeyFigureSelection(xml: string, keyFigures: string[], t: ParameterTarget, ctx: ChangeContext): ChangeEdit {
+  const { label } = t;
+  const { alvlRef, keyFigureNames, funcName } = ctx;
+  if (!t.isKeyFigureSelection) throw new Error(`Parameter ${label} is not a key figure selection.`);
+  const all = keyFigures.length === 1 && keyFigures[0] === '*';
+  if (!all && keyFigures.length === 0) throw new Error(`Parameter ${label}: name at least one key figure, or "*" for all.`);
+  // Either every key figure, flagged on the element, or one restriction per key figure.
+  const bare = t.openTag.replace(/\s+allKeyfigures="[^"]*"/, '');
+  const element = all
+    ? bare.replace(/>$/, ' allKeyfigures="true"/>')
+    : `${bare}${keyFigures
+        .map((k) => `<restriction characteristic="${alvlRef}/${resolveKeyFigure(k, keyFigureNames, funcName)}" initialValuesUsed="true"/>`)
+        .join('')}</parameter>`;
+  return {
+    xml: replaceNode(xml, t.node, element),
+    applied: `parameter ${label} = ${all ? 'all key figures' : keyFigures.map((k) => resolveKeyFigure(k, keyFigureNames, funcName)).join(', ')}`,
+  };
+}
+
+async function applyDataSelection(
+  xml: string,
+  change: ParameterChange,
+  selection: ConditionChange[],
+  t: ParameterTarget,
+  ctx: ChangeContext,
+): Promise<ChangeEdit> {
+  const { node, label } = t;
+  if (!t.isDataSelection) throw new Error(`Parameter ${label} is not a data selection.`);
+  const fields: string[] = [];
+  for (const sel of selection) {
+    const name = resolveCharacteristic(sel.characteristic, ctx.charRefs, ctx.funcName);
+    if (!sel.constraints?.length) continue;
+    fields.push(`<FieldSelection characteristic="${ctx.alvlRef}/${name}">${await constraintsXml(ctx.client, name, sel.constraints, ctx.uids)}</FieldSelection>`);
+  }
+  // One fieldSelectionSet per table row, as one selectionRange per row for a value.
+  const set = `<fieldSelectionSet>${fields.join('')}</fieldSelectionSet>`;
+  const sets = [...node.body.matchAll(/<fieldSelectionSet\b[^>]*?(?:\/>|>[\s\S]*?<\/fieldSelectionSet>)/g)];
+  const newBody = placeRow(node.body, sets, set, change.row, label);
+  const shown = selection.map((s) => `${s.characteristic.toUpperCase()} (${s.constraints?.length ?? 0})`).join(', ');
+  return {
+    xml: replaceNode(xml, node, `${t.openTag}${newBody}</parameter>`),
+    applied: `parameter ${label}${t.rowNote} = selection on ${shown || 'nothing'}`,
+  };
+}
+
+async function applyValueParameter(xml: string, change: ParameterChange, t: ParameterTarget, ctx: ChangeContext): Promise<ChangeEdit> {
+  const { node, label } = t;
+  if (t.isDataSelection) throw new Error(`Parameter ${label} is a data selection; pass selection instead of a value.`);
+  if (t.isKeyFigureSelection) throw new Error(`Parameter ${label} is a key figure selection; pass key_figures instead of a value.`);
+  const from = await qryValueXml(ctx.client, 'fromValue', change, ctx.uids);
+  const range = `<selectionRange selectionType="areaSelection" operator="Equal">${from}</selectionRange>`;
+
+  // A table parameter keeps its rows column by column: one selectionRange per row in each
+  // field. Replacing the body would collapse every row into one.
+  const rows = [...node.body.matchAll(/<selectionRange\b[^>]*?(?:\/>|>[\s\S]*?<\/selectionRange>)/g)];
+  const newBody = placeRow(node.body, rows, range, change.row, label);
+  const shown = change.variable ? `variable ${change.variable.toUpperCase()}` : JSON.stringify(change.value);
+  return {
+    xml: replaceNode(xml, node, `${t.openTag}${newBody}</parameter>`),
+    applied: `parameter ${label}${t.rowNote} = ${shown}`,
+  };
+}
+
+/** The parameter a change names, refused when it is a structure. */
+function parameterTarget(xml: string, change: ParameterChange, ctx: ChangeContext): ParameterTarget {
+  const span = conditionSpan(xml, ctx.rule)!;
+  const nodes = collectParameters(xml.slice(span.start, span.end), span.start);
+  const node = findParameter(nodes, change.name, ctx.funcName);
+  const label = node.path.join('/');
+  if (node.hasChildren) {
+    throw new Error(`Parameter ${label} is a structure; set its fields instead (e.g. "${label}/FIELD").`);
+  }
+  const paramType = node.openTag.match(/\bparameterType="(\d+)"/)?.[1] ?? '';
+  return {
+    node,
+    label,
+    paramType,
+    isKeyFigureSelection: paramType === '5' || paramType === '2' || /<restriction\b/.test(node.body),
+    isDataSelection: paramType === '3' || /<fieldSelectionSet\b/.test(node.body),
+    openTag: node.openTag.replace(/\s*\/>$/, '>'),
+    rowNote: change.row !== undefined ? ` row ${change.row}` : '',
+  };
+}
+
+async function applyParameter(xml: string, change: ParameterChange, ctx: ChangeContext): Promise<ChangeEdit> {
+  const kinds = [change.value !== undefined || !!change.variable, !!change.key_figures, !!change.selection].filter(Boolean);
+  if (kinds.length !== 1) {
+    throw new Error(`Parameter ${change.name} needs exactly one of value, variable, key_figures or selection.`);
+  }
+  const target = parameterTarget(xml, change, ctx);
+  if (change.key_figures && target.paramType === '2') {
+    return applyInfoObjectParameter(xml, change, change.key_figures, target, ctx);
+  }
+  if (change.key_figures) return applyKeyFigureSelection(xml, change.key_figures, target, ctx);
+  if (change.selection) return applyDataSelection(xml, change, change.selection, target, ctx);
+  return applyValueParameter(xml, change, target, ctx);
+}
+
 /**
  * Applies the requested changes to a GET body. Exported so the edits can be checked without a
  * system; the variable lookups are the only calls it makes.
@@ -329,165 +557,34 @@ export async function applyPlanningFunctionChanges(
   let xml = xmlIn;
   const applied: string[] = [];
   const funcName = xml.match(/<bwPlanningService:planningService\b[^>]*?\bname="([^"]*)"/)?.[1] ?? '';
-  const rule = changes.rule ?? 1;
-  const uids = new Map<string, string>();
 
   if (changes.description !== undefined) {
-    const replaced = xml.replace(
-      /(<description\b[^>]*?\blabel=")[^"]*(")/,
-      `$1${escapeXmlAttr(changes.description)}$2`
-    );
-    if (replaced === xml && !/<description\b[^>]*?\blabel="/.test(xml)) {
-      throw new Error(`Planning Function ${funcName} has no description element to change.`);
-    }
-    xml = replaced;
+    xml = applyDescription(xml, changes.description, funcName);
     applied.push('description');
   }
 
-  const charRefs = [...xml.matchAll(/<charUsage\b[^>]*?\binfoObject="([^"]*)"/g)].map((m) => refName(m[1]));
-  const alvlRef = xml.match(/<charUsage\b[^>]*?\binfoObject="([^"]*\.composite#\/\/)\//)?.[1] ?? '';
+  const ctx: ChangeContext = {
+    client,
+    funcName,
+    rule: changes.rule ?? 1,
+    uids: new Map<string, string>(),
+    charRefs: [...xml.matchAll(/<charUsage\b[^>]*?\binfoObject="([^"]*)"/g)].map((m) => refName(m[1])),
+    alvlRef: xml.match(/<charUsage\b[^>]*?\binfoObject="([^"]*\.composite#\/\/)\//)?.[1] ?? '',
+    keyFigureNames,
+  };
 
-  for (const change of changes.charUsage ?? []) {
-    if (!(CHAR_USAGES as readonly string[]).includes(change.usage)) {
-      throw new Error(`Unknown characteristic usage "${change.usage}". Use one of: ${CHAR_USAGES.join(', ')}.`);
-    }
-    const name = resolveCharacteristic(change.characteristic, charRefs, funcName);
-    const re = new RegExp(`<charUsage\\b[^>]*?\\binfoObject="[^"]*/${escapeRegex(name)}"[^>]*?/?>`);
-    const tag = xml.match(re)?.[0];
-    if (!tag) throw new Error(`Characteristic usage of ${name} not found in Planning Function ${funcName}.`);
-    // The backend decides per function type and level which characteristics a function may
-    // change — a forecast only its time characteristic — and saves anything else with a
-    // follow-up error that points elsewhere.
-    if (change.usage === 'FIELDS_TO_BE_CHANGED' && /\bisChangeable="false"/.test(tag)) {
-      const changeable = [...xml.matchAll(/<charUsage\b[^>]*?\binfoObject="([^"]*)"[^>]*?\bisChangeable="true"/g)].map((m) => refName(m[1]));
-      throw new Error(
-        `${name} cannot be a characteristic to be changed in Planning Function ${funcName}: its function type ` +
-        `does not allow it on this aggregation level. Changeable: ${changeable.join(', ') || 'none'}.`
-      );
-    }
-    xml = xml.replace(tag, tag.replace(/\bfieldUsage="[^"]*"/, `fieldUsage="${change.usage}"`));
-    applied.push(`char_usage ${name} = ${change.usage}`);
-  }
+  const record = (edit: ChangeEdit): void => {
+    xml = edit.xml;
+    applied.push(edit.applied);
+  };
 
-  if ((changes.conditions?.length ?? 0) > 0 || (changes.parameters?.length ?? 0) > 0) {
-    if (!conditionSpan(xml, rule)) {
-      const count = [...xml.matchAll(/<condition>/g)].length;
-      throw new Error(`Planning Function ${funcName} has ${count} rule(s); rule ${rule} does not exist.`);
-    }
-  }
+  for (const change of changes.charUsage ?? []) record(applyCharUsage(xml, change, ctx));
 
-  for (const change of changes.conditions ?? []) {
-    const name = resolveCharacteristic(change.characteristic, charRefs, funcName);
-    const span = conditionSpan(xml, rule)!;
-    const body = xml.slice(span.start, span.end);
-    const existingRe = new RegExp(
-      `<fieldSelection\\b[^>]*?\\bcharacteristic="[^"]*/${escapeRegex(name)}"[^>]*>[\\s\\S]*?</fieldSelection>`
-    );
-    const existing = body.match(existingRe);
-    const constraints = change.constraints ?? [];
+  assertRuleExists(xml, changes, ctx);
 
-    let element = '';
-    if (constraints.length > 0) {
-      element =
-        `<fieldSelection characteristic="${alvlRef}/${name}">` +
-        `${await constraintsXml(client, name, constraints, uids)}</fieldSelection>`;
-    }
+  for (const change of changes.conditions ?? []) record(await applyCondition(xml, change, ctx));
 
-    if (existing && existing.index !== undefined) {
-      const at = span.start + existing.index;
-      xml = xml.slice(0, at) + element + xml.slice(at + existing[0].length);
-      applied.push(element ? `condition ${name} replaced` : `condition ${name} removed`);
-    } else if (element) {
-      // Conditions precede the parameters inside a rule.
-      const lastSel = [...body.matchAll(/<\/fieldSelection>/g)].pop();
-      const at = lastSel?.index !== undefined ? span.start + lastSel.index + lastSel[0].length : span.start;
-      xml = xml.slice(0, at) + element + xml.slice(at);
-      applied.push(`condition ${name} added`);
-    } else {
-      applied.push(`condition ${name} not present, nothing removed`);
-    }
-  }
-
-  for (const change of changes.parameters ?? []) {
-    const kinds = [change.value !== undefined || !!change.variable, !!change.key_figures, !!change.selection].filter(Boolean);
-    if (kinds.length !== 1) {
-      throw new Error(`Parameter ${change.name} needs exactly one of value, variable, key_figures or selection.`);
-    }
-    const span = conditionSpan(xml, rule)!;
-    const nodes = collectParameters(xml.slice(span.start, span.end), span.start);
-    const node = findParameter(nodes, change.name, funcName);
-    const label = node.path.join('/');
-    if (node.hasChildren) {
-      throw new Error(`Parameter ${label} is a structure; set its fields instead (e.g. "${label}/FIELD").`);
-    }
-    const paramType = node.openTag.match(/\bparameterType="(\d+)"/)?.[1] ?? '';
-    const isKeyFigureSelection = paramType === '5' || paramType === '2' || /<restriction\b/.test(node.body);
-    const isDataSelection = paramType === '3' || /<fieldSelectionSet\b/.test(node.body);
-    const openTag = node.openTag.replace(/\s*\/>$/, '>');
-    const rowNote = change.row !== undefined ? ` row ${change.row}` : '';
-
-    // An InfoObject parameter names one key figure, in a table one per row, with the same
-    // restriction element a key figure selection uses.
-    if (change.key_figures && paramType === '2') {
-      if (change.key_figures.length !== 1 || change.key_figures[0] === '*') {
-        throw new Error(`Parameter ${label} takes exactly one key figure${node.path.length > 1 ? ' per row' : ''}.`);
-      }
-      const kyf = resolveKeyFigure(change.key_figures[0], keyFigureNames, funcName);
-      const restriction = `<restriction characteristic="${alvlRef}/${kyf}" initialValuesUsed="true"/>`;
-      const existing = [...node.body.matchAll(/<restriction\b[^>]*?(?:\/>|>[\s\S]*?<\/restriction>)/g)];
-      const newBody = placeRow(node.body, existing, restriction, change.row, label);
-      xml = xml.slice(0, node.start) + `${openTag}${newBody}</parameter>` + xml.slice(node.end);
-      applied.push(`parameter ${label}${rowNote} = ${kyf}`);
-      continue;
-    }
-
-    if (change.key_figures) {
-      if (!isKeyFigureSelection) throw new Error(`Parameter ${label} is not a key figure selection.`);
-      const all = change.key_figures.length === 1 && change.key_figures[0] === '*';
-      if (!all && change.key_figures.length === 0) throw new Error(`Parameter ${label}: name at least one key figure, or "*" for all.`);
-      // Either every key figure, flagged on the element, or one restriction per key figure.
-      const bare = openTag.replace(/\s+allKeyfigures="[^"]*"/, '');
-      const element = all
-        ? bare.replace(/>$/, ' allKeyfigures="true"/>')
-        : `${bare}${change.key_figures
-            .map((k) => `<restriction characteristic="${alvlRef}/${resolveKeyFigure(k, keyFigureNames, funcName)}" initialValuesUsed="true"/>`)
-            .join('')}</parameter>`;
-      xml = xml.slice(0, node.start) + element + xml.slice(node.end);
-      applied.push(`parameter ${label} = ${all ? 'all key figures' : change.key_figures.map((k) => resolveKeyFigure(k, keyFigureNames, funcName)).join(', ')}`);
-      continue;
-    }
-
-    if (change.selection) {
-      if (!isDataSelection) throw new Error(`Parameter ${label} is not a data selection.`);
-      const fields: string[] = [];
-      for (const sel of change.selection) {
-        const name = resolveCharacteristic(sel.characteristic, charRefs, funcName);
-        if (!sel.constraints?.length) continue;
-        fields.push(`<FieldSelection characteristic="${alvlRef}/${name}">${await constraintsXml(client, name, sel.constraints, uids)}</FieldSelection>`);
-      }
-      // One fieldSelectionSet per table row, as one selectionRange per row for a value.
-      const set = `<fieldSelectionSet>${fields.join('')}</fieldSelectionSet>`;
-      const sets = [...node.body.matchAll(/<fieldSelectionSet\b[^>]*?(?:\/>|>[\s\S]*?<\/fieldSelectionSet>)/g)];
-      const newBody = placeRow(node.body, sets, set, change.row, label);
-      xml = xml.slice(0, node.start) + `${openTag}${newBody}</parameter>` + xml.slice(node.end);
-      const shown = change.selection.map((s) => `${s.characteristic.toUpperCase()} (${s.constraints?.length ?? 0})`).join(', ');
-      applied.push(`parameter ${label}${rowNote} = selection on ${shown || 'nothing'}`);
-      continue;
-    }
-
-    if (isDataSelection) throw new Error(`Parameter ${label} is a data selection; pass selection instead of a value.`);
-    if (isKeyFigureSelection) throw new Error(`Parameter ${label} is a key figure selection; pass key_figures instead of a value.`);
-    const from = await qryValueXml(client, 'fromValue', change, uids);
-    const range = `<selectionRange selectionType="areaSelection" operator="Equal">${from}</selectionRange>`;
-
-    // A table parameter keeps its rows column by column: one selectionRange per row in each
-    // field. Replacing the body would collapse every row into one.
-    const rows = [...node.body.matchAll(/<selectionRange\b[^>]*?(?:\/>|>[\s\S]*?<\/selectionRange>)/g)];
-    const newBody = placeRow(node.body, rows, range, change.row, label);
-    xml = xml.slice(0, node.start) + `${openTag}${newBody}</parameter>` + xml.slice(node.end);
-    const shown = change.variable ? `variable ${change.variable.toUpperCase()}` : JSON.stringify(change.value);
-    applied.push(`parameter ${label}${rowNote} = ${shown}`);
-  }
+  for (const change of changes.parameters ?? []) record(await applyParameter(xml, change, ctx));
 
   return { xml, applied };
 }

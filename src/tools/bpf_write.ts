@@ -17,6 +17,7 @@ import {
   type BpfClient,
   type Json,
   type Property,
+  type StoredGroup,
   type VariableAssignment,
   type VersionRow,
   type WebAssignment,
@@ -302,6 +303,15 @@ export interface UpdateTemplateArgs extends TemplateTarget {
   only_process_owner_reopen?: boolean;
 }
 
+/** The process owners after the change: users and teams not passed are kept as they are. */
+function updatedOwners(t: Json, args: UpdateTemplateArgs): Json[] {
+  const current = Array.isArray(t.PeopleAssignments) ? (t.PeopleAssignments as Json[]) : [];
+  const users = args.owners !== undefined ? people(args.owners) : current.filter((p) => p.IsTeam !== true);
+  const teams = args.owner_teams !== undefined ? people([], args.owner_teams) : current.filter((p) => p.IsTeam === true);
+  if (users.length + teams.length === 0) throw new Error('A template needs at least one process owner.');
+  return [...users, ...teams];
+}
+
 export async function bwUpdateBpfTemplate(client: BpfClient, args: UpdateTemplateArgs): Promise<string> {
   const draft = await openDraft(client, args);
   const t = draft.template;
@@ -318,11 +328,7 @@ export async function bwUpdateBpfTemplate(client: BpfClient, args: UpdateTemplat
     draft.notes.push('The context bars of the existing workspaces were not changed; they still show the previous identity dimensions.');
   }
   if (args.owners !== undefined || args.owner_teams !== undefined) {
-    const current = Array.isArray(t.PeopleAssignments) ? (t.PeopleAssignments as Json[]) : [];
-    const users = args.owners !== undefined ? people(args.owners) : current.filter((p) => p.IsTeam !== true);
-    const teams = args.owner_teams !== undefined ? people([], args.owner_teams) : current.filter((p) => p.IsTeam === true);
-    if (users.length + teams.length === 0) throw new Error('A template needs at least one process owner.');
-    t.PeopleAssignments = [...users, ...teams];
+    t.PeopleAssignments = updatedOwners(t, args);
     changed.push('process owners');
   }
   if (args.check_current_step_only !== undefined) {
@@ -424,6 +430,41 @@ export interface AddActivityArgs extends TemplateTarget {
   pattern_activity?: string | number;
 }
 
+/**
+ * The activity whose workspace the new one is built after. The workspace is built after one that
+ * exists: its context bar entries cannot be built from nothing.
+ */
+async function findPatternActivity(client: BpfClient, args: AddActivityArgs, template: Json, dimension: string): Promise<Json | undefined> {
+  let patternTemplate = template;
+  if (args.pattern_template_id && upper(args.pattern_template_id) !== upper(args.template_id)) {
+    patternTemplate = (await loadTemplate(client, args.environment, args.pattern_template_id, { resolveActions: false })).template;
+  }
+  const candidates = sortedActivities(patternTemplate).filter((a) => roleResource(a, 'O'));
+  return args.pattern_activity !== undefined
+    ? findActivity(sortedActivities(patternTemplate), args.pattern_activity)
+    : (candidates.find((a) => drivingDimensions(a).some((d) => upper(d) === dimension)) ?? candidates[0]);
+}
+
+/** OpenCriteria of a new activity: "M" falls back to "A" where it cannot hold, unless it was asked for. */
+function newActivityOpenCriteria(
+  args: AddActivityArgs,
+  patternActivity: Json,
+  previous: Json | undefined,
+  dimension: string,
+  members: string[],
+): { openCriteria: string; criteriaNotes: string[] } {
+  const openCriteria = args.open_criteria ?? (text(patternActivity.OpenCriteria) || 'M');
+  const criteriaNotes: string[] = [];
+  if (openCriteria !== 'M') return { openCriteria, criteriaNotes };
+  const problem = matchedCriteriaProblem(previous, dimension, members);
+  if (problem && args.open_criteria !== undefined) {
+    throw new Error(`Nothing was added: open_criteria "M" opens an activity member by member after the preceding activity, and ${problem}. Use "A" (opens when all preceding activities are completed).`);
+  }
+  if (!problem) return { openCriteria, criteriaNotes };
+  criteriaNotes.push(`OpenCriteria was set to A (opens when all preceding activities are completed): M is not possible here, because ${problem}.`);
+  return { openCriteria: 'A', criteriaNotes };
+}
+
 export async function bwAddBpfActivity(client: BpfClient, args: AddActivityArgs): Promise<string> {
   const key = templateKey(args.environment, args.template_id);
   const name = args.name.trim();
@@ -438,16 +479,7 @@ export async function bwAddBpfActivity(client: BpfClient, args: AddActivityArgs)
     throw new Error(`Template ${key} already has an activity called "${name}"; nothing was added.`);
   }
 
-  // The workspace is built after one that exists: its context bar entries cannot be built from nothing.
-  let patternTemplate = draft.template;
-  if (args.pattern_template_id && upper(args.pattern_template_id) !== upper(args.template_id)) {
-    patternTemplate = (await loadTemplate(client, args.environment, args.pattern_template_id, { resolveActions: false })).template;
-  }
-  const candidates = sortedActivities(patternTemplate).filter((a) => roleResource(a, 'O'));
-  const patternActivity =
-    args.pattern_activity !== undefined
-      ? findActivity(sortedActivities(patternTemplate), args.pattern_activity)
-      : (candidates.find((a) => drivingDimensions(a).some((d) => upper(d) === dimension)) ?? candidates[0]);
+  const patternActivity = await findPatternActivity(client, args, draft.template, dimension);
   const patternId = patternActivity ? roleResource(patternActivity, 'O') : '';
   if (!patternActivity || !patternId) {
     throw new Error(
@@ -468,18 +500,13 @@ export async function bwAddBpfActivity(client: BpfClient, args: AddActivityArgs)
 
   const draftActivity: Json = {};
   const placed = insertAt(activities, draftActivity, args.position);
-  let openCriteria = args.open_criteria ?? (text(patternActivity.OpenCriteria) || 'M');
-  const criteriaNotes: string[] = [];
-  if (openCriteria === 'M') {
-    const problem = matchedCriteriaProblem(placed[placed.indexOf(draftActivity) - 1], dimension, members);
-    if (problem && args.open_criteria !== undefined) {
-      throw new Error(`Nothing was added: open_criteria "M" opens an activity member by member after the preceding activity, and ${problem}. Use "A" (opens when all preceding activities are completed).`);
-    }
-    if (problem) {
-      openCriteria = 'A';
-      criteriaNotes.push(`OpenCriteria was set to A (opens when all preceding activities are completed): M is not possible here, because ${problem}.`);
-    }
-  }
+  const { openCriteria, criteriaNotes } = newActivityOpenCriteria(
+    args,
+    patternActivity,
+    placed[placed.indexOf(draftActivity) - 1],
+    dimension,
+    members,
+  );
 
   const resourceId = await createWorkspace(client, args.environment, built.resource);
   Object.assign(draftActivity, {
@@ -521,10 +548,8 @@ export interface UpdateActivityArgs extends TemplateTarget {
   open_criteria?: string;
 }
 
-export async function bwUpdateBpfActivity(client: BpfClient, args: UpdateActivityArgs): Promise<string> {
-  const draft = await openDraft(client, args);
-  const activity = findActivity(sortedActivities(draft.template), args.activity);
-  const was = text(activity.ActivityName);
+/** Sets the plain settings of an activity that are passed, and names what changed. */
+function applyActivitySettings(activity: Json, args: UpdateActivityArgs): string[] {
   const changed: string[] = [];
   if (args.new_name !== undefined && args.new_name.trim()) {
     activity.ActivityName = args.new_name.trim();
@@ -546,40 +571,70 @@ export async function bwUpdateBpfActivity(client: BpfClient, args: UpdateActivit
     activity.OpenCriteria = args.open_criteria;
     changed.push('OpenCriteria');
   }
+  return changed;
+}
+
+/** Replaces the driving dimension or its members by single values, and names what changed. */
+function applyDriverDimension(
+  activity: Json,
+  memberArgs: string[] | undefined,
+  newDimension: string | undefined,
+  dimensionChanges: boolean,
+  notes: string[],
+): string {
+  const members = cleanList(memberArgs);
+  if (members.length === 0) throw new Error('members is required with a new driving dimension, and must not be empty: the values of the driving dimension in internal format.');
+  if (!newDimension) throw new Error('The activity has no driving dimension; pass driving_dimension with members.');
+  const current = Array.isArray(activity.DriverDims) ? (activity.DriverDims as Json[]) : [];
+  const replaced = current.flatMap((d) => [
+    ...(Array.isArray(d.HierarchyMemberSets) ? (d.HierarchyMemberSets as Json[]) : []).filter((s) => (text(s.Formula) || 'F') !== 'F' || text(s.HierName)),
+    ...(Array.isArray(d.AttributeMemberSets) && dimensionChanges ? (d.AttributeMemberSets as Json[]) : []),
+  ]);
+  if (replaced.length > 0) {
+    notes.push(`The activity selected its members through ${replaced.length} hierarchy or attribute selection(s); these were replaced by the single values given.`);
+  }
+  const fresh = buildDriverDim(newDimension, members);
+  activity.DriverDims = dimensionChanges || current.length === 0 ? [fresh] : [{ ...current[0], HierarchyMemberSets: fresh.HierarchyMemberSets }, ...current.slice(1)];
+  return dimensionChanges ? 'driving dimension and members' : 'members';
+}
+
+/** The context bar of the workspaces shows the driving dimension, so it follows the change. */
+async function followDrivingDimension(
+  client: BpfClient,
+  environment: string,
+  draft: Draft,
+  activity: Json,
+  newDimension: string,
+  oldDimension: string | undefined,
+): Promise<void> {
+  const pool = (await readableWorkspaces(client, environment, draft.template)).flatMap((w) => workspaceContextItems(w));
+  const dims = [...identityDimensions(draft.template)];
+  if (!dims.some((d) => upper(d) === upper(newDimension))) dims.push(newDimension);
+  const { items, notes } = buildContextItems(pool, dims, oldDimension);
+  for (const role of Array.isArray(activity.ActivityRoles) ? (activity.ActivityRoles as Json[]) : []) {
+    const id = text(role.ResourceId).trim();
+    if (!id) continue;
+    await updateWorkspace(client, environment, id, withContextItems(await readWorkspace(client, environment, id), items));
+  }
+  draft.notes.push(...notes);
+}
+
+export async function bwUpdateBpfActivity(client: BpfClient, args: UpdateActivityArgs): Promise<string> {
+  const draft = await openDraft(client, args);
+  const activity = findActivity(sortedActivities(draft.template), args.activity);
+  const was = text(activity.ActivityName);
+  const changed = applyActivitySettings(activity, args);
 
   const oldDimension = drivingDimensions(activity)[0];
   const newDimension = args.driving_dimension !== undefined ? upper(args.driving_dimension) : oldDimension;
   const dimensionChanges = newDimension !== undefined && upper(newDimension) !== upper(oldDimension ?? '');
   if (dimensionChanges || args.members !== undefined) {
-    const members = cleanList(args.members);
-    if (members.length === 0) throw new Error('members is required with a new driving dimension, and must not be empty: the values of the driving dimension in internal format.');
-    if (!newDimension) throw new Error('The activity has no driving dimension; pass driving_dimension with members.');
-    const current = Array.isArray(activity.DriverDims) ? (activity.DriverDims as Json[]) : [];
-    const replaced = current.flatMap((d) => [
-      ...(Array.isArray(d.HierarchyMemberSets) ? (d.HierarchyMemberSets as Json[]) : []).filter((s) => (text(s.Formula) || 'F') !== 'F' || text(s.HierName)),
-      ...(Array.isArray(d.AttributeMemberSets) && dimensionChanges ? (d.AttributeMemberSets as Json[]) : []),
-    ]);
-    if (replaced.length > 0) {
-      draft.notes.push(`The activity selected its members through ${replaced.length} hierarchy or attribute selection(s); these were replaced by the single values given.`);
-    }
-    const fresh = buildDriverDim(newDimension, members);
-    activity.DriverDims = dimensionChanges || current.length === 0 ? [fresh] : [{ ...current[0], HierarchyMemberSets: fresh.HierarchyMemberSets }, ...current.slice(1)];
-    changed.push(dimensionChanges ? 'driving dimension and members' : 'members');
+    changed.push(applyDriverDimension(activity, args.members, newDimension, dimensionChanges, draft.notes));
   }
   if (changed.length === 0) throw new Error('Nothing to change: pass new_name, instruction, driving_dimension, members, allow_reopen, require_review or open_criteria.');
 
   if (dimensionChanges && newDimension) {
-    // The context bar of the workspaces shows the driving dimension, so it follows the change.
-    const pool = (await readableWorkspaces(client, args.environment, draft.template)).flatMap((w) => workspaceContextItems(w));
-    const dims = [...identityDimensions(draft.template)];
-    if (!dims.some((d) => upper(d) === upper(newDimension))) dims.push(newDimension);
-    const { items, notes } = buildContextItems(pool, dims, oldDimension);
-    for (const role of Array.isArray(activity.ActivityRoles) ? (activity.ActivityRoles as Json[]) : []) {
-      const id = text(role.ResourceId).trim();
-      if (!id) continue;
-      await updateWorkspace(client, args.environment, id, withContextItems(await readWorkspace(client, args.environment, id), items));
-    }
-    draft.notes.push(...notes);
+    await followDrivingDimension(client, args.environment, draft, activity, newDimension, oldDimension);
   }
   await saveDraft(client, args, draft.template);
   return answer(client, args, `Changed ${changed.join(', ')} of activity "${was}".`, draft.notes);
@@ -681,85 +736,96 @@ function refuseForeign(type: ActionType, spec: ActionSpec): void {
   }
 }
 
-/** The properties of an action from the convenience parameters, with what stays without a value. */
-async function resolveProperties(
-  client: BpfClient,
-  environment: string,
-  ctx: ActionContext,
-  type: ActionType,
-  spec: ActionSpec,
-  existing?: Json,
-): Promise<{ properties: Property[]; notes: string[] }> {
-  refuseForeign(type, spec);
+/** What the property builders of the action types share. */
+interface PropertyInputs {
+  client: BpfClient;
+  environment: string;
+  ctx: ActionContext;
+  spec: ActionSpec;
+  existing?: Json;
+  stored: Property[];
+  storedValue: (name: string) => string | undefined;
+  contextDimensions: Set<string>;
+}
+
+type ResolvedProperties = { properties: Property[]; notes: string[] };
+
+/** The layout of a variable group is taken from a stored one: this action, this workspace, the template. */
+async function variableGroupPatterns(inputs: PropertyInputs): Promise<StoredGroup[]> {
+  const { client, environment, ctx, stored } = inputs;
+  let patterns = [...storedGroups(stored), ...ctx.actions.flatMap((a) => storedGroups(actionProperties(a)))];
+  if (patterns.length === 0) {
+    patterns = (await readableWorkspaces(client, environment, ctx.draft.template)).flatMap((w) =>
+      workspaceActions(w).flatMap((a) => storedGroups(actionProperties(a))),
+    );
+  }
+  return patterns;
+}
+
+async function resolveReportProperties(inputs: PropertyInputs, type: 'open_workbook' | 'open_query'): Promise<ResolvedProperties> {
+  const { client, spec, stored, storedValue, contextDimensions } = inputs;
   const notes: string[] = [];
-  const stored = existing ? actionProperties(existing) : [];
-  const storedValue = (name: string): string | undefined => stored.find((p) => p.PROPERTY_NAME === name)?.PROPERTY_VALUE;
-  const contextDimensions = new Set([...identityDimensions(ctx.draft.template), ...drivingDimensions(ctx.activity)].map(upper));
+  const kind = type === 'open_query' ? 'query' : 'workbook';
+  const objectName = (type === 'open_query' ? spec.query : spec.workbook) ?? storedValue('name');
+  if (!objectName?.trim()) throw new Error(`${kind} is required: the technical name of the ${kind} the action opens.`);
+  const { groups } = await readReportVariables(client, objectName, kind);
+  const merge = spec.merge_variables ?? storedValue('merge') !== 'false';
 
-  if (type === 'open_workbook' || type === 'open_query') {
-    const kind = type === 'open_query' ? 'query' : 'workbook';
-    const objectName = (type === 'open_query' ? spec.query : spec.workbook) ?? storedValue('name');
-    if (!objectName?.trim()) throw new Error(`${kind} is required: the technical name of the ${kind} the action opens.`);
-    const { groups } = await readReportVariables(client, objectName, kind);
-    const merge = spec.merge_variables ?? storedValue('merge') !== 'false';
-
-    // The layout of a variable group is taken from a stored one: this action, this workspace, the template.
-    let patterns = [...storedGroups(stored), ...ctx.actions.flatMap((a) => storedGroups(actionProperties(a)))];
-    if (patterns.length === 0) {
-      patterns = (await readableWorkspaces(client, environment, ctx.draft.template)).flatMap((w) =>
-        workspaceActions(w).flatMap((a) => storedGroups(actionProperties(a))),
-      );
-    }
-    const shape = groupShapeFrom(patterns);
-    if (shape.assumed) {
-      notes.push(
-        'No workbook or query action is stored in this template to take the layout of a variable group from, so the group was ' +
-          'written with the documented field names (groupId, groupName, variables). Check the action in the web client.',
-      );
-    }
-    const sameObject = upper(storedValue('name') ?? '') === upper(objectName);
-    const kept = new Map<string, Json>();
-    if (sameObject) for (const g of storedGroups(stored)) for (const v of g.variables) kept.set(upper(text(v.name)), v);
-
-    const built = buildReportProperties({
-      objectName,
-      merge,
-      groups,
-      assignments: spec.variables ?? [],
-      contextDimensions,
-      shape,
-      existing: kept,
-    });
-    for (const v of built.notPrefilled) {
-      notes.push(
-        `WARNING: variable ${v.name}${v.mandatory ? ' is MANDATORY and' : ''} gets neither the context nor a value. ` +
-          `The ${kind} asks for it on opening; name it in variables to prefill it.`,
-      );
-    }
-    return { properties: built.properties, notes };
+  const shape = groupShapeFrom(await variableGroupPatterns(inputs));
+  if (shape.assumed) {
+    notes.push(
+      'No workbook or query action is stored in this template to take the layout of a variable group from, so the group was ' +
+        'written with the documented field names (groupId, groupName, variables). Check the action in the web client.',
+    );
   }
+  const sameObject = upper(storedValue('name') ?? '') === upper(objectName);
+  const kept = new Map<string, Json>();
+  if (sameObject) for (const g of storedGroups(stored)) for (const v of g.variables) kept.set(upper(text(v.name)), v);
 
-  if (type === 'open_web_application') {
-    let want = { role: spec.role, instance: spec.instance, alias: spec.alias };
-    if (want.role === undefined && want.instance === undefined && want.alias === undefined) {
-      let link: Json | undefined;
-      try {
-        link = JSON.parse(storedValue('linkId') ?? '') as Json;
-      } catch {
-        // No application stored.
-      }
-      if (!link) throw new Error('role and instance (or alias) are required: the registered web application the action opens.');
-      want = { role: text(ci(link, 'role')), instance: text(ci(link, 'instance')), alias: undefined };
-    }
-    const { entries } = await readWebApplications(client);
-    const entry = findWebApplication(entries, want);
-    const { parameters } = await readWebParameters(client, entry);
-    const kept = new Map(stored.filter((p) => p.PROPERTY_NAME !== 'linkId').map((p) => [p.PROPERTY_NAME, p.PROPERTY_VALUE]));
-    const built = buildWebApplicationProperties(entry, parameters, spec.parameters ?? [], contextDimensions, kept);
-    for (const p of built.notPrefilled) notes.push(`WARNING: parameter ${p} gets neither the context nor a value; name it in parameters to prefill it.`);
-    return { properties: built.properties, notes };
+  const built = buildReportProperties({
+    objectName,
+    merge,
+    groups,
+    assignments: spec.variables ?? [],
+    contextDimensions,
+    shape,
+    existing: kept,
+  });
+  for (const v of built.notPrefilled) {
+    notes.push(
+      `WARNING: variable ${v.name}${v.mandatory ? ' is MANDATORY and' : ''} gets neither the context nor a value. ` +
+        `The ${kind} asks for it on opening; name it in variables to prefill it.`,
+    );
   }
+  return { properties: built.properties, notes };
+}
 
+async function resolveWebApplicationProperties(inputs: PropertyInputs): Promise<ResolvedProperties> {
+  const { client, spec, stored, storedValue, contextDimensions } = inputs;
+  const notes: string[] = [];
+  let want = { role: spec.role, instance: spec.instance, alias: spec.alias };
+  if (want.role === undefined && want.instance === undefined && want.alias === undefined) {
+    let link: Json | undefined;
+    try {
+      link = JSON.parse(storedValue('linkId') ?? '') as Json;
+    } catch {
+      // No application stored.
+    }
+    if (!link) throw new Error('role and instance (or alias) are required: the registered web application the action opens.');
+    want = { role: text(ci(link, 'role')), instance: text(ci(link, 'instance')), alias: undefined };
+  }
+  const { entries } = await readWebApplications(client);
+  const entry = findWebApplication(entries, want);
+  const { parameters } = await readWebParameters(client, entry);
+  const kept = new Map(stored.filter((p) => p.PROPERTY_NAME !== 'linkId').map((p) => [p.PROPERTY_NAME, p.PROPERTY_VALUE]));
+  const built = buildWebApplicationProperties(entry, parameters, spec.parameters ?? [], contextDimensions, kept);
+  for (const p of built.notPrefilled) notes.push(`WARNING: parameter ${p} gets neither the context nor a value; name it in parameters to prefill it.`);
+  return { properties: built.properties, notes };
+}
+
+function resolveUrlProperties(inputs: PropertyInputs): ResolvedProperties {
+  const { spec, existing, stored } = inputs;
+  const notes: string[] = [];
   if (spec.properties === undefined) {
     if (existing) return { properties: stored, notes };
     throw new Error(
@@ -768,6 +834,33 @@ async function resolveProperties(
     );
   }
   return { properties: spec.properties.map((p) => ({ PROPERTY_NAME: p.name, PROPERTY_VALUE: p.value })), notes };
+}
+
+/** The properties of an action from the convenience parameters, with what stays without a value. */
+async function resolveProperties(
+  client: BpfClient,
+  environment: string,
+  ctx: ActionContext,
+  type: ActionType,
+  spec: ActionSpec,
+  existing?: Json,
+): Promise<ResolvedProperties> {
+  refuseForeign(type, spec);
+  const stored = existing ? actionProperties(existing) : [];
+  const inputs: PropertyInputs = {
+    client,
+    environment,
+    ctx,
+    spec,
+    existing,
+    stored,
+    storedValue: (name: string): string | undefined => stored.find((p) => p.PROPERTY_NAME === name)?.PROPERTY_VALUE,
+    contextDimensions: new Set([...identityDimensions(ctx.draft.template), ...drivingDimensions(ctx.activity)].map(upper)),
+  };
+
+  if (type === 'open_workbook' || type === 'open_query') return resolveReportProperties(inputs, type);
+  if (type === 'open_web_application') return resolveWebApplicationProperties(inputs);
+  return resolveUrlProperties(inputs);
 }
 
 async function saveActions(client: BpfClient, args: ActionTarget, ctx: ActionContext, actions: Json[]): Promise<void> {

@@ -1074,6 +1074,41 @@ export async function readWebParameters(client: BpfClient, entry: Json): Promise
   return { parameters: parseWebParameters(json), raw };
 }
 
+function contextParameterValue(p: WebParameter, source: string, contextDimensions: Set<string>): string {
+  if (source !== 'context') throw new Error(`Parameter ${p.name}: source must be "context".`);
+  if (!hasReference(p)) {
+    throw new Error(`Parameter ${p.name} refers to no InfoObject, so the workspace context has nothing to fill it with. Pass a value.`);
+  }
+  if (!contextDimensions.has(upper(p.referenceValue))) {
+    throw new Error(
+      `Parameter ${p.name} cannot be filled from the context: ${p.referenceValue} is neither an identity dimension of the ` +
+        `template nor the driving dimension of the activity (${[...contextDimensions].join(', ') || 'none'}). Pass a member instead.`,
+    );
+  }
+  return CONTEXT_MARKER;
+}
+
+function memberParameterValue(p: WebParameter, member: Json): string {
+  if (!hasReference(p)) throw new Error(`Parameter ${p.name} refers to no InfoObject and takes a text: pass value, not member.`);
+  const missing = MEMBER_KEYS.filter((k) => !(k in member));
+  if (missing.length > 0) {
+    throw new Error(`Parameter ${p.name}: the member lacks ${missing.join(', ')}. A member is the object the value help returns, with at least ${MEMBER_KEYS.join(', ')}.`);
+  }
+  return JSON.stringify(member);
+}
+
+/** The stored value of one named parameter: the context marker, a member, or a text. */
+function webParameterValue(p: WebParameter, a: WebAssignment, contextDimensions: Set<string>): string {
+  const set = [a.source !== undefined, a.value !== undefined, a.member !== undefined].filter(Boolean).length;
+  if (set !== 1) throw new Error(`Parameter ${p.name}: pass exactly one of source "context", value or member.`);
+  if (a.source !== undefined) return contextParameterValue(p, a.source, contextDimensions);
+  if (a.member !== undefined) return memberParameterValue(p, a.member);
+  if (hasReference(p)) {
+    throw new Error(`Parameter ${p.name} refers to InfoObject ${p.referenceValue}: pass source "context" or a member, not a text.`);
+  }
+  return text(a.value);
+}
+
 /**
  * The properties of a web application action: the registered entry as `linkId`, then one
  * property per parameter that is given something. A parameter that refers to an InfoObject is
@@ -1106,35 +1141,7 @@ export function buildWebApplicationProperties(
       else notPrefilled.push(p.name);
       continue;
     }
-    const set = [a.source !== undefined, a.value !== undefined, a.member !== undefined].filter(Boolean).length;
-    if (set !== 1) throw new Error(`Parameter ${p.name}: pass exactly one of source "context", value or member.`);
-    let value: string;
-    if (a.source !== undefined) {
-      if (a.source !== 'context') throw new Error(`Parameter ${p.name}: source must be "context".`);
-      if (!hasReference(p)) {
-        throw new Error(`Parameter ${p.name} refers to no InfoObject, so the workspace context has nothing to fill it with. Pass a value.`);
-      }
-      if (!contextDimensions.has(upper(p.referenceValue))) {
-        throw new Error(
-          `Parameter ${p.name} cannot be filled from the context: ${p.referenceValue} is neither an identity dimension of the ` +
-            `template nor the driving dimension of the activity (${[...contextDimensions].join(', ') || 'none'}). Pass a member instead.`,
-        );
-      }
-      value = CONTEXT_MARKER;
-    } else if (a.member !== undefined) {
-      if (!hasReference(p)) throw new Error(`Parameter ${p.name} refers to no InfoObject and takes a text: pass value, not member.`);
-      const missing = MEMBER_KEYS.filter((k) => !(k in (a.member as Json)));
-      if (missing.length > 0) {
-        throw new Error(`Parameter ${p.name}: the member lacks ${missing.join(', ')}. A member is the object the value help returns, with at least ${MEMBER_KEYS.join(', ')}.`);
-      }
-      value = JSON.stringify(a.member);
-    } else {
-      if (hasReference(p)) {
-        throw new Error(`Parameter ${p.name} refers to InfoObject ${p.referenceValue}: pass source "context" or a member, not a text.`);
-      }
-      value = text(a.value);
-    }
-    properties.push({ PROPERTY_NAME: webPropertyName(p), PROPERTY_VALUE: value });
+    properties.push({ PROPERTY_NAME: webPropertyName(p), PROPERTY_VALUE: webParameterValue(p, a, contextDimensions) });
   }
   return { properties, notPrefilled };
 }
@@ -1155,63 +1162,83 @@ const TYPE_TITLES: Record<string, string> = {
   WORKSTATUS_SET: 'Set work status',
 };
 
+function propertyValue(properties: Property[], name: string): string {
+  return properties.find((p) => p.PROPERTY_NAME === name)?.PROPERTY_VALUE ?? '';
+}
+
+/** A workbook or query action: the object, then every stored variable with where its value comes from. */
+function describeReportAction(title: string, properties: Property[], lines: string[], notPrefilled: string[]): void {
+  lines.push(`${title} → ${propertyValue(properties, 'name') || '(no object)'} (merge variables: ${propertyValue(properties, 'merge') || 'not set'})`);
+  const groups = storedGroups(properties);
+  for (const g of groups) {
+    if (groups.length > 1 || g.groupId) lines.push(`  Group ${g.groupId || '(merged)'}${g.groupName ? ` — ${g.groupName}` : ''}`);
+    for (const v of g.variables) describeStoredVariable(v, lines, notPrefilled);
+  }
+  if (groups.length === 0) lines.push('    (no variables stored)');
+}
+
+function describeStoredVariable(v: Json, lines: string[], notPrefilled: string[]): void {
+  const prefill = prefillOf(v);
+  const facts = [text(v.infoObjName), v.isMandatory === true ? 'mandatory' : ''].filter(Boolean).join(', ');
+  const label = `${text(v.name)}${facts ? ` [${facts}]` : ''}`;
+  if (prefill.kind === 'context') lines.push(`    ${label}: from context`);
+  else if (prefill.kind === 'fixed') lines.push(`    ${label}: fixed value ${prefill.values.join(', ')}`);
+  else {
+    lines.push(`    ${label}: NOT PREFILLED — neither context nor a value, the user is asked on opening`);
+    notPrefilled.push(`variable ${text(v.name)}${v.isMandatory === true ? ' (mandatory)' : ''}`);
+  }
+}
+
+/** A stored web application parameter as shown: a member by its key and text, anything else quoted. */
+function shownWebValue(raw: string): string {
+  let shown = `"${raw}"`;
+  if (raw.trim().startsWith('{')) {
+    try {
+      const member = JSON.parse(raw) as Json;
+      const key = text(ci(member, 'extId', 'name', 'uniqueName'));
+      const display = text(ci(member, 'displayName'));
+      shown = display && display !== key ? `${key} (${display})` : key || shown;
+    } catch {
+      // Shown as the stored text.
+    }
+  }
+  return shown;
+}
+
+/** A web application action: the registered application, then every stored parameter. */
+function describeWebApplicationAction(title: string, properties: Property[], lines: string[], notPrefilled: string[]): void {
+  let link: Json = {};
+  try {
+    link = JSON.parse(propertyValue(properties, 'linkId')) as Json;
+  } catch {
+    // Shown as missing below.
+  }
+  const alias = aliasOf(link);
+  lines.push(`${title} → role ${text(ci(link, 'role')) || '?'} / instance ${text(ci(link, 'instance')) || '?'}${alias ? ` / alias ${alias}` : ''}`);
+  for (const p of properties.filter((x) => x.PROPERTY_NAME !== 'linkId')) {
+    const raw = p.PROPERTY_VALUE;
+    if (raw === CONTEXT_MARKER) lines.push(`    ${p.PROPERTY_NAME}: from context`);
+    else if (!raw.trim()) {
+      lines.push(`    ${p.PROPERTY_NAME}: NOT PREFILLED — no value stored`);
+      notPrefilled.push(`parameter ${p.PROPERTY_NAME}`);
+    } else {
+      lines.push(`    ${p.PROPERTY_NAME}: fixed value ${shownWebValue(raw)}`);
+    }
+  }
+}
+
 /** One action resolved: what it opens and where each variable or parameter gets its value from. */
 export function describeAction(action: Json): ActionDescription {
   const task = text(action.TASK_NAME);
   const properties = actionProperties(action);
-  const value = (name: string): string => properties.find((p) => p.PROPERTY_NAME === name)?.PROPERTY_VALUE ?? '';
   const title = `${TYPE_TITLES[task] ?? task} "${text(action.NAME)}"`;
   const lines: string[] = [];
   const notPrefilled: string[] = [];
 
   if (task === 'AO_OPEN_WORKBOOK' || task === 'AO_OPEN_QUERY') {
-    lines.push(`${title} → ${value('name') || '(no object)'} (merge variables: ${value('merge') || 'not set'})`);
-    const groups = storedGroups(properties);
-    for (const g of groups) {
-      if (groups.length > 1 || g.groupId) lines.push(`  Group ${g.groupId || '(merged)'}${g.groupName ? ` — ${g.groupName}` : ''}`);
-      for (const v of g.variables) {
-        const prefill = prefillOf(v);
-        const facts = [text(v.infoObjName), v.isMandatory === true ? 'mandatory' : ''].filter(Boolean).join(', ');
-        const label = `${text(v.name)}${facts ? ` [${facts}]` : ''}`;
-        if (prefill.kind === 'context') lines.push(`    ${label}: from context`);
-        else if (prefill.kind === 'fixed') lines.push(`    ${label}: fixed value ${prefill.values.join(', ')}`);
-        else {
-          lines.push(`    ${label}: NOT PREFILLED — neither context nor a value, the user is asked on opening`);
-          notPrefilled.push(`variable ${text(v.name)}${v.isMandatory === true ? ' (mandatory)' : ''}`);
-        }
-      }
-    }
-    if (groups.length === 0) lines.push('    (no variables stored)');
+    describeReportAction(title, properties, lines, notPrefilled);
   } else if (task === 'OPEN_WEB_APPLICATION') {
-    let link: Json = {};
-    try {
-      link = JSON.parse(value('linkId')) as Json;
-    } catch {
-      // Shown as missing below.
-    }
-    const alias = aliasOf(link);
-    lines.push(`${title} → role ${text(ci(link, 'role')) || '?'} / instance ${text(ci(link, 'instance')) || '?'}${alias ? ` / alias ${alias}` : ''}`);
-    for (const p of properties.filter((x) => x.PROPERTY_NAME !== 'linkId')) {
-      const raw = p.PROPERTY_VALUE;
-      if (raw === CONTEXT_MARKER) lines.push(`    ${p.PROPERTY_NAME}: from context`);
-      else if (!raw.trim()) {
-        lines.push(`    ${p.PROPERTY_NAME}: NOT PREFILLED — no value stored`);
-        notPrefilled.push(`parameter ${p.PROPERTY_NAME}`);
-      } else {
-        let shown = `"${raw}"`;
-        if (raw.trim().startsWith('{')) {
-          try {
-            const member = JSON.parse(raw) as Json;
-            const key = text(ci(member, 'extId', 'name', 'uniqueName'));
-            const display = text(ci(member, 'displayName'));
-            shown = display && display !== key ? `${key} (${display})` : key || shown;
-          } catch {
-            // Shown as the stored text.
-          }
-        }
-        lines.push(`    ${p.PROPERTY_NAME}: fixed value ${shown}`);
-      }
-    }
+    describeWebApplicationAction(title, properties, lines, notPrefilled);
   } else {
     lines.push(title);
     for (const p of properties) lines.push(`    ${p.PROPERTY_NAME} = ${excerpt(p.PROPERTY_VALUE, 200)}`);
@@ -1229,6 +1256,40 @@ export interface LoadedTemplate {
   template: Json;
   /** Workspace resources by resource id; an Error where one could not be read. */
   workspaces: Map<string, Json | Error>;
+}
+
+/** An activity's own settings: name, instruction, driving dimensions, options and id. */
+function activityHeaderLines(a: Json): string[] {
+  const lines = [`${ordinalOf(a)}. [${text(a.ActivityOrdinal)}] ${text(a.ActivityName)}`];
+  if (text(a.ActivityInstruction).trim()) lines.push(`   Instruction: ${text(a.ActivityInstruction).trim()}`);
+  for (const d of Array.isArray(a.DriverDims) ? (a.DriverDims as Json[]) : []) {
+    const members = (Array.isArray(d.HierarchyMemberSets) ? (d.HierarchyMemberSets as Json[]) : []).map((m) => text(m?.Member?.MemberName)).filter(Boolean);
+    lines.push(`   Driving dimension: ${text(d?.DriverDim?.DimName)} — members: ${members.join(', ') || 'none'}`);
+  }
+  if (drivingDimensions(a).length === 0) lines.push('   Driving dimension: none');
+  lines.push(`   AllowReopen: ${a.AllowReopen === true} · OpenCriteria: ${text(a.OpenCriteria) || '(empty)'} · RequireReview: ${a.RequireReview === true}`);
+  if (text(a.ActivityId)) lines.push(`   Activity id: ${text(a.ActivityId)}`);
+  return lines;
+}
+
+/** The workspace of one role of an activity with its actions; actions that pass no context are added to `warnings`. */
+function activityWorkspaceLines(name: string, role: Json, workspaces: Map<string, Json | Error>, warnings: string[]): string[] {
+  const id = text(role.ResourceId);
+  const who = ROLE_LABELS[text(role.HumanRole)] ?? `role ${text(role.HumanRole)}`;
+  const workspace = workspaces.get(id);
+  if (workspace === undefined) return [`   Workspace of the ${who}: ${id || '(none)'}`];
+  if (workspace instanceof Error) return [`   Workspace of the ${who}: ${id} — could not be read: ${workspace.message}`];
+  const context = workspaceContextItems(workspace).map((i) => text(i.dimension)).filter(Boolean);
+  const lines = [`   Workspace of the ${who}: ${id}${text(workspace.name) ? ` "${text(workspace.name)}"` : ''} — context bar: ${context.join(', ') || 'none'}`];
+  const actions = workspaceActions(workspace);
+  if (actions.length === 0) lines.push('     (no actions)');
+  actions.forEach((action, index) => {
+    const described = describeAction(action);
+    lines.push(`     ${actionOrdinal(action) || index + 1}. ${described.lines[0]}`);
+    for (const l of described.lines.slice(1)) lines.push(`      ${l}`);
+    for (const n of described.notPrefilled) warnings.push(`Activity "${name}", action "${text(action.NAME)}": ${n} is not prefilled.`);
+  });
+  return lines;
 }
 
 export function formatTemplate(loaded: LoadedTemplate): string {
@@ -1252,38 +1313,9 @@ export function formatTemplate(loaded: LoadedTemplate): string {
   const activities = sortedActivities(t);
   lines.push(`Activities (${activities.length}):`);
   for (const a of activities) {
-    const name = text(a.ActivityName);
-    lines.push(`${ordinalOf(a)}. [${text(a.ActivityOrdinal)}] ${name}`);
-    if (text(a.ActivityInstruction).trim()) lines.push(`   Instruction: ${text(a.ActivityInstruction).trim()}`);
-    for (const d of Array.isArray(a.DriverDims) ? (a.DriverDims as Json[]) : []) {
-      const members = (Array.isArray(d.HierarchyMemberSets) ? (d.HierarchyMemberSets as Json[]) : []).map((m) => text(m?.Member?.MemberName)).filter(Boolean);
-      lines.push(`   Driving dimension: ${text(d?.DriverDim?.DimName)} — members: ${members.join(', ') || 'none'}`);
-    }
-    if (drivingDimensions(a).length === 0) lines.push('   Driving dimension: none');
-    lines.push(`   AllowReopen: ${a.AllowReopen === true} · OpenCriteria: ${text(a.OpenCriteria) || '(empty)'} · RequireReview: ${a.RequireReview === true}`);
-    if (text(a.ActivityId)) lines.push(`   Activity id: ${text(a.ActivityId)}`);
+    lines.push(...activityHeaderLines(a));
     for (const role of Array.isArray(a.ActivityRoles) ? (a.ActivityRoles as Json[]) : []) {
-      const id = text(role.ResourceId);
-      const who = ROLE_LABELS[text(role.HumanRole)] ?? `role ${text(role.HumanRole)}`;
-      const workspace = loaded.workspaces.get(id);
-      if (workspace === undefined) {
-        lines.push(`   Workspace of the ${who}: ${id || '(none)'}`);
-        continue;
-      }
-      if (workspace instanceof Error) {
-        lines.push(`   Workspace of the ${who}: ${id} — could not be read: ${workspace.message}`);
-        continue;
-      }
-      const context = workspaceContextItems(workspace).map((i) => text(i.dimension)).filter(Boolean);
-      lines.push(`   Workspace of the ${who}: ${id}${text(workspace.name) ? ` "${text(workspace.name)}"` : ''} — context bar: ${context.join(', ') || 'none'}`);
-      const actions = workspaceActions(workspace);
-      if (actions.length === 0) lines.push('     (no actions)');
-      actions.forEach((action, index) => {
-        const described = describeAction(action);
-        lines.push(`     ${actionOrdinal(action) || index + 1}. ${described.lines[0]}`);
-        for (const l of described.lines.slice(1)) lines.push(`      ${l}`);
-        for (const n of described.notPrefilled) warnings.push(`Activity "${name}", action "${text(action.NAME)}": ${n} is not prefilled.`);
-      });
+      lines.push(...activityWorkspaceLines(text(a.ActivityName), role, loaded.workspaces, warnings));
     }
   }
   if (warnings.length > 0) {

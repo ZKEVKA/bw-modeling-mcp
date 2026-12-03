@@ -84,6 +84,74 @@ function upsertSelection(doc: string, iobj: string, tokens: string): string {
   return doc.slice(0, close) + buildFilterSelection(allocateVirtualId(doc), iobj, tokens) + '\n' + doc.slice(close);
 }
 
+/** One applied operation: the document after it and the line that reports it. */
+interface FilterEdit {
+  xml: string;
+  applied: string;
+}
+
+function applySetValues(xml: string, op: PlanningFilterOperation, levelCharacteristics: string[]): FilterEdit {
+  if (!op.infoobject || !op.values?.length) throw new Error('set_values needs infoobject and at least one value.');
+  const iobj = resolveLevelCharacteristic(op.infoobject, levelCharacteristics);
+  return {
+    xml: upsertSelection(xml, iobj, op.values.map(buildFilterToken).join('\n  ')),
+    applied: `${iobj}: ${op.values.length} value(s)`,
+  };
+}
+
+function applySetVariable(
+  doc: string,
+  op: PlanningFilterOperation,
+  variables: Map<string, ResolvedVariable>,
+  levelCharacteristics: string[],
+): FilterEdit {
+  if (!op.variable_name) throw new Error('set_variable needs variable_name.');
+  const variable = variables.get(op.variable_name.toUpperCase());
+  if (!variable) throw new Error(`Variable ${op.variable_name.toUpperCase()} was not resolved.`);
+  // The variable names the InfoObject; the level may name it with the provider's prefix.
+  const iobj = resolveLevelCharacteristic(op.infoobject ?? variable.characteristic, levelCharacteristics);
+  let xml = doc;
+  if (!hasSubComponentId(xml, variable.componentId)) xml = insertSubComponent(xml, variable.subComponentXml);
+  for (const extra of variable.extraSubComponents) {
+    if (!hasSubComponentId(xml, extra.id)) xml = insertSubComponent(xml, extra.xml);
+  }
+  return {
+    xml: upsertSelection(xml, iobj, variableToken(variable.componentId)),
+    applied: `${iobj}: variable ${op.variable_name.toUpperCase()}`,
+  };
+}
+
+function applyRemove(doc: string, op: PlanningFilterOperation, levelCharacteristics: string[]): FilterEdit {
+  if (!op.infoobject) throw new Error('remove needs infoobject.');
+  const iobj = resolveLevelCharacteristic(op.infoobject, levelCharacteristics);
+  const found = findSelection(doc, iobj);
+  if (!found) throw new Error(`The filter has no restriction on ${iobj}.`);
+  const varIds = [...found.full.matchAll(/\bvariable="([^"]+)"/g)].map((m) => m[1]);
+  let xml = doc.slice(0, found.start) + doc.slice(found.end);
+  for (const id of varIds) {
+    if (!new RegExp(`\\bvariable="${escapeRegex(id)}"`).test(xml)) xml = removeSubComponentById(xml, id);
+  }
+  return { xml, applied: `${iobj}: removed` };
+}
+
+function applyFilterOperation(
+  xml: string,
+  op: PlanningFilterOperation,
+  variables: Map<string, ResolvedVariable>,
+  levelCharacteristics: string[],
+): FilterEdit {
+  switch (op.action) {
+    case 'set_values':
+      return applySetValues(xml, op, levelCharacteristics);
+    case 'set_variable':
+      return applySetVariable(xml, op, variables, levelCharacteristics);
+    case 'remove':
+      return applyRemove(xml, op, levelCharacteristics);
+    default:
+      throw new Error(`Unknown action "${(op as { action: string }).action}". Use set_values, set_variable or remove.`);
+  }
+}
+
 /** Applies the operations to the document. Exported so the edits can be checked without a system. */
 export function applyPlanningFilterOperations(
   doc: string,
@@ -94,37 +162,9 @@ export function applyPlanningFilterOperations(
   let xml = doc;
   const applied: string[] = [];
   for (const op of ops) {
-    if (op.action === 'set_values') {
-      if (!op.infoobject || !op.values?.length) throw new Error('set_values needs infoobject and at least one value.');
-      const iobj = resolveLevelCharacteristic(op.infoobject, levelCharacteristics);
-      xml = upsertSelection(xml, iobj, op.values.map(buildFilterToken).join('\n  '));
-      applied.push(`${iobj}: ${op.values.length} value(s)`);
-    } else if (op.action === 'set_variable') {
-      if (!op.variable_name) throw new Error('set_variable needs variable_name.');
-      const variable = variables.get(op.variable_name.toUpperCase());
-      if (!variable) throw new Error(`Variable ${op.variable_name.toUpperCase()} was not resolved.`);
-      // The variable names the InfoObject; the level may name it with the provider's prefix.
-      const iobj = resolveLevelCharacteristic(op.infoobject ?? variable.characteristic, levelCharacteristics);
-      if (!hasSubComponentId(xml, variable.componentId)) xml = insertSubComponent(xml, variable.subComponentXml);
-      for (const extra of variable.extraSubComponents) {
-        if (!hasSubComponentId(xml, extra.id)) xml = insertSubComponent(xml, extra.xml);
-      }
-      xml = upsertSelection(xml, iobj, variableToken(variable.componentId));
-      applied.push(`${iobj}: variable ${op.variable_name.toUpperCase()}`);
-    } else if (op.action === 'remove') {
-      if (!op.infoobject) throw new Error('remove needs infoobject.');
-      const iobj = resolveLevelCharacteristic(op.infoobject, levelCharacteristics);
-      const found = findSelection(xml, iobj);
-      if (!found) throw new Error(`The filter has no restriction on ${iobj}.`);
-      const varIds = [...found.full.matchAll(/\bvariable="([^"]+)"/g)].map((m) => m[1]);
-      xml = xml.slice(0, found.start) + xml.slice(found.end);
-      for (const id of varIds) {
-        if (!new RegExp(`\\bvariable="${escapeRegex(id)}"`).test(xml)) xml = removeSubComponentById(xml, id);
-      }
-      applied.push(`${iobj}: removed`);
-    } else {
-      throw new Error(`Unknown action "${(op as { action: string }).action}". Use set_values, set_variable or remove.`);
-    }
+    const edit = applyFilterOperation(xml, op, variables, levelCharacteristics);
+    xml = edit.xml;
+    applied.push(edit.applied);
   }
   return { xml, applied };
 }
