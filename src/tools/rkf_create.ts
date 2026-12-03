@@ -155,27 +155,7 @@ function buildRestrictionToken(
 }
 
 export async function bwCreateRkf(client: BwClient, args: CreateRkfArgs): Promise<string> {
-  // ── Validate inputs ─────────────────────────────────────────────────────────
-  if (!args.provider_name) throw new Error('provider_name is required.');
-  if (!args.technical_name) throw new Error('technical_name is required.');
-  if (!args.description) throw new Error('description is required.');
-  if (!args.base_key_figure) throw new Error('base_key_figure is required.');
-  if (!Array.isArray(args.restrictions) || args.restrictions.length === 0) {
-    throw new Error('restrictions must be a non-empty array.');
-  }
-  for (const r of args.restrictions) {
-    if (!r.characteristic) throw new Error('Each restriction requires a characteristic.');
-    if (!Array.isArray(r.values) || r.values.length === 0) {
-      throw new Error(`Restriction on '${r.characteristic}' requires a non-empty values array.`);
-    }
-    const op = r.operator ?? 'Equal';
-    for (const v of r.values) {
-      if (!v.low) throw new Error(`Restriction on '${r.characteristic}' has a value without 'low'.`);
-      if (op === 'Between' && (v.high === undefined || v.high === '')) {
-        throw new Error(`Between restriction on '${r.characteristic}' requires 'high' for every value.`);
-      }
-    }
-  }
+  checkCreateRkfArgs(args);
 
   const provider = args.provider_name.toUpperCase();
   const nameUpper = args.technical_name.toUpperCase();
@@ -230,94 +210,12 @@ export async function bwCreateRkf(client: BwClient, args: CreateRkfArgs): Promis
     throw new Error(`No <LOCK_HANDLE> in CREA lock response:\n${lockA.body}`);
   }
 
-  const unlockCrea = async () => {
-    await clientA.rawPost(`${enqPath}?action=unlock&compuid=${elemUid}`, '', {
-      'bwmt-level': '50',
-      'x-csrf-token': await clientA.getCsrfToken(),
-    });
-  };
+  await createRkfSkeleton(clientA, {
+    elemUid, lockHandleA, transport, pkg, basePath, enqPath, nameUpper, nameLower, provider, descEsc,
+    timestampIso, responsible, language, masterSystem, rkfMedia, baseKeyFigure: args.base_key_figure,
+  });
 
   const corrNrPrefix = transport ? `corrNr=${transport}&` : '';
-
-  try {
-    // Step 3: transportchecks.
-    const transportBody = `<?xml version="1.0" encoding="UTF-8" ?>
-<asx:abap version="1.0" xmlns:asx="http://www.sap.com/abapxml"><asx:values><DATA>
-  <PGMID></PGMID>
-  <OBJECT>RKF</OBJECT>
-  <OBJECTNAME>${elemUid}</OBJECTNAME>
-  <DEVCLASS>${escapeXml(pkg)}</DEVCLASS>
-  <SUPER_PACKAGE></SUPER_PACKAGE>
-  <RECORD_CHANGES></RECORD_CHANGES>
-  <OPERATION>I</OPERATION>
-  <URI>${escapeXml(basePath)}?compuid=${elemUid}&amp;lockHandle=${lockHandleA}</URI>
-</DATA></asx:values></asx:abap>`;
-    const transportResult = await clientA.rawPost(
-      '/sap/bc/adt/cts/transportchecks',
-      transportBody,
-      {
-        'Content-Type':
-          'application/vnd.sap.as+xml; charset=UTF-8; dataname=com.sap.adt.transport.service.checkData',
-        'x-csrf-token': await clientA.getCsrfToken(),
-        ...lockSessionHeader(),
-      }
-    );
-    const transportRc = transportResult.body.match(/<RESULT>([^<]*)<\/RESULT>/)?.[1];
-    if (transportRc === 'E') {
-      throw new Error(`transportchecks failed for package '${pkg}':\n${transportResult.body}`);
-    }
-
-    // Step 4: POST create skeleton (fresh session, session-independent lockHandle).
-    const skeletonBody = `<?xml version="1.0" encoding="UTF-8"?>
-<Qry:queryResource xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:Qry="http://www.sap.com/bw/Query.ecore" xmlns:adtcore="http://www.sap.com/adt/core">
-  <Qry:schemaVersion>1.0</Qry:schemaVersion>
-  <Qry:mainComponent xsi:type="Qry:RestrictedMeasure" id="${elemUid}" componentVersion="11" providerName="${provider}" reusable="true" technicalName="${nameUpper}">
-    <Qry:description default="false" value="${descEsc}"/>
-    <Qry:entityProperties adtcore:changedAt="${timestampIso}" adtcore:changedBy="${responsible}" adtcore:createdAt="${timestampIso}" adtcore:createdBy="${responsible}" adtcore:description="${descEsc}" adtcore:language="${language}" adtcore:name="${nameUpper}" adtcore:type="RKF" adtcore:masterLanguage="${language}" adtcore:masterSystem="${masterSystem}" adtcore:responsible="${responsible}"/>
-    <Qry:member id="${elemUid}">
-      <Qry:defaultHint/><Qry:hidden/><Qry:emphasize/><Qry:signInversion/>
-      <Qry:scaling/><Qry:decimals/><Qry:calculation/>
-      <Qry:planning><Qry:inputMode/><Qry:disaggregation/></Qry:planning>
-      <Qry:currencyConversion/><Qry:unitConversion/>
-      <Qry:groups infoObject="1KYFNM">
-        <Qry:tokens xsi:type="Qry:SelectionRange" usageType="asFilter" selectionType="keyFigure" operator="Equal">
-          <Qry:fromValue>
-            <Qry:type>Value</Qry:type>
-            <Qry:value>${escapeXml(args.base_key_figure.toUpperCase())}</Qry:value>
-          </Qry:fromValue>
-        </Qry:tokens>
-      </Qry:groups>
-    </Qry:member>
-  </Qry:mainComponent>
-</Qry:queryResource>`;
-
-    const clientCreate = createClientFromEnv();
-    const createResult = await clientCreate.rawPost(
-      `${basePath}?compuid=${elemUid}&${corrNrPrefix}lockHandle=${lockHandleA}`,
-      skeletonBody,
-      {
-        'Development-Class': pkg,
-        ELEMUID: elemUid,
-        // The dedicated /rkf/<name>/a resource negotiates on a lower version than the
-        // discovery-advertised collection (observed: resource speaks rkf-v1_9_0 while
-        // discovery advertises rkf-v1_10_0). Send Accept as a version range (like the
-        // read path) so the server can pick the version it actually speaks; a single
-        // discovery-derived value yields HTTP 415 (message 024, Accept mismatch).
-        'Content-Type': `application/xml, ${rkfMedia}`,
-        Accept: rkfAccept(),
-        'bwmt-level': '50',
-        'x-csrf-token': await clientCreate.getCsrfToken(),
-      }
-    );
-    parseCheckResult(createResult.body, 'RKF skeleton creation');
-  } finally {
-    // Step 5: release the CREA lock (always — the create phase is over either way).
-    try {
-      await unlockCrea();
-    } catch (unlockErr) {
-      process.stderr.write(`Warning: failed to release CREA lock for rkf/${nameLower}: ${unlockErr}\n`);
-    }
-  }
 
   // ── Phase B: add restrictions on a separate session (steps 6-10) ─────────────
   const clientB = createClientFromEnv();
@@ -344,29 +242,7 @@ export async function bwCreateRkf(client: BwClient, args: CreateRkfArgs): Promis
   let validatedValueCount = 0;
   try {
     // Step 7: validate every restriction value and build the restriction groups.
-    const groupsXml: string[] = [];
-    for (const r of args.restrictions) {
-      const characteristic = r.characteristic.toUpperCase();
-      const operator = r.operator ?? 'Equal';
-      const exclude = r.exclude === true;
-      const tokens: string[] = [];
-      for (const v of r.values) {
-        const validated = await validateValue(
-          clientB,
-          characteristic,
-          provider,
-          v.low,
-          operator === 'Between' ? v.high : undefined
-        );
-        validatedValueCount++;
-        tokens.push(buildRestrictionToken(operator, exclude, validated));
-      }
-      groupsXml.push(
-        `      <Qry:groups infoObject="${characteristic}">
-${tokens.join('\n')}
-      </Qry:groups>`
-      );
-    }
+    const groupsXml = await buildRestrictionGroupsXml(clientB, provider, args.restrictions, () => validatedValueCount++);
 
     // Step 8: PUT the full RKF (member id = ELEMUID + "self").
     const infoAreaEl = infoArea ? `\n      <infoArea>${escapeXml(infoArea)}</infoArea>` : '';
@@ -423,32 +299,10 @@ ${groupsXml.join('\n')}
     // keeps that message from being read as "not in the transport, do it again".
     const recorded = transport ? await recordedIn(clientB, elemUid) : undefined;
 
-    return JSON.stringify(
-      {
-        success: true,
-        object_type: 'rkf',
-        technical_name: nameUpper,
-        provider_name: provider,
-        base_key_figure: args.base_key_figure.toUpperCase(),
-        restriction_count: args.restrictions.length,
-        obj_uri: objUri,
-        package: pkg,
-        ...(infoArea ? { info_area: infoArea } : {}),
-        ...(transport ? { transport_request: transport } : {}),
-        ...(recorded ? { recorded_in: recorded } : {}),
-        consistency_messages: consistencyMessages,
-        message: `Restricted key figure '${nameUpper}' created on InfoProvider '${provider}' with ${args.restrictions.length} restriction(s).`,
-        debug: {
-          elem_uid: elemUid,
-          crea_lock_handle_present: true,
-          edit_lock_handle_present: true,
-          edit_timestamp: editTimestamp,
-          validated_value_count: validatedValueCount,
-        },
-      },
-      null,
-      2
-    );
+    return createRkfResult({
+      args, nameUpper, provider, objUri, pkg, infoArea, transport, recorded, consistencyMessages, elemUid,
+      editTimestamp, validatedValueCount,
+    });
   } finally {
     // Step 10: release the edit lock.
     try {
@@ -460,6 +314,221 @@ ${groupsXml.join('\n')}
       process.stderr.write(`Warning: failed to release edit lock for rkf/${nameLower}: ${unlockErr}\n`);
     }
   }
+}
+
+function checkCreateRkfArgs(args: CreateRkfArgs): void {
+  if (!args.provider_name) throw new Error('provider_name is required.');
+  if (!args.technical_name) throw new Error('technical_name is required.');
+  if (!args.description) throw new Error('description is required.');
+  if (!args.base_key_figure) throw new Error('base_key_figure is required.');
+  if (!Array.isArray(args.restrictions) || args.restrictions.length === 0) {
+    throw new Error('restrictions must be a non-empty array.');
+  }
+  for (const r of args.restrictions) checkRkfRestriction(r);
+}
+
+function checkRkfRestriction(r: RkfRestriction): void {
+  if (!r.characteristic) throw new Error('Each restriction requires a characteristic.');
+  if (!Array.isArray(r.values) || r.values.length === 0) {
+    throw new Error(`Restriction on '${r.characteristic}' requires a non-empty values array.`);
+  }
+  const op = r.operator ?? 'Equal';
+  for (const v of r.values) {
+    if (!v.low) throw new Error(`Restriction on '${r.characteristic}' has a value without 'low'.`);
+    if (op === 'Between' && (v.high === undefined || v.high === '')) {
+      throw new Error(`Between restriction on '${r.characteristic}' requires 'high' for every value.`);
+    }
+  }
+}
+
+interface RkfSkeletonRequest {
+  elemUid: string;
+  lockHandleA: string;
+  transport: string | undefined;
+  pkg: string;
+  basePath: string;
+  enqPath: string;
+  nameUpper: string;
+  nameLower: string;
+  provider: string;
+  descEsc: string;
+  timestampIso: string;
+  responsible: string;
+  language: string;
+  masterSystem: string;
+  rkfMedia: string;
+  baseKeyFigure: string;
+}
+
+/** Phase A, steps 3 to 5: transportchecks and the skeleton POST under the CREA lock, released either way. */
+async function createRkfSkeleton(clientA: BwClient, r: RkfSkeletonRequest): Promise<void> {
+  const { elemUid, lockHandleA, transport, pkg, basePath, enqPath, nameUpper, nameLower, provider, descEsc } = r;
+  const { timestampIso, responsible, language, masterSystem, rkfMedia, baseKeyFigure } = r;
+  const unlockCrea = async () => {
+    await clientA.rawPost(`${enqPath}?action=unlock&compuid=${elemUid}`, '', {
+      'bwmt-level': '50',
+      'x-csrf-token': await clientA.getCsrfToken(),
+    });
+  };
+
+  const corrNrPrefix = transport ? `corrNr=${transport}&` : '';
+
+  try {
+    // Step 3: transportchecks.
+    const transportBody = `<?xml version="1.0" encoding="UTF-8" ?>
+<asx:abap version="1.0" xmlns:asx="http://www.sap.com/abapxml"><asx:values><DATA>
+  <PGMID></PGMID>
+  <OBJECT>RKF</OBJECT>
+  <OBJECTNAME>${elemUid}</OBJECTNAME>
+  <DEVCLASS>${escapeXml(pkg)}</DEVCLASS>
+  <SUPER_PACKAGE></SUPER_PACKAGE>
+  <RECORD_CHANGES></RECORD_CHANGES>
+  <OPERATION>I</OPERATION>
+  <URI>${escapeXml(basePath)}?compuid=${elemUid}&amp;lockHandle=${lockHandleA}</URI>
+</DATA></asx:values></asx:abap>`;
+    const transportResult = await clientA.rawPost(
+      '/sap/bc/adt/cts/transportchecks',
+      transportBody,
+      {
+        'Content-Type':
+          'application/vnd.sap.as+xml; charset=UTF-8; dataname=com.sap.adt.transport.service.checkData',
+        'x-csrf-token': await clientA.getCsrfToken(),
+        ...lockSessionHeader(),
+      }
+    );
+    const transportRc = transportResult.body.match(/<RESULT>([^<]*)<\/RESULT>/)?.[1];
+    if (transportRc === 'E') {
+      throw new Error(`transportchecks failed for package '${pkg}':\n${transportResult.body}`);
+    }
+
+    // Step 4: POST create skeleton (fresh session, session-independent lockHandle).
+    const skeletonBody = `<?xml version="1.0" encoding="UTF-8"?>
+<Qry:queryResource xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:Qry="http://www.sap.com/bw/Query.ecore" xmlns:adtcore="http://www.sap.com/adt/core">
+  <Qry:schemaVersion>1.0</Qry:schemaVersion>
+  <Qry:mainComponent xsi:type="Qry:RestrictedMeasure" id="${elemUid}" componentVersion="11" providerName="${provider}" reusable="true" technicalName="${nameUpper}">
+    <Qry:description default="false" value="${descEsc}"/>
+    <Qry:entityProperties adtcore:changedAt="${timestampIso}" adtcore:changedBy="${responsible}" adtcore:createdAt="${timestampIso}" adtcore:createdBy="${responsible}" adtcore:description="${descEsc}" adtcore:language="${language}" adtcore:name="${nameUpper}" adtcore:type="RKF" adtcore:masterLanguage="${language}" adtcore:masterSystem="${masterSystem}" adtcore:responsible="${responsible}"/>
+    <Qry:member id="${elemUid}">
+      <Qry:defaultHint/><Qry:hidden/><Qry:emphasize/><Qry:signInversion/>
+      <Qry:scaling/><Qry:decimals/><Qry:calculation/>
+      <Qry:planning><Qry:inputMode/><Qry:disaggregation/></Qry:planning>
+      <Qry:currencyConversion/><Qry:unitConversion/>
+      <Qry:groups infoObject="1KYFNM">
+        <Qry:tokens xsi:type="Qry:SelectionRange" usageType="asFilter" selectionType="keyFigure" operator="Equal">
+          <Qry:fromValue>
+            <Qry:type>Value</Qry:type>
+            <Qry:value>${escapeXml(baseKeyFigure.toUpperCase())}</Qry:value>
+          </Qry:fromValue>
+        </Qry:tokens>
+      </Qry:groups>
+    </Qry:member>
+  </Qry:mainComponent>
+</Qry:queryResource>`;
+
+    const clientCreate = createClientFromEnv();
+    const createResult = await clientCreate.rawPost(
+      `${basePath}?compuid=${elemUid}&${corrNrPrefix}lockHandle=${lockHandleA}`,
+      skeletonBody,
+      {
+        'Development-Class': pkg,
+        ELEMUID: elemUid,
+        // The dedicated /rkf/<name>/a resource negotiates on a lower version than the
+        // discovery-advertised collection (observed: resource speaks rkf-v1_9_0 while
+        // discovery advertises rkf-v1_10_0). Send Accept as a version range (like the
+        // read path) so the server can pick the version it actually speaks; a single
+        // discovery-derived value yields HTTP 415 (message 024, Accept mismatch).
+        'Content-Type': `application/xml, ${rkfMedia}`,
+        Accept: rkfAccept(),
+        'bwmt-level': '50',
+        'x-csrf-token': await clientCreate.getCsrfToken(),
+      }
+    );
+    parseCheckResult(createResult.body, 'RKF skeleton creation');
+  } finally {
+    // Step 5: release the CREA lock (always — the create phase is over either way).
+    try {
+      await unlockCrea();
+    } catch (unlockErr) {
+      process.stderr.write(`Warning: failed to release CREA lock for rkf/${nameLower}: ${unlockErr}\n`);
+    }
+  }
+}
+
+/** Step 7: one restriction group per restriction, every value validated; onValidated counts them. */
+async function buildRestrictionGroupsXml(
+  clientB: BwClient,
+  provider: string,
+  restrictions: RkfRestriction[],
+  onValidated: () => void
+): Promise<string[]> {
+  const groupsXml: string[] = [];
+  for (const r of restrictions) {
+    const characteristic = r.characteristic.toUpperCase();
+    const operator = r.operator ?? 'Equal';
+    const exclude = r.exclude === true;
+    const tokens: string[] = [];
+    for (const v of r.values) {
+      const validated = await validateValue(
+        clientB,
+        characteristic,
+        provider,
+        v.low,
+        operator === 'Between' ? v.high : undefined
+      );
+      onValidated();
+      tokens.push(buildRestrictionToken(operator, exclude, validated));
+    }
+    groupsXml.push(
+      `      <Qry:groups infoObject="${characteristic}">
+${tokens.join('\n')}
+      </Qry:groups>`
+    );
+  }
+  return groupsXml;
+}
+
+function createRkfResult(r: {
+  args: CreateRkfArgs;
+  nameUpper: string;
+  provider: string;
+  objUri: string;
+  pkg: string;
+  infoArea: string | undefined;
+  transport: string | undefined;
+  recorded: string | undefined;
+  consistencyMessages: string[];
+  elemUid: string;
+  editTimestamp: string;
+  validatedValueCount: number;
+}): string {
+  const { args, nameUpper, provider, objUri, pkg, infoArea, transport, recorded, consistencyMessages, elemUid } = r;
+  const { editTimestamp, validatedValueCount } = r;
+  return JSON.stringify(
+    {
+      success: true,
+      object_type: 'rkf',
+      technical_name: nameUpper,
+      provider_name: provider,
+      base_key_figure: args.base_key_figure.toUpperCase(),
+      restriction_count: args.restrictions.length,
+      obj_uri: objUri,
+      package: pkg,
+      ...(infoArea ? { info_area: infoArea } : {}),
+      ...(transport ? { transport_request: transport } : {}),
+      ...(recorded ? { recorded_in: recorded } : {}),
+      consistency_messages: consistencyMessages,
+      message: `Restricted key figure '${nameUpper}' created on InfoProvider '${provider}' with ${args.restrictions.length} restriction(s).`,
+      debug: {
+        elem_uid: elemUid,
+        crea_lock_handle_present: true,
+        edit_lock_handle_present: true,
+        edit_timestamp: editTimestamp,
+        validated_value_count: validatedValueCount,
+      },
+    },
+    null,
+    2
+  );
 }
 
 /**

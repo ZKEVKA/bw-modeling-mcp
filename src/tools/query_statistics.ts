@@ -147,20 +147,26 @@ const COUNT_EVENTS = new Set([
   50009, 50011, 50012, 50013, 50014, 50015, 50016, 50017, 50018, 50019, 50080, 50081, 50090, 50091,
 ]);
 
+/** Event id bands and their layer, checked in order; a band without `to` is the one id `from`. */
+const LAYER_BANDS: Array<{ from: number; to?: number; layer: Layer }> = [
+  { from: 2500, to: 2600, layer: 'OLAP cache' },
+  { from: 4000, to: 5000, layer: 'Authorizations' },
+  { from: 6000, to: 6100, layer: 'Input help' },
+  { from: 9000, to: 10000, layer: 'Data manager / database' },
+  { from: 3200, layer: 'Transfer to front end' },
+  { from: 10000, layer: 'Remote function calls' },
+  { from: 13000, to: 14000, layer: 'BICS provider' },
+  { from: 12500, to: 13000, layer: 'Front end / application' },
+  { from: 14000, to: 30000, layer: 'Front end / application' },
+  { from: 40000, to: 41000, layer: 'MDX / OLAP BAPI' },
+  { from: 50000, to: 52000, layer: 'Planning' },
+];
+
 export function layerOf(eventId: number): Layer {
   // 1 is the user's wait time, outside the BW runtime like the non-assigned time.
   if (eventId === 0 || eventId === 1 || eventId === 1000) return 'Not assigned';
-  if (eventId >= 2500 && eventId < 2600) return 'OLAP cache';
-  if (eventId >= 4000 && eventId < 5000) return 'Authorizations';
-  if (eventId >= 6000 && eventId < 6100) return 'Input help';
-  if (eventId >= 9000 && eventId < 10000) return 'Data manager / database';
-  if (eventId === 3200) return 'Transfer to front end';
-  if (eventId === 10000) return 'Remote function calls';
-  if (eventId >= 13000 && eventId < 14000) return 'BICS provider';
-  if ((eventId >= 12500 && eventId < 13000) || (eventId >= 14000 && eventId < 30000)) return 'Front end / application';
-  if (eventId >= 40000 && eventId < 41000) return 'MDX / OLAP BAPI';
-  if (eventId >= 50000 && eventId < 52000) return 'Planning';
-  return 'OLAP processor';
+  const band = LAYER_BANDS.find((b) => (b.to === undefined ? eventId === b.from : eventId >= b.from && eventId < b.to));
+  return band?.layer ?? 'OLAP processor';
 }
 
 export interface EventRow {
@@ -277,17 +283,24 @@ export function formatStep(d: StepDetail, modes: Map<string, string>, indent = '
     const text = modes.get(b.hanaMode);
     lines.push(`${indent}  Operations in SAP HANA: ${b.hanaMode}${text ? ` (${text})` : ''}`);
   }
-  if (b.top.length > 0) {
-    lines.push(`${indent}  Top events:`);
-    for (const e of b.top) lines.push(`${indent}    ${fmtS(e.time).padStart(10)}  ${e.eventId} ${e.text}`.trimEnd());
-  }
-  if (d.dataManager.length > 0) {
-    lines.push(`${indent}  Data manager per provider:`);
-    for (const r of d.dataManager) {
-      const t = ['TIMEDMPREP', 'TIMEREAD', 'TIMESID', 'TIMENAVATTR', 'TIMEHIERARCHY'].reduce((s, k) => s + (Number(r[k]) || 0), 0);
-      const part = r.PARTPROV && r.PARTPROV !== r.INFOPROV ? ` / ${r.PARTPROV}` : '';
-      lines.push(`${indent}    ${r.INFOPROV}${part}: ${fmtS(t)}, read ${fmtN(Number(r.DBSEL) || 0)}, transferred ${fmtN(Number(r.DBTRANS) || 0)}`);
-    }
+  lines.push(...topEventLines(b, indent), ...dataManagerLines(d.dataManager, indent));
+  return lines;
+}
+
+function topEventLines(b: Breakdown, indent: string): string[] {
+  if (b.top.length === 0) return [];
+  const lines = [`${indent}  Top events:`];
+  for (const e of b.top) lines.push(`${indent}    ${fmtS(e.time).padStart(10)}  ${e.eventId} ${e.text}`.trimEnd());
+  return lines;
+}
+
+function dataManagerLines(dataManager: Row[], indent: string): string[] {
+  if (dataManager.length === 0) return [];
+  const lines = [`${indent}  Data manager per provider:`];
+  for (const r of dataManager) {
+    const t = ['TIMEDMPREP', 'TIMEREAD', 'TIMESID', 'TIMENAVATTR', 'TIMEHIERARCHY'].reduce((s, k) => s + (Number(r[k]) || 0), 0);
+    const part = r.PARTPROV && r.PARTPROV !== r.INFOPROV ? ` / ${r.PARTPROV}` : '';
+    lines.push(`${indent}    ${r.INFOPROV}${part}: ${fmtS(t)}, read ${fmtN(Number(r.DBSEL) || 0)}, transferred ${fmtN(Number(r.DBTRANS) || 0)}`);
   }
   return lines;
 }
@@ -351,16 +364,8 @@ export async function bwQueryStatistics(client: BwClient, args: QueryStatisticsA
 
   const sections: string[] = [];
   for (const objName of objNames) {
-    const users = await usersInWindow(client, objName, from, to);
-    if (users.length === 0) continue;
-    const latest = await stepsInWindow(client, objName, from, to);
-    const lines = [`BW statistics for ${objName}, ${window}:`, ...summarize(latest, users)];
-    const slowest = slowestN > 0 ? await stepsInWindow(client, objName, from, to, 'slowest', slowestN) : [];
-    if (slowest.length > 0) {
-      lines.push('', `Slowest ${slowest.length}:`);
-      for (const s of slowest) lines.push(...formatStep(await readStep(client, s.stepUid, s), modes), '');
-    }
-    sections.push(lines.join('\n').trimEnd());
+    const section = await objectStatistics(client, objName, { from, to, window, slowestN, modes });
+    if (section !== undefined) sections.push(section);
   }
   if (sections.length > 0) return sections.join('\n\n');
   return [
@@ -368,6 +373,25 @@ export async function bwQueryStatistics(client: BwClient, args: QueryStatisticsA
     '  No executions recorded. Either it did not run in this window, or statistics are switched off ' +
       'for it (transaction RSDDSTAT).',
   ].join('\n');
+}
+
+/** The statistics of one object name in the window, or undefined when it has no executions there. */
+async function objectStatistics(
+  client: BwClient,
+  objName: string,
+  w: { from: Date; to: Date; window: string; slowestN: number; modes: Map<string, string> }
+): Promise<string | undefined> {
+  const { from, to, window, slowestN, modes } = w;
+  const users = await usersInWindow(client, objName, from, to);
+  if (users.length === 0) return undefined;
+  const latest = await stepsInWindow(client, objName, from, to);
+  const lines = [`BW statistics for ${objName}, ${window}:`, ...summarize(latest, users)];
+  const slowest = slowestN > 0 ? await stepsInWindow(client, objName, from, to, 'slowest', slowestN) : [];
+  if (slowest.length > 0) {
+    lines.push('', `Slowest ${slowest.length}:`);
+    for (const s of slowest) lines.push(...formatStep(await readStep(client, s.stepUid, s), modes), '');
+  }
+  return lines.join('\n').trimEnd();
 }
 
 // ── bw_query_data with_statistics ────────────────────────────────────────────

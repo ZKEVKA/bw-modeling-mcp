@@ -146,27 +146,28 @@ function nextExceptionNumber(doc: string): number {
 
 function checkThresholds(thresholds: ExceptionThreshold[], context: string): void {
   if (thresholds.length === 0) throw new Error(`${context}: thresholds must not be empty.`);
-  for (const [i, t] of thresholds.entries()) {
-    const where = `${context} threshold ${i + 1}`;
-    if (!ALERT_LEVELS.includes(t.alert_level)) {
-      throw new Error(`${where}: alert_level must be one of ${ALERT_LEVELS.join(', ')}.`);
-    }
-    if (!EXCEPTION_OPERATORS.includes(t.operator)) {
-      throw new Error(`${where}: operator must be one of ${EXCEPTION_OPERATORS.join(', ')}.`);
-    }
-    const hasLow = t.value !== undefined && t.value !== '';
-    if (hasLow === Boolean(t.variable)) throw new Error(`${where}: give either value or variable.`);
-    const range = t.operator === 'Between' || t.operator === 'NotBetween';
-    const hasHigh = (t.to_value !== undefined && t.to_value !== '') || Boolean(t.to_variable);
-    if (range && !hasHigh) throw new Error(`${where}: ${t.operator} needs to_value or to_variable.`);
-    if (!range && hasHigh) throw new Error(`${where}: to_value/to_variable only go with Between or NotBetween.`);
-    if (t.to_value !== undefined && t.to_value !== '' && t.to_variable) {
-      throw new Error(`${where}: give either to_value or to_variable.`);
-    }
-    for (const v of [t.value, t.to_value]) {
-      if (v !== undefined && v !== '' && !/^-?\d+(\.\d+)?$/.test(String(v).trim())) {
-        throw new Error(`${where}: '${v}' is not a number.`);
-      }
+  for (const [i, t] of thresholds.entries()) checkThreshold(t, `${context} threshold ${i + 1}`);
+}
+
+function checkThreshold(t: ExceptionThreshold, where: string): void {
+  if (!ALERT_LEVELS.includes(t.alert_level)) {
+    throw new Error(`${where}: alert_level must be one of ${ALERT_LEVELS.join(', ')}.`);
+  }
+  if (!EXCEPTION_OPERATORS.includes(t.operator)) {
+    throw new Error(`${where}: operator must be one of ${EXCEPTION_OPERATORS.join(', ')}.`);
+  }
+  const hasLow = t.value !== undefined && t.value !== '';
+  if (hasLow === Boolean(t.variable)) throw new Error(`${where}: give either value or variable.`);
+  const range = t.operator === 'Between' || t.operator === 'NotBetween';
+  const hasHigh = (t.to_value !== undefined && t.to_value !== '') || Boolean(t.to_variable);
+  if (range && !hasHigh) throw new Error(`${where}: ${t.operator} needs to_value or to_variable.`);
+  if (!range && hasHigh) throw new Error(`${where}: to_value/to_variable only go with Between or NotBetween.`);
+  if (t.to_value !== undefined && t.to_value !== '' && t.to_variable) {
+    throw new Error(`${where}: give either to_value or to_variable.`);
+  }
+  for (const v of [t.value, t.to_value]) {
+    if (v !== undefined && v !== '' && !/^-?\d+(\.\d+)?$/.test(String(v).trim())) {
+      throw new Error(`${where}: '${v}' is not a number.`);
     }
   }
 }
@@ -238,19 +239,23 @@ function scopeFor(structures: Structure[], op: ExceptionOperation, current: Cell
     }
   }
   if (op.display_on !== undefined || op.display_all_elements !== undefined) {
-    const given = op.display_on !== undefined
-      ? membersByStructure(structures, op.display_on, `${context} display_on`)
-      : new Map([1, 2].flatMap((ord) => {
-          const d = display[ord - 1];
-          return d.mode === 'GivenElement' && d.member ? [[ord as 1 | 2, d.member]] : [];
-        }));
-    const rest: CellMode['mode'] = op.display_all_elements ? 'AllElements' : 'EvaluatedElement';
-    for (const ord of [1, 2] as const) {
-      const member = given.get(ord);
-      display[ord - 1] = member ? { mode: 'GivenElement', member } : { mode: rest };
-    }
+    setDisplayScope(structures, op, display, context);
   }
   return { defined, display };
+}
+
+function setDisplayScope(structures: Structure[], op: ExceptionOperation, display: [CellMode, CellMode], context: string): void {
+  const given = op.display_on !== undefined
+    ? membersByStructure(structures, op.display_on, `${context} display_on`)
+    : new Map([1, 2].flatMap((ord) => {
+        const d = display[ord - 1];
+        return d.mode === 'GivenElement' && d.member ? [[ord as 1 | 2, d.member]] : [];
+      }));
+  const rest: CellMode['mode'] = op.display_all_elements ? 'AllElements' : 'EvaluatedElement';
+  for (const ord of [1, 2] as const) {
+    const member = given.get(ord);
+    display[ord - 1] = member ? { mode: 'GivenElement', member } : { mode: rest };
+  }
 }
 
 function scopeEls(scope: CellScope): string {
@@ -360,102 +365,12 @@ function applyOperation(
 ): void {
   const structures = listStructures(state.doc);
   switch (op.action) {
-    case 'add_exception': {
-      if (!op.description) throw new Error('description is required.');
-      if (!op.thresholds) throw new Error('thresholds are required.');
-      checkThresholds(op.thresholds, 'add_exception');
-      if (structures.length === 0) {
-        throw new Error('The query has no structure; an exception is evaluated on the members of the key figure structure.');
-      }
-      const targets = op.for_each_member && op.for_each_member.length > 0 ? op.for_each_member : [undefined];
-      for (const member of targets) {
-        let defined = op.defined_on;
-        let description = op.description;
-        if (member !== undefined) {
-          const hit = resolveStructureMember(structures, member, 'for_each_member');
-          const others = (op.defined_on ?? []).filter(
-            (ref) => resolveStructureMember(structures, ref, 'defined_on').ordinal !== hit.ordinal
-          );
-          defined = [hit.id, ...others];
-          description = `${op.description} ${hit.description}`;
-        }
-        const scope = scopeFor(structures, { ...op, defined_on: defined ?? [] }, undefined, 'add_exception');
-        const vid = allocateVirtualId(state.doc);
-        const xml = buildException(
-          vid,
-          nextExceptionNumber(state.doc),
-          description,
-          buildTokens(op.thresholds, variables),
-          scope,
-          {
-            active: op.active ?? true,
-            before: op.evaluate_before_calculations ?? true,
-            dataCells: op.affects_data_cells ?? true,
-          },
-          '<Qry:chaCell>Rows</Qry:chaCell>',
-        );
-        state.doc = embedVariables(insertException(state.doc, xml), thresholdVariables(op.thresholds), variables);
-        reports.push({
-          action: 'add_exception',
-          exception: description,
-          id: vid,
-          changes: [
-            `thresholds: ${op.thresholds.map(formatThreshold).join('; ')}`,
-            describeScope(structures, scope),
-          ],
-        });
-      }
+    case 'add_exception':
+      applyAddException(state, op, structures, variables, reports);
       return;
-    }
-    case 'update_exception': {
-      if (!op.exception) throw new Error('exception is required.');
-      if (op.for_each_member) throw new Error('for_each_member only goes with add_exception.');
-      const target = resolveException(state.doc, op.exception, 'update_exception');
-      const openTag = target.full.match(/^<Qry:exceptions\b[^>]*?>/)?.[0] ?? '';
-      const changes: string[] = [];
-      const current: CellScope = {
-        defined: [
-          readCellMode(target.full, 'definedCellFirstStruc') ?? { mode: 'AllElements' },
-          readCellMode(target.full, 'definedCellSecondStruc') ?? { mode: 'AllElements' },
-        ],
-        display: [
-          readCellMode(target.full, 'dataCellFirstStruc') ?? { mode: 'EvaluatedElement' },
-          readCellMode(target.full, 'dataCellSecondStruc') ?? { mode: 'EvaluatedElement' },
-        ],
-      };
-      const scope = scopeFor(structures, op, current, 'update_exception');
-      if (op.defined_on !== undefined || op.display_on !== undefined || op.display_all_elements !== undefined) {
-        changes.push(describeScope(structures, scope));
-      }
-      let tokens = [...target.full.matchAll(/<Qry:tokens\b[^>]*?(\/>|>[\s\S]*?<\/Qry:tokens>)/g)].map((m) => m[0]).join('\n  ');
-      if (op.thresholds) {
-        checkThresholds(op.thresholds, 'update_exception');
-        tokens = buildTokens(op.thresholds, variables);
-        changes.push(`thresholds: ${op.thresholds.map(formatThreshold).join('; ')}`);
-      }
-      const description = op.description ?? target.description;
-      if (op.description !== undefined) changes.push(`description '${op.description}'`);
-      const flags = {
-        active: op.active ?? readFlag(openTag, 'active'),
-        before: op.evaluate_before_calculations ?? readFlag(openTag, 'evaluateBeforeListCalc'),
-        dataCells: op.affects_data_cells ?? readFlag(openTag, 'affectsDataCells'),
-      };
-      if (op.active !== undefined) changes.push(op.active ? 'active' : 'inactive');
-      if (op.evaluate_before_calculations !== undefined) {
-        changes.push(op.evaluate_before_calculations ? 'evaluated before calculations' : 'evaluated after calculations');
-      }
-      if (op.affects_data_cells !== undefined) changes.push(op.affects_data_cells ? 'shown in data cells' : 'not shown in data cells');
-      if (changes.length === 0) throw new Error('Nothing to change: pass description, thresholds, defined_on, display_on or a flag.');
-      const hint = target.full.match(/<Qry:defaultHint>[\s\S]*?<\/Qry:defaultHint>/)?.[0];
-      const n = parseInt(hint?.match(/<Qry:value>(\d+)<\/Qry:value>/)?.[1] ?? '', 10) || nextExceptionNumber(state.doc);
-      const chaCell = target.full.match(/<Qry:chaCell\b[^>]*?(\/>|>[\s\S]*?<\/Qry:chaCell>)/)?.[0] ?? '<Qry:chaCell>Rows</Qry:chaCell>';
-      const xml = buildException(target.id, n, description, tokens, scope, flags, chaCell);
-      let doc = state.doc.slice(0, target.start) + xml + state.doc.slice(target.end);
-      if (op.thresholds) doc = dropUnusedVariables(embedVariables(doc, thresholdVariables(op.thresholds), variables), target.full);
-      state.doc = doc;
-      reports.push({ action: 'update_exception', exception: description, id: target.id, changes });
+    case 'update_exception':
+      applyUpdateException(state, op, structures, variables, reports);
       return;
-    }
     case 'remove_exception': {
       if (!op.exception) throw new Error('exception is required.');
       const target = resolveException(state.doc, op.exception, 'remove_exception');
@@ -467,6 +382,133 @@ function applyOperation(
     default:
       throw new Error(`Unknown exception action '${String((op as { action?: string }).action)}'.`);
   }
+}
+
+function applyAddException(
+  state: { doc: string },
+  op: ExceptionOperation,
+  structures: Structure[],
+  variables: Map<string, ResolvedVariable>,
+  reports: ExceptionReport[],
+): void {
+  if (!op.description) throw new Error('description is required.');
+  if (!op.thresholds) throw new Error('thresholds are required.');
+  checkThresholds(op.thresholds, 'add_exception');
+  if (structures.length === 0) {
+    throw new Error('The query has no structure; an exception is evaluated on the members of the key figure structure.');
+  }
+  const thresholds = op.thresholds;
+  const targets = op.for_each_member && op.for_each_member.length > 0 ? op.for_each_member : [undefined];
+  for (const member of targets) {
+    const { defined, description } = exceptionTarget(structures, op, member);
+    const scope = scopeFor(structures, { ...op, defined_on: defined ?? [] }, undefined, 'add_exception');
+    const vid = allocateVirtualId(state.doc);
+    const xml = buildException(
+      vid,
+      nextExceptionNumber(state.doc),
+      description,
+      buildTokens(thresholds, variables),
+      scope,
+      {
+        active: op.active ?? true,
+        before: op.evaluate_before_calculations ?? true,
+        dataCells: op.affects_data_cells ?? true,
+      },
+      '<Qry:chaCell>Rows</Qry:chaCell>',
+    );
+    state.doc = embedVariables(insertException(state.doc, xml), thresholdVariables(thresholds), variables);
+    reports.push({
+      action: 'add_exception',
+      exception: description,
+      id: vid,
+      changes: [
+        `thresholds: ${thresholds.map(formatThreshold).join('; ')}`,
+        describeScope(structures, scope),
+      ],
+    });
+  }
+}
+
+/** The members an added exception is evaluated on and its description, per for_each_member entry. */
+function exceptionTarget(
+  structures: Structure[],
+  op: ExceptionOperation,
+  member: string | undefined,
+): { defined: string[] | undefined; description: string } {
+  if (member === undefined) return { defined: op.defined_on, description: op.description! };
+  const hit = resolveStructureMember(structures, member, 'for_each_member');
+  const others = (op.defined_on ?? []).filter(
+    (ref) => resolveStructureMember(structures, ref, 'defined_on').ordinal !== hit.ordinal
+  );
+  return { defined: [hit.id, ...others], description: `${op.description} ${hit.description}` };
+}
+
+function currentScope(xml: string): CellScope {
+  return {
+    defined: [
+      readCellMode(xml, 'definedCellFirstStruc') ?? { mode: 'AllElements' },
+      readCellMode(xml, 'definedCellSecondStruc') ?? { mode: 'AllElements' },
+    ],
+    display: [
+      readCellMode(xml, 'dataCellFirstStruc') ?? { mode: 'EvaluatedElement' },
+      readCellMode(xml, 'dataCellSecondStruc') ?? { mode: 'EvaluatedElement' },
+    ],
+  };
+}
+
+/** The flags after the update, with the changes they make listed in `changes`. */
+function updatedFlags(
+  op: ExceptionOperation,
+  openTag: string,
+  changes: string[],
+): { active: boolean; before: boolean; dataCells: boolean } {
+  const flags = {
+    active: op.active ?? readFlag(openTag, 'active'),
+    before: op.evaluate_before_calculations ?? readFlag(openTag, 'evaluateBeforeListCalc'),
+    dataCells: op.affects_data_cells ?? readFlag(openTag, 'affectsDataCells'),
+  };
+  if (op.active !== undefined) changes.push(op.active ? 'active' : 'inactive');
+  if (op.evaluate_before_calculations !== undefined) {
+    changes.push(op.evaluate_before_calculations ? 'evaluated before calculations' : 'evaluated after calculations');
+  }
+  if (op.affects_data_cells !== undefined) changes.push(op.affects_data_cells ? 'shown in data cells' : 'not shown in data cells');
+  return flags;
+}
+
+function applyUpdateException(
+  state: { doc: string },
+  op: ExceptionOperation,
+  structures: Structure[],
+  variables: Map<string, ResolvedVariable>,
+  reports: ExceptionReport[],
+): void {
+  if (!op.exception) throw new Error('exception is required.');
+  if (op.for_each_member) throw new Error('for_each_member only goes with add_exception.');
+  const target = resolveException(state.doc, op.exception, 'update_exception');
+  const openTag = target.full.match(/^<Qry:exceptions\b[^>]*?>/)?.[0] ?? '';
+  const changes: string[] = [];
+  const scope = scopeFor(structures, op, currentScope(target.full), 'update_exception');
+  if (op.defined_on !== undefined || op.display_on !== undefined || op.display_all_elements !== undefined) {
+    changes.push(describeScope(structures, scope));
+  }
+  let tokens = [...target.full.matchAll(/<Qry:tokens\b[^>]*?(\/>|>[\s\S]*?<\/Qry:tokens>)/g)].map((m) => m[0]).join('\n  ');
+  if (op.thresholds) {
+    checkThresholds(op.thresholds, 'update_exception');
+    tokens = buildTokens(op.thresholds, variables);
+    changes.push(`thresholds: ${op.thresholds.map(formatThreshold).join('; ')}`);
+  }
+  const description = op.description ?? target.description;
+  if (op.description !== undefined) changes.push(`description '${op.description}'`);
+  const flags = updatedFlags(op, openTag, changes);
+  if (changes.length === 0) throw new Error('Nothing to change: pass description, thresholds, defined_on, display_on or a flag.');
+  const hint = target.full.match(/<Qry:defaultHint>[\s\S]*?<\/Qry:defaultHint>/)?.[0];
+  const n = parseInt(hint?.match(/<Qry:value>(\d+)<\/Qry:value>/)?.[1] ?? '', 10) || nextExceptionNumber(state.doc);
+  const chaCell = target.full.match(/<Qry:chaCell\b[^>]*?(\/>|>[\s\S]*?<\/Qry:chaCell>)/)?.[0] ?? '<Qry:chaCell>Rows</Qry:chaCell>';
+  const xml = buildException(target.id, n, description, tokens, scope, flags, chaCell);
+  let doc = state.doc.slice(0, target.start) + xml + state.doc.slice(target.end);
+  if (op.thresholds) doc = dropUnusedVariables(embedVariables(doc, thresholdVariables(op.thresholds), variables), target.full);
+  state.doc = doc;
+  reports.push({ action: 'update_exception', exception: description, id: target.id, changes });
 }
 
 function formatThreshold(t: ExceptionThreshold): string {

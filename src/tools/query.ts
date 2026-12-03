@@ -378,6 +378,61 @@ export function parseMemberPlanning(
   return planning;
 }
 
+/** The display, calculation and planning settings a member carries explicitly. */
+function applyMemberSettings(
+  member: Record<string, unknown>,
+  result: Record<string, unknown>,
+  localMemberMap: Map<string, string>
+): void {
+  const flatPosition = member['@_flatPosition'];
+  if (flatPosition !== undefined) result['flatPosition'] = Number(flatPosition);
+  if (member['@_constSelection'] !== undefined) {
+    result['constantSelection'] = member['@_constSelection'] === 'true' || member['@_constSelection'] === true;
+  }
+
+  const decimalsNode = member['Qry:decimals'] as Record<string, unknown> | undefined;
+  if (!isDefaultSetting(decimalsNode)) result['decimals'] = Number(decimalsNode!['@_number']);
+  const signInversionNode = member['Qry:signInversion'] as Record<string, unknown> | undefined;
+  if (!isDefaultSetting(signInversionNode)) {
+    result['signInversion'] = signInversionNode!['@_invert'] === 'true' || signInversionNode!['@_invert'] === true;
+  }
+  const scaling = explicitSettingAttrs(member['Qry:scaling'] as Record<string, unknown> | undefined);
+  if (scaling) result['scaling'] = scaling;
+  const calculation = parseMemberCalculation(member['Qry:calculation'] as Record<string, unknown> | undefined);
+  if (calculation) result['calculation'] = calculation;
+  const planning = parseMemberPlanning(member, localMemberMap);
+  if (planning) result['planning'] = planning;
+  const exceptionAggregation = parseExceptionAggregation(member);
+  if (exceptionAggregation) result['exceptionAggregation'] = exceptionAggregation;
+}
+
+/** The reusable CKF or RKF a selection member shows, named by its CINLink default hint. */
+function parseReferencedComponent(
+  member: Record<string, unknown>,
+  ckfMap: Map<string, { technicalName: string; description: string }>,
+  rkfMap: Map<string, { technicalName: string; description: string }>
+): Record<string, unknown> | undefined {
+  const defaultHint = member['Qry:defaultHint'] as Record<string, unknown> | undefined;
+  if ((defaultHint?.['Qry:type'] as string) !== 'CINLink') return undefined;
+  const hintValue = defaultHint?.['Qry:value'] as string | undefined;
+  if (!hintValue) return undefined;
+  const ckfEntry = ckfMap.get(hintValue);
+  const rkfEntry = rkfMap.get(hintValue);
+  const entry = ckfEntry ?? rkfEntry;
+  if (!entry) return undefined;
+  // The component's own exception aggregation is reported apart from the member's:
+  // a formula that references the component computes with the component's setting,
+  // never with one set on the member that shows it.
+  const componentEa = (ckfEntry as { exceptionAggregation?: Record<string, unknown> } | undefined)
+    ?.exceptionAggregation;
+  return {
+    technicalName: entry.technicalName,
+    description: entry.description,
+    componentType: ckfEntry ? 'CKF' : 'RKF',
+    ...(componentEa ? { exceptionAggregation: componentEa } : {}),
+  };
+}
+
 function parseMemberRecursive(
   member: Record<string, unknown>,
   variableMap: Map<string, { technicalName: string }>,
@@ -407,26 +462,7 @@ function parseMemberRecursive(
     if (inverseFor) result['inverseFor'] = localMemberMap.get(inverseFor) ?? inverseFor;
   }
 
-  const flatPosition = member['@_flatPosition'];
-  if (flatPosition !== undefined) result['flatPosition'] = Number(flatPosition);
-  if (member['@_constSelection'] !== undefined) {
-    result['constantSelection'] = member['@_constSelection'] === 'true' || member['@_constSelection'] === true;
-  }
-
-  const decimalsNode = member['Qry:decimals'] as Record<string, unknown> | undefined;
-  if (!isDefaultSetting(decimalsNode)) result['decimals'] = Number(decimalsNode!['@_number']);
-  const signInversionNode = member['Qry:signInversion'] as Record<string, unknown> | undefined;
-  if (!isDefaultSetting(signInversionNode)) {
-    result['signInversion'] = signInversionNode!['@_invert'] === 'true' || signInversionNode!['@_invert'] === true;
-  }
-  const scaling = explicitSettingAttrs(member['Qry:scaling'] as Record<string, unknown> | undefined);
-  if (scaling) result['scaling'] = scaling;
-  const calculation = parseMemberCalculation(member['Qry:calculation'] as Record<string, unknown> | undefined);
-  if (calculation) result['calculation'] = calculation;
-  const planning = parseMemberPlanning(member, localMemberMap);
-  if (planning) result['planning'] = planning;
-  const exceptionAggregation = parseExceptionAggregation(member);
-  if (exceptionAggregation) result['exceptionAggregation'] = exceptionAggregation;
+  applyMemberSettings(member, result, localMemberMap);
 
   if (isFormula) {
     const formulaDef = member['Qry:formulaDefinition'] as Record<string, unknown> | undefined;
@@ -434,28 +470,8 @@ function parseMemberRecursive(
     result['formula'] = formulaToken ? renderFormula(formulaToken, variableMap, ckfMap, rkfMap, localMemberMap) : '';
   } else {
     result['selections'] = parseSelectionGroups(ensureArray(member['Qry:groups']), ckfMap, rkfMap, variableMap);
-    const defaultHint = member['Qry:defaultHint'] as Record<string, unknown> | undefined;
-    if ((defaultHint?.['Qry:type'] as string) === 'CINLink') {
-      const hintValue = defaultHint?.['Qry:value'] as string | undefined;
-      if (hintValue) {
-        const ckfEntry = ckfMap.get(hintValue);
-        const rkfEntry = rkfMap.get(hintValue);
-        const entry = ckfEntry ?? rkfEntry;
-        if (entry) {
-          // The component's own exception aggregation is reported apart from the member's:
-          // a formula that references the component computes with the component's setting,
-          // never with one set on the member that shows it.
-          const componentEa = (ckfEntry as { exceptionAggregation?: Record<string, unknown> } | undefined)
-            ?.exceptionAggregation;
-          result['referencedComponent'] = {
-            technicalName: entry.technicalName,
-            description: entry.description,
-            componentType: ckfEntry ? 'CKF' : 'RKF',
-            ...(componentEa ? { exceptionAggregation: componentEa } : {}),
-          };
-        }
-      }
-    }
+    const referencedComponent = parseReferencedComponent(member, ckfMap, rkfMap);
+    if (referencedComponent) result['referencedComponent'] = referencedComponent;
   }
 
   const childMembersRaw = ensureArray(member['Qry:childMembers']) as Record<string, unknown>[];
@@ -547,22 +563,28 @@ export function parseDimHierarchy(
   if (version && version.value !== '') result.version = version.value;
   const dateTo = param('dateTo');
   if (dateTo && dateTo.value !== '') result.keyDate = dateTo.value;
+  result.options.push(...dimHierarchyOptions(hier));
+  return result;
+}
 
+/** The display options of a hierarchy that deviate from the defaults, as readable phrases. */
+function dimHierarchyOptions(hier: Record<string, unknown>): string[] {
+  const options: string[] = [];
   const explicit = (tag: string): Record<string, unknown> | undefined => {
     const el = hier[`Qry:${tag}`] as Record<string, unknown> | undefined;
     return el && typeof el === 'object' && el['@_default'] === 'false' ? el : undefined;
   };
   const level = explicit('expandToLevel');
-  if (level?.['@_level']) result.options.push(`expanded to level ${Number(level['@_level'])}`);
+  if (level?.['@_level']) options.push(`expanded to level ${Number(level['@_level'])}`);
   const position = explicit('positionOfChildNodes');
-  if (position) result.options.push(`child nodes ${position['@_up'] === 'true' ? 'above' : 'below'}`);
+  if (position) options.push(`child nodes ${position['@_up'] === 'true' ? 'above' : 'below'}`);
   const postable = explicit('valuesOfPostableNodes');
-  if (postable) result.options.push(`${postable['@_show'] === 'true' ? 'show' : 'hide'} values of postable nodes`);
+  if (postable) options.push(`${postable['@_show'] === 'true' ? 'show' : 'hide'} values of postable nodes`);
   const suppress = explicit('suppressNodes');
-  if (suppress) result.options.push(`single-child nodes ${suppress['@_suppress'] === 'true' ? 'suppressed' : 'shown'}`);
+  if (suppress) options.push(`single-child nodes ${suppress['@_suppress'] === 'true' ? 'suppressed' : 'shown'}`);
   const sorting = explicit('sorting');
-  if (sorting?.['@_sortBy']) result.options.push(`sorted by ${sorting['@_sortBy']} ${sorting['@_sortDirection'] ?? 'Ascending'}`);
-  return result;
+  if (sorting?.['@_sortBy']) options.push(`sorted by ${sorting['@_sortBy']} ${sorting['@_sortDirection'] ?? 'Ascending'}`);
+  return options;
 }
 
 export function formatDimHierarchy(h: DimHierarchy): string {
@@ -591,32 +613,37 @@ export function formatMemberSelection(selections: Record<string, unknown>[]): st
   for (const g of selections) {
     const iobj = String(g['infoObject'] ?? '');
     for (const t of (g['tokens'] as Record<string, unknown>[] | undefined) ?? []) {
-      if (t['tokenType'] === 'SelectionTokenForComponent') {
-        measures.push(`${t['componentType']} ${t['componentTechnicalName']}`);
-        continue;
-      }
-      const not = t['exclude'] ? 'NOT ' : '';
-      const inHierarchy = t['hierarchy'] ? ` in hierarchy ${t['hierarchy']}` : '';
-      if (t['tokenType'] === 'SelectionVariable') {
-        const kind = t['selectionType'] === 'nodes' ? 'node variable' : 'variable';
-        restrictions.push(`${not}${iobj}=${kind} ${t['variable']}${inHierarchy}`);
-        continue;
-      }
-      const value = String(t['value'] ?? '');
-      if (iobj === '1KYFNM' || t['selectionType'] === 'keyFigure') {
-        measures.push(value);
-        continue;
-      }
-      if (t['selectionType'] === 'nodes') {
-        const kind = t['valueNode'] ? 'value node' : 'node';
-        restrictions.push(`${not}${iobj}=${kind} ${value}${inHierarchy}`);
-        continue;
-      }
-      const op = t['operator'] === 'Equal' ? '=' : ` ${String(t['operator'] ?? '')} `;
-      restrictions.push(`${not}${iobj}${op}${value}`);
+      addSelectionToken(iobj, t, measures, restrictions);
     }
   }
   return [...measures, ...restrictions].join(', ');
+}
+
+/** File one selection token of a member under the measures or the restrictions. */
+function addSelectionToken(iobj: string, t: Record<string, unknown>, measures: string[], restrictions: string[]): void {
+  if (t['tokenType'] === 'SelectionTokenForComponent') {
+    measures.push(`${t['componentType']} ${t['componentTechnicalName']}`);
+    return;
+  }
+  const not = t['exclude'] ? 'NOT ' : '';
+  const inHierarchy = t['hierarchy'] ? ` in hierarchy ${t['hierarchy']}` : '';
+  if (t['tokenType'] === 'SelectionVariable') {
+    const kind = t['selectionType'] === 'nodes' ? 'node variable' : 'variable';
+    restrictions.push(`${not}${iobj}=${kind} ${t['variable']}${inHierarchy}`);
+    return;
+  }
+  const value = String(t['value'] ?? '');
+  if (iobj === '1KYFNM' || t['selectionType'] === 'keyFigure') {
+    measures.push(value);
+    return;
+  }
+  if (t['selectionType'] === 'nodes') {
+    const kind = t['valueNode'] ? 'value node' : 'node';
+    restrictions.push(`${not}${iobj}=${kind} ${value}${inHierarchy}`);
+    return;
+  }
+  const op = t['operator'] === 'Equal' ? '=' : ` ${String(t['operator'] ?? '')} `;
+  restrictions.push(`${not}${iobj}${op}${value}`);
 }
 
 /** Readable names for the provider types a query can sit on. */
@@ -632,34 +659,7 @@ const PROVIDER_LABELS: Record<string, string> = {
 
 function renderMemberLines(members: unknown[], indent: string, lines: string[]): void {
   for (const m of members as Record<string, unknown>[]) {
-    const flags: string[] = [];
-    if (m['visibility'] && m['visibility'] !== 'showAlways') flags.push(`visibility=${m['visibility']}`);
-    const planning = m['planning'] as Record<string, unknown> | undefined;
-    if (planning && planning['inputMode'] !== 'default') flags.push(`inputMode=${planning['inputMode']}`);
-    if (planning && planning['disaggregation'] !== 'default') {
-      const ref = planning['disaggregationReference'];
-      flags.push(`disaggregation=${planning['disaggregation']}${ref ? ` → ${ref}` : ''}`);
-    }
-    if (m['decimals'] !== undefined) flags.push(`decimals=${m['decimals']}`);
-    const scaling = m['scaling'] as Record<string, unknown> | undefined;
-    if (scaling?.['number'] !== undefined) flags.push(`scaling=${scaling['number']}`);
-    const calc = m['calculation'] as Record<string, unknown> | undefined;
-    if (calc) {
-      if (calc['result_as'] !== 'blank') flags.push(`resultAs=${calc['result_as']}`);
-      if (calc['single_values_as'] !== 'blank') flags.push(`singleValuesAs=${calc['single_values_as']}`);
-      flags.push(`applyToResult=${calc['apply_to_result']}`);
-      if (calc['cumulation']) flags.push('cumulated');
-    }
-    const memberEa = m['exceptionAggregation'] as Record<string, unknown> | undefined;
-    if (memberEa) flags.push(`exc.agg=${formatExceptionAggregation(memberEa)}`);
-    const refComp = m['referencedComponent'] as Record<string, unknown> | undefined;
-    const refEa = refComp?.['exceptionAggregation'] as Record<string, unknown> | undefined;
-    if (refEa) flags.push(`${refComp!['technicalName']} exc.agg=${formatExceptionAggregation(refEa)}`);
-    // The server writes an explicit "not inverted" on every member; only the
-    // inverting case carries information for a reader.
-    if (m['signInversion'] === true) flags.push('signInversion=true');
-    if (m['constantSelection'] === true) flags.push('constantSelection=true');
-    if (m['inverseFor']) flags.push(`inverseFor=${m['inverseFor']}`);
+    const flags = memberFlags(m);
     const label = m['description'] ? String(m['description']) : String(m['id'] ?? '');
     lines.push(`${indent}${label}  [${m['type']}]${flags.length > 0 ? '  ' + flags.join('  ') : ''}`);
     if (m['formula']) lines.push(`${indent}  Formula: ${m['formula']}`);
@@ -673,57 +673,128 @@ function renderMemberLines(members: unknown[], indent: string, lines: string[]):
   }
 }
 
+/** The explicitly set properties of a member, as `name=value` flags for its line. */
+function memberFlags(m: Record<string, unknown>): string[] {
+  const flags: string[] = [];
+  if (m['visibility'] && m['visibility'] !== 'showAlways') flags.push(`visibility=${m['visibility']}`);
+  flags.push(...planningFlags(m['planning'] as Record<string, unknown> | undefined));
+  if (m['decimals'] !== undefined) flags.push(`decimals=${m['decimals']}`);
+  const scaling = m['scaling'] as Record<string, unknown> | undefined;
+  if (scaling?.['number'] !== undefined) flags.push(`scaling=${scaling['number']}`);
+  flags.push(...calculationFlags(m['calculation'] as Record<string, unknown> | undefined));
+  const memberEa = m['exceptionAggregation'] as Record<string, unknown> | undefined;
+  if (memberEa) flags.push(`exc.agg=${formatExceptionAggregation(memberEa)}`);
+  const refComp = m['referencedComponent'] as Record<string, unknown> | undefined;
+  const refEa = refComp?.['exceptionAggregation'] as Record<string, unknown> | undefined;
+  if (refEa) flags.push(`${refComp!['technicalName']} exc.agg=${formatExceptionAggregation(refEa)}`);
+  // The server writes an explicit "not inverted" on every member; only the
+  // inverting case carries information for a reader.
+  if (m['signInversion'] === true) flags.push('signInversion=true');
+  if (m['constantSelection'] === true) flags.push('constantSelection=true');
+  if (m['inverseFor']) flags.push(`inverseFor=${m['inverseFor']}`);
+  return flags;
+}
+
+function planningFlags(planning: Record<string, unknown> | undefined): string[] {
+  const flags: string[] = [];
+  if (planning && planning['inputMode'] !== 'default') flags.push(`inputMode=${planning['inputMode']}`);
+  if (planning && planning['disaggregation'] !== 'default') {
+    const ref = planning['disaggregationReference'];
+    flags.push(`disaggregation=${planning['disaggregation']}${ref ? ` → ${ref}` : ''}`);
+  }
+  return flags;
+}
+
+function calculationFlags(calc: Record<string, unknown> | undefined): string[] {
+  const flags: string[] = [];
+  if (calc) {
+    if (calc['result_as'] !== 'blank') flags.push(`resultAs=${calc['result_as']}`);
+    if (calc['single_values_as'] !== 'blank') flags.push(`singleValuesAs=${calc['single_values_as']}`);
+    flags.push(`applyToResult=${calc['apply_to_result']}`);
+    if (calc['cumulation']) flags.push('cumulated');
+  }
+  return flags;
+}
+
+/** A value for display, or an em dash when it is missing or empty. */
+function orDash(v: unknown): string {
+  return v != null && v !== '' ? String(v) : '—';
+}
+
+function yesNo(v: unknown): string {
+  return (v === true || v === 'true') ? 'yes' : 'no';
+}
+
 /** The variables and filter sections of a query document, shared by queries and planning filters. */
 export function renderVariablesAndFilter(q: Record<string, unknown>, lines: string[]): void {
-  const s = (v: unknown) => (v != null && v !== '' ? String(v) : '—');
   const variables = q['variables'] as unknown[] ?? [];
   if (variables.length > 0) {
     lines.push('');
     lines.push('── Variables ──');
-    for (const v of variables as Record<string, unknown>[]) {
-      lines.push(`  ${s(v['technicalName'])}  ${s(v['description'])}`);
-      lines.push(`    InfoObject: ${s(v['infoObject'])}  Type: ${s(v['type'])}  ProcType: ${s(v['procType'])}`);
-      lines.push(`    InputType: ${s(v['inputType'])}  Represents: ${s(v['represents'])}`);
-      const usedIn = (v['usedIn'] as string[] | undefined) ?? [];
-      lines.push(usedIn.length > 0
-        ? `    Used in: ${usedIn.join('; ')}`
-        : '    Used in: no use found in the query definition');
-    }
+    for (const v of variables as Record<string, unknown>[]) renderVariableLines(v, lines);
   }
 
   const filter = q['filter'] as unknown[] ?? [];
   if (filter.length > 0) {
     lines.push('');
     lines.push('── Filter ──');
-    for (const f of filter as Record<string, unknown>[]) {
-      const parts: string[] = [];
-      const fixedValues = (f['fixedValues'] as Record<string, unknown>[] | undefined) ?? [];
-      for (const fv of fixedValues) {
-        const prefix = fv['exclude'] === true ? 'exclude ' : '';
-        const lowDesc = fv['valueDesc'] ? ` (${s(fv['valueDesc'])})` : '';
-        let valueText: string;
-        if (fv['highValue'] !== undefined) {
-          const highDesc = fv['highValueDesc'] ? ` (${s(fv['highValueDesc'])})` : '';
-          valueText = `${s(fv['value'])}${lowDesc} .. ${s(fv['highValue'])}${highDesc}`;
-        } else {
-          valueText = `${s(fv['value'])}${lowDesc}`;
-        }
-        parts.push(`${prefix}${s(fv['operator'])} ${valueText}`);
-      }
-      const variable = f['variable'] as Record<string, unknown> | undefined;
-      if (variable) {
-        const varDesc = variable['description'] ? ` (${s(variable['description'])})` : '';
-        parts.push(`variable ${s(variable['technicalName'])}${varDesc}`);
-      }
-      lines.push(`  ${s(f['infoObject'])}: ${parts.length > 0 ? parts.join(', ') : '(no restriction)'}`);
-    }
+    for (const f of filter as Record<string, unknown>[]) lines.push(filterLine(f));
   }
+}
+
+function renderVariableLines(v: Record<string, unknown>, lines: string[]): void {
+  const s = orDash;
+  lines.push(`  ${s(v['technicalName'])}  ${s(v['description'])}`);
+  lines.push(`    InfoObject: ${s(v['infoObject'])}  Type: ${s(v['type'])}  ProcType: ${s(v['procType'])}`);
+  lines.push(`    InputType: ${s(v['inputType'])}  Represents: ${s(v['represents'])}`);
+  const usedIn = (v['usedIn'] as string[] | undefined) ?? [];
+  lines.push(usedIn.length > 0
+    ? `    Used in: ${usedIn.join('; ')}`
+    : '    Used in: no use found in the query definition');
+}
+
+function filterLine(f: Record<string, unknown>): string {
+  const s = orDash;
+  const parts: string[] = [];
+  const fixedValues = (f['fixedValues'] as Record<string, unknown>[] | undefined) ?? [];
+  for (const fv of fixedValues) parts.push(fixedValueText(fv));
+  const variable = f['variable'] as Record<string, unknown> | undefined;
+  if (variable) {
+    const varDesc = variable['description'] ? ` (${s(variable['description'])})` : '';
+    parts.push(`variable ${s(variable['technicalName'])}${varDesc}`);
+  }
+  return `  ${s(f['infoObject'])}: ${parts.length > 0 ? parts.join(', ') : '(no restriction)'}`;
+}
+
+function fixedValueText(fv: Record<string, unknown>): string {
+  const s = orDash;
+  const prefix = fv['exclude'] === true ? 'exclude ' : '';
+  const lowDesc = fv['valueDesc'] ? ` (${s(fv['valueDesc'])})` : '';
+  let valueText: string;
+  if (fv['highValue'] !== undefined) {
+    const highDesc = fv['highValueDesc'] ? ` (${s(fv['highValueDesc'])})` : '';
+    valueText = `${s(fv['value'])}${lowDesc} .. ${s(fv['highValue'])}${highDesc}`;
+  } else {
+    valueText = `${s(fv['value'])}${lowDesc}`;
+  }
+  return `${prefix}${s(fv['operator'])} ${valueText}`;
 }
 
 function renderQueryText(q: Record<string, unknown>): string {
   const lines: string[] = [];
-  const s = (v: unknown) => (v != null && v !== '' ? String(v) : '—');
-  const bool = (v: unknown) => (v === true || v === 'true') ? 'yes' : 'no';
+  renderQueryHeader(q, lines);
+  renderVariablesAndFilter(q, lines);
+  renderLayout(q, lines);
+  renderCalculatedMeasures(q, lines);
+  renderRestrictedMeasures(q, lines);
+  renderExceptions(q, lines);
+  renderCellDefinitions(q, lines);
+  return lines.join('\n');
+}
+
+function renderQueryHeader(q: Record<string, unknown>, lines: string[]): void {
+  const s = orDash;
+  const bool = yesNo;
 
   lines.push(`Query: ${s(q['name'])} — ${s(q['description'])}`);
   lines.push(`InfoProvider: ${s(q['infoProvider'])} (${s(q['providerType'])}${q['providerTlogo'] ? `, ${q['providerTlogo']}` : ''})`);
@@ -742,122 +813,157 @@ function renderQueryText(q: Record<string, unknown>): string {
   lines.push(`  RFC=${bool(settings['rfcEnabled'])}  OData=${bool(settings['odataSupport'])}  EasyQuery=${bool(settings['easyQuery'])}  UsedAsInfoProvider=${bool(settings['usedAsInfoProvider'])}`);
   lines.push(`  Sign presentation: ${s(settings['signPresentation'])}`);
   const kd = settings['keyDate'] as Record<string, unknown> | undefined;
-  if (kd) {
-    const kdText = kd['kind'] === 'variable'
-      ? `variable ${s(kd['variable'])}${kd['description'] ? ` (${kd['description']})` : ''}`
-      : kd['kind'] === 'fixed' ? `fixed ${s(kd['date'])}` : 'system date';
-    lines.push(`  Key date: ${kdText}`);
-  }
+  if (kd) lines.push(`  Key date: ${keyDateText(kd)}`);
+}
 
-  renderVariablesAndFilter(q, lines);
+function keyDateText(kd: Record<string, unknown>): string {
+  if (kd['kind'] === 'variable') return `variable ${orDash(kd['variable'])}${kd['description'] ? ` (${kd['description']})` : ''}`;
+  return kd['kind'] === 'fixed' ? `fixed ${orDash(kd['date'])}` : 'system date';
+}
 
+// Label for a layout element: technical name → InfoObject name → description →
+// "1KYFNM structure" (a key figure CustomDimension often carries none of the first three).
+function dimLabel(d: Record<string, unknown>): string {
+  if (d['technicalName']) return String(d['technicalName']);
+  if (d['infoObjectName']) return String(d['infoObjectName']);
+  if (d['description']) return String(d['description']);
+  return '1KYFNM structure';
+}
+
+function renderDimLines(d: Record<string, unknown>, lines: string[]): void {
+  lines.push(`    ${dimLabel(d)}  ${orDash(d['description'])}  [${orDash(d['type'])}]`);
+  if (d['hierarchy']) lines.push(`      ${formatDimHierarchy(d['hierarchy'] as DimHierarchy)}`);
+  const members = (d['members'] as unknown[]) ?? [];
+  if (members.length > 0) renderMemberLines(members, '      ', lines);
+}
+
+function renderLayout(q: Record<string, unknown>, lines: string[]): void {
   const rows = q['rows'] as unknown[] ?? [];
   const columns = q['columns'] as unknown[] ?? [];
   const free = q['freeCharacteristics'] as unknown[] ?? [];
 
-  // Label for a layout element: technical name → InfoObject name → description →
-  // "1KYFNM structure" (a key figure CustomDimension often carries none of the first three).
-  const dimLabel = (d: Record<string, unknown>) => {
-    if (d['technicalName']) return String(d['technicalName']);
-    if (d['infoObjectName']) return String(d['infoObjectName']);
-    if (d['description']) return String(d['description']);
-    return '1KYFNM structure';
-  };
-
-  const dimLine = (d: Record<string, unknown>) => {
-    lines.push(`    ${dimLabel(d)}  ${s(d['description'])}  [${s(d['type'])}]`);
-    if (d['hierarchy']) lines.push(`      ${formatDimHierarchy(d['hierarchy'] as DimHierarchy)}`);
-    const members = (d['members'] as unknown[]) ?? [];
-    if (members.length > 0) renderMemberLines(members, '      ', lines);
-  };
-
   lines.push('');
   lines.push('── Layout ──');
   lines.push(`  ROWS (${rows.length}):`);
-  for (const r of rows as Record<string, unknown>[]) dimLine(r);
+  for (const r of rows as Record<string, unknown>[]) renderDimLines(r, lines);
   lines.push(`  COLUMNS (${columns.length}):`);
-  for (const c of columns as Record<string, unknown>[]) dimLine(c);
+  for (const c of columns as Record<string, unknown>[]) renderDimLines(c, lines);
   lines.push(`  FREE (${free.length}):`);
-  for (const f of free as Record<string, unknown>[]) dimLine(f);
+  for (const f of free as Record<string, unknown>[]) renderDimLines(f, lines);
+}
 
+function renderCalculatedMeasures(q: Record<string, unknown>, lines: string[]): void {
+  const s = orDash;
   const ckfs = q['calculatedMeasures'] as unknown[] ?? [];
-  if (ckfs.length > 0) {
-    lines.push('');
-    lines.push(`── Calculated Key Figures (${ckfs.length}) ──`);
-    for (const c of ckfs as Record<string, unknown>[]) {
-      lines.push(`  ${s(c['technicalName'])}  ${s(c['description'])}`);
-      if (c['formula']) lines.push(`    Formula: ${s(c['formula'])}`);
-      const ckfEa = c['exceptionAggregation'] as Record<string, unknown> | undefined;
-      if (ckfEa) lines.push(`    Exception aggregation: ${formatExceptionAggregation(ckfEa)}`);
-    }
+  if (ckfs.length === 0) return;
+  lines.push('');
+  lines.push(`── Calculated Key Figures (${ckfs.length}) ──`);
+  for (const c of ckfs as Record<string, unknown>[]) {
+    lines.push(`  ${s(c['technicalName'])}  ${s(c['description'])}`);
+    if (c['formula']) lines.push(`    Formula: ${s(c['formula'])}`);
+    const ckfEa = c['exceptionAggregation'] as Record<string, unknown> | undefined;
+    if (ckfEa) lines.push(`    Exception aggregation: ${formatExceptionAggregation(ckfEa)}`);
   }
+}
 
+function renderRestrictedMeasures(q: Record<string, unknown>, lines: string[]): void {
+  const s = orDash;
   const rkfs = q['restrictedMeasures'] as unknown[] ?? [];
-  if (rkfs.length > 0) {
-    lines.push('');
-    lines.push(`── Restricted Key Figures (${rkfs.length}) ──`);
-    for (const r of rkfs as Record<string, unknown>[]) {
-      lines.push(`  ${s(r['technicalName'])}  ${s(r['description'])}`);
-      const member = r['member'] as Record<string, unknown> | undefined;
-      if (member?.['keyFigure']) lines.push(`    KeyFigure: ${s(member['keyFigure'])}`);
-    }
+  if (rkfs.length === 0) return;
+  lines.push('');
+  lines.push(`── Restricted Key Figures (${rkfs.length}) ──`);
+  for (const r of rkfs as Record<string, unknown>[]) {
+    lines.push(`  ${s(r['technicalName'])}  ${s(r['description'])}`);
+    const member = r['member'] as Record<string, unknown> | undefined;
+    if (member?.['keyFigure']) lines.push(`    KeyFigure: ${s(member['keyFigure'])}`);
   }
+}
 
+function renderExceptions(q: Record<string, unknown>, lines: string[]): void {
   const exceptions = q['exceptions'] as unknown[] ?? [];
-  if (exceptions.length > 0) {
-    lines.push('');
-    lines.push(`── Exceptions (${exceptions.length}) ──`);
-    for (const e of exceptions as Record<string, unknown>[]) {
-      lines.push(
-        `  ${s(e['description'])}  active=${bool(e['active'])}  beforeCalculations=${bool(e['evaluateBeforeListCalc'])}` +
-        `  dataCells=${bool(e['affectsDataCells'])}`
-      );
-      const thresholds = e['thresholds'] as unknown[] ?? [];
-      for (const t of thresholds as Record<string, unknown>[]) {
-        const val = (v: unknown, isVar: unknown) => (isVar ? `variable ${s(v)}` : s(v));
-        const to = t['toValue'] !== undefined ? ` and ${val(t['toValue'], t['toValueIsVariable'])}` : '';
-        lines.push(`    Level ${s(t['alertLevel'])}: ${s(t['operator'])} ${val(t['value'], t['valueIsVariable'])}${to}`);
-      }
-      const cell = (key: string, fallback: string) => {
-        const c = e[key] as { mode?: string; member?: string; memberDescription?: string } | undefined;
-        if (!c) return fallback;
-        return c.mode === 'GivenElement' ? `'${c.memberDescription || c.member}'` : c.mode === 'AllElements' ? 'all' : 'evaluated element';
-      };
-      const first = (e['firstStructure'] as string) || 'structure 1';
-      const second = (e['secondStructure'] as string) || 'structure 2';
-      lines.push(
-        `    Evaluated on: ${first} ${cell('definedOnFirstStructure', 'all')}, ${second} ${cell('definedOnSecondStructure', 'all')}`
-      );
-      lines.push(
-        `    Shown on: ${first} ${cell('shownOnFirstStructure', 'evaluated element')}, ` +
-        `${second} ${cell('shownOnSecondStructure', 'evaluated element')}`
-      );
-    }
-  }
+  if (exceptions.length === 0) return;
+  lines.push('');
+  lines.push(`── Exceptions (${exceptions.length}) ──`);
+  for (const e of exceptions as Record<string, unknown>[]) renderExceptionLines(e, lines);
+}
 
+function renderExceptionLines(e: Record<string, unknown>, lines: string[]): void {
+  const s = orDash;
+  const bool = yesNo;
+  lines.push(
+    `  ${s(e['description'])}  active=${bool(e['active'])}  beforeCalculations=${bool(e['evaluateBeforeListCalc'])}` +
+    `  dataCells=${bool(e['affectsDataCells'])}`
+  );
+  const thresholds = e['thresholds'] as unknown[] ?? [];
+  for (const t of thresholds as Record<string, unknown>[]) {
+    const val = (v: unknown, isVar: unknown) => (isVar ? `variable ${s(v)}` : s(v));
+    const to = t['toValue'] !== undefined ? ` and ${val(t['toValue'], t['toValueIsVariable'])}` : '';
+    lines.push(`    Level ${s(t['alertLevel'])}: ${s(t['operator'])} ${val(t['value'], t['valueIsVariable'])}${to}`);
+  }
+  const cell = (key: string, fallback: string) => exceptionCellText(e, key, fallback);
+  const first = (e['firstStructure'] as string) || 'structure 1';
+  const second = (e['secondStructure'] as string) || 'structure 2';
+  lines.push(
+    `    Evaluated on: ${first} ${cell('definedOnFirstStructure', 'all')}, ${second} ${cell('definedOnSecondStructure', 'all')}`
+  );
+  lines.push(
+    `    Shown on: ${first} ${cell('shownOnFirstStructure', 'evaluated element')}, ` +
+    `${second} ${cell('shownOnSecondStructure', 'evaluated element')}`
+  );
+}
+
+function exceptionCellText(e: Record<string, unknown>, key: string, fallback: string): string {
+  const c = e[key] as { mode?: string; member?: string; memberDescription?: string } | undefined;
+  if (!c) return fallback;
+  if (c.mode === 'GivenElement') return `'${c.memberDescription || c.member}'`;
+  return c.mode === 'AllElements' ? 'all' : 'evaluated element';
+}
+
+function renderCellDefinitions(q: Record<string, unknown>, lines: string[]): void {
+  const s = orDash;
   const hasCells = q['hasCellDefinitions'] as boolean;
-  if (hasCells) {
-    const gridCells = q['gridCells'] as unknown[] ?? [];
-    const helpCells = q['helpCells'] as unknown[] ?? [];
-    lines.push('');
-    lines.push(`── Cell Definitions ──`);
-    lines.push(`  Grid cells: ${gridCells.length}  Help cells: ${helpCells.length}`);
-    for (const hc of helpCells as Record<string, unknown>[]) {
-      lines.push(`  Help cell [${s(hc['type'])}] ${s(hc['description'])}  id=${s(hc['id'])}`);
-      if (hc['formula']) lines.push(`    Formula: ${s(hc['formula'])}`);
-      const sel = hc['selections'] as unknown[] | undefined;
-      if (sel && sel.length > 0) lines.push(`    Selection: ${JSON.stringify(sel)}`);
-    }
-    for (const gc of gridCells as Record<string, unknown>[]) {
-      lines.push(
-        `  Grid cell [${s(gc['type'])}] ${s(gc['coordinateMember1Description']) || s(gc['coordinateMember1'])} × ` +
-        `${s(gc['coordinateMember2Description']) || s(gc['coordinateMember2'])}  "${s(gc['description'])}"  id=${s(gc['id'])}`
-      );
-      if (gc['formula']) lines.push(`    Formula: ${s(gc['formula'])}`);
-    }
+  if (!hasCells) return;
+  const gridCells = q['gridCells'] as unknown[] ?? [];
+  const helpCells = q['helpCells'] as unknown[] ?? [];
+  lines.push('');
+  lines.push(`── Cell Definitions ──`);
+  lines.push(`  Grid cells: ${gridCells.length}  Help cells: ${helpCells.length}`);
+  for (const hc of helpCells as Record<string, unknown>[]) {
+    lines.push(`  Help cell [${s(hc['type'])}] ${s(hc['description'])}  id=${s(hc['id'])}`);
+    if (hc['formula']) lines.push(`    Formula: ${s(hc['formula'])}`);
+    const sel = hc['selections'] as unknown[] | undefined;
+    if (sel && sel.length > 0) lines.push(`    Selection: ${JSON.stringify(sel)}`);
   }
+  for (const gc of gridCells as Record<string, unknown>[]) {
+    lines.push(
+      `  Grid cell [${s(gc['type'])}] ${s(gc['coordinateMember1Description']) || s(gc['coordinateMember1'])} × ` +
+      `${s(gc['coordinateMember2Description']) || s(gc['coordinateMember2'])}  "${s(gc['description'])}"  id=${s(gc['id'])}`
+    );
+    if (gc['formula']) lines.push(`    Formula: ${s(gc['formula'])}`);
+  }
+}
 
-  return lines.join('\n');
+type QueryVariableInfo = {
+  technicalName: string;
+  description: string;
+  infoObject: string;
+  type: string;
+  procType: string;
+  inputType: string;
+  represents: string;
+  defaultSelection: unknown;
+};
+type QueryCkfInfo = {
+  technicalName: string;
+  description: string;
+  formulaDefinition: unknown;
+  exceptionAggregation?: Record<string, unknown>;
+};
+type QueryRkfInfo = { technicalName: string; description: string; member: Record<string, unknown> | undefined };
+interface QueryComponentMaps {
+  variableMap: Map<string, QueryVariableInfo>;
+  ckfMap: Map<string, QueryCkfInfo>;
+  rkfMap: Map<string, QueryRkfInfo>;
 }
 
 /** The query document as `bw_get_query` reports it, before rendering. */
@@ -895,16 +1001,108 @@ export function parseQueryDocument(
   const root = parsed['Qry:queryResource'] as Record<string, unknown>;
 
   // Step 1: Build subComponent maps
-  const variableMap = new Map<string, { technicalName: string; description: string; infoObject: string; type: string; procType: string; inputType: string; represents: string; defaultSelection: unknown }>();
-  const ckfMap = new Map<string, {
-    technicalName: string;
-    description: string;
-    formulaDefinition: unknown;
-    exceptionAggregation?: Record<string, unknown>;
-  }>();
-  const rkfMap = new Map<string, { technicalName: string; description: string; member: Record<string, unknown> | undefined }>();
-
   const subComponents = ensureArray(root['Qry:subComponents']) as Record<string, unknown>[];
+  const maps = buildQueryComponentMaps(subComponents);
+  const { variableMap, ckfMap, rkfMap } = maps;
+
+  const variableUsage = collectVariableUsage(root, variableMap);
+
+  // Step 3: Parse mainComponent metadata
+  const mainComp = root['Qry:mainComponent'] as Record<string, unknown>;
+  const entityProps = mainComp['Qry:entityProperties'] as Record<string, unknown>;
+  const links = ensureArray(entityProps['atom:link']) as Record<string, unknown>[];
+  const relatedLink = links.find((l) => l['@_rel'] === 'related');
+  const href = (relatedLink?.['@_href'] as string) ?? '';
+
+  // The link path carries the provider's TLOGO; a classic release links MultiProviders,
+  // InfoCubes and classic DSOs as well.
+  const providerTlogo = (href.match(/\/sap\/bw\/modeling\/([a-z]{4})\//)?.[1] ?? '').toUpperCase();
+  const providerType = PROVIDER_LABELS[providerTlogo] ?? (providerTlogo || 'Unknown');
+
+  const packageRef = entityProps['adtCore:packageRef'] as Record<string, unknown> | undefined;
+
+  // Step 4: Variables in order of subComponents appearance
+  const variables = parseQueryVariables(subComponents, variableUsage);
+
+  // Step 5: Parse filter
+  const filter = parseQueryFilter(mainComp, variableMap);
+
+  // Step 6: Parse layout
+  const { columns, rows, freeCharacteristics } = parseQueryLayout(xmlBody, mainComp, maps);
+
+  // Step 7: Calculated Measures (CKFs only)
+  const calculatedMeasures: Record<string, unknown>[] = [];
+  for (const [, ckf] of ckfMap) {
+    const formulaDef = ckf.formulaDefinition as Record<string, unknown> | undefined;
+    const formulaToken = formulaDef?.['Qry:formulaToken'] as Record<string, unknown> | undefined;
+    calculatedMeasures.push({
+      technicalName: ckf.technicalName,
+      description: ckf.description,
+      formula: formulaToken ? renderFormula(formulaToken, variableMap, ckfMap, rkfMap, new Map()) : '',
+      ...(ckf.exceptionAggregation ? { exceptionAggregation: ckf.exceptionAggregation } : {}),
+    });
+  }
+
+  // Step 8: Restricted Measures
+  const restrictedMeasures: Record<string, unknown>[] = [];
+  for (const [, rkf] of rkfMap) {
+    restrictedMeasures.push({
+      technicalName: rkf.technicalName,
+      description: rkf.description,
+      selections: parseSelectionGroups(ensureArray(rkf.member?.['Qry:groups']), ckfMap, rkfMap, variableMap),
+    });
+  }
+
+  // Step 9: Exceptions
+  const exceptionsRaw = ensureArray(mainComp['Qry:exceptions']) as Record<string, unknown>[];
+  const exceptions = exceptionsRaw.map(parseQueryException);
+
+  // Step 10: Cell definitions
+  const { hasCellDefinitions, gridCells, helpCells } = parseCellDefinitions(mainComp, exceptions, maps);
+
+  // Step 11: Query-level settings
+  const settings = parseQuerySettings(mainComp, variableMap);
+
+  const output: Record<string, unknown> = {
+    name: (mainComp['@_technicalName'] as string) ?? queryName.toUpperCase(),
+    description: ((mainComp['Qry:description'] as Record<string, unknown> | undefined)?.['@_value'] as string) ?? '',
+    compuid: (mainComp['@_id'] as string) ?? '',
+    infoProvider: (mainComp['@_providerName'] as string) ?? '',
+    providerType,
+    ...(providerTlogo ? { providerTlogo } : {}),
+    package: (packageRef?.['@_adtCore:name'] as string) ?? '',
+    infoArea: stripInfoAreaSentinel((entityProps['infoArea'] as string) ?? ''),
+    // A query has no activation step: the A version is written on every save. The server's
+    // objectStatus has been seen reporting "inactive" for a query whose A version exists and
+    // opens with full content, so the status reflects which version was actually read.
+    status: versionNote ? 'inactive (no A version, M version shown)' : 'active',
+    responsible: (entityProps['@_adtCore:responsible'] as string) ?? '',
+    changedAt: (entityProps['@_adtCore:changedAt'] as string) ?? '',
+    createdAt: (entityProps['@_adtCore:createdAt'] as string) ?? '',
+    timestamp: (mainComp['@_timestamp'] as string) ?? '',
+    settings,
+    variables,
+    filter,
+    columns,
+    rows,
+    freeCharacteristics,
+    calculatedMeasures,
+    restrictedMeasures,
+    exceptions,
+    hasCellDefinitions,
+    gridCells,
+    helpCells,
+  };
+
+  if (versionNote) output['versionNote'] = versionNote;
+  return output;
+}
+
+function buildQueryComponentMaps(subComponents: Record<string, unknown>[]): QueryComponentMaps {
+  const variableMap = new Map<string, QueryVariableInfo>();
+  const ckfMap = new Map<string, QueryCkfInfo>();
+  const rkfMap = new Map<string, QueryRkfInfo>();
+
   for (const sc of subComponents) {
     const scType = sc['@_xsi:type'] as string;
     const id = sc['@_id'] as string;
@@ -935,24 +1133,13 @@ export function parseQueryDocument(
       });
     }
   }
+  return { variableMap, ckfMap, rkfMap };
+}
 
-  const variableUsage = collectVariableUsage(root, variableMap);
-
-  // Step 3: Parse mainComponent metadata
-  const mainComp = root['Qry:mainComponent'] as Record<string, unknown>;
-  const entityProps = mainComp['Qry:entityProperties'] as Record<string, unknown>;
-  const links = ensureArray(entityProps['atom:link']) as Record<string, unknown>[];
-  const relatedLink = links.find((l) => l['@_rel'] === 'related');
-  const href = (relatedLink?.['@_href'] as string) ?? '';
-
-  // The link path carries the provider's TLOGO; a classic release links MultiProviders,
-  // InfoCubes and classic DSOs as well.
-  const providerTlogo = (href.match(/\/sap\/bw\/modeling\/([a-z]{4})\//)?.[1] ?? '').toUpperCase();
-  const providerType = PROVIDER_LABELS[providerTlogo] ?? (providerTlogo || 'Unknown');
-
-  const packageRef = entityProps['adtCore:packageRef'] as Record<string, unknown> | undefined;
-
-  // Step 4: Variables in order of subComponents appearance
+function parseQueryVariables(
+  subComponents: Record<string, unknown>[],
+  variableUsage: Map<string, string[]>
+): Record<string, unknown>[] {
   const variables: Record<string, unknown>[] = [];
   for (const sc of subComponents) {
     if (sc['@_xsi:type'] !== 'Qry:Variable') continue;
@@ -972,8 +1159,13 @@ export function parseQueryDocument(
     }
     variables.push(v);
   }
+  return variables;
+}
 
-  // Step 5: Parse filter
+function parseQueryFilter(
+  mainComp: Record<string, unknown>,
+  variableMap: Map<string, QueryVariableInfo>
+): Record<string, unknown>[] {
   // A planning filter is a document of its own; its selections sit on the main component.
   const filterSection = mainComp['Qry:filter'] as Record<string, unknown> | undefined;
   const selections = ensureArray(filterSection ? filterSection['Qry:selections'] : mainComp['Qry:selections']) as Record<string, unknown>[];
@@ -993,23 +1185,7 @@ export function parseQueryDocument(
 
     const fixedValues = tokens
       .filter((t) => t['@_xsi:type'] === 'Qry:SelectionRange')
-      .map((t) => {
-        const fromValue = t['Qry:fromValue'] as Record<string, unknown> | undefined;
-        const fv: Record<string, unknown> = {
-          operator: (t['@_operator'] as string) ?? '',
-          exclude: t['@_exclude'] === 'true' || t['@_exclude'] === true,
-          value: (fromValue?.['Qry:value'] as string) ?? '',
-        };
-        const fromValueDesc = t['@_fromValueDesc'] as string | undefined;
-        if (fromValueDesc) fv['valueDesc'] = fromValueDesc;
-        const toValue = t['Qry:toValue'] as Record<string, unknown> | undefined;
-        if (toValue) {
-          fv['highValue'] = (toValue['Qry:value'] as string) ?? '';
-          const toValueDesc = t['@_toValueDesc'] as string | undefined;
-          if (toValueDesc) fv['highValueDesc'] = toValueDesc;
-        }
-        return fv;
-      });
+      .map(parseFilterFixedValue);
 
     if (fixedValues.length > 0) item['fixedValues'] = fixedValues;
 
@@ -1025,8 +1201,33 @@ export function parseQueryDocument(
 
     filter.push(item);
   }
+  return filter;
+}
 
-  // Step 6: Parse layout
+function parseFilterFixedValue(t: Record<string, unknown>): Record<string, unknown> {
+  const fromValue = t['Qry:fromValue'] as Record<string, unknown> | undefined;
+  const fv: Record<string, unknown> = {
+    operator: (t['@_operator'] as string) ?? '',
+    exclude: t['@_exclude'] === 'true' || t['@_exclude'] === true,
+    value: (fromValue?.['Qry:value'] as string) ?? '',
+  };
+  const fromValueDesc = t['@_fromValueDesc'] as string | undefined;
+  if (fromValueDesc) fv['valueDesc'] = fromValueDesc;
+  const toValue = t['Qry:toValue'] as Record<string, unknown> | undefined;
+  if (toValue) {
+    fv['highValue'] = (toValue['Qry:value'] as string) ?? '';
+    const toValueDesc = t['@_toValueDesc'] as string | undefined;
+    if (toValueDesc) fv['highValueDesc'] = toValueDesc;
+  }
+  return fv;
+}
+
+function parseQueryLayout(
+  xmlBody: string,
+  mainComp: Record<string, unknown>,
+  maps: QueryComponentMaps
+): { columns: Record<string, unknown>[]; rows: Record<string, unknown>[]; freeCharacteristics: Record<string, unknown>[] } {
+  const { variableMap, ckfMap, rkfMap } = maps;
   const columnsRaw = ensureArray(mainComp['Qry:columns']) as Record<string, unknown>[];
   const rowsRaw = ensureArray(mainComp['Qry:rows']) as Record<string, unknown>[];
   const freeRaw = ensureArray(mainComp['Qry:free']) as Record<string, unknown>[];
@@ -1056,83 +1257,57 @@ export function parseQueryDocument(
     if (infoObjectTypeKv) result['infoObjectType'] = infoObjectTypeKv['@_value'];
     return result;
   }).map(withHierarchy('Qry:free'));
+  return { columns, rows, freeCharacteristics };
+}
 
-  // Step 7: Calculated Measures (CKFs only)
-  const calculatedMeasures: Record<string, unknown>[] = [];
-  for (const [, ckf] of ckfMap) {
-    const formulaDef = ckf.formulaDefinition as Record<string, unknown> | undefined;
-    const formulaToken = formulaDef?.['Qry:formulaToken'] as Record<string, unknown> | undefined;
-    calculatedMeasures.push({
-      technicalName: ckf.technicalName,
-      description: ckf.description,
-      formula: formulaToken ? renderFormula(formulaToken, variableMap, ckfMap, rkfMap, new Map()) : '',
-      ...(ckf.exceptionAggregation ? { exceptionAggregation: ckf.exceptionAggregation } : {}),
-    });
+function parseExceptionThreshold(t: Record<string, unknown>): Record<string, unknown> {
+  const fromValue = t['Qry:fromValue'] as Record<string, unknown> | undefined;
+  const toValueNode = t['Qry:toValue'] as Record<string, unknown> | undefined;
+  const threshold: Record<string, unknown> = {
+    alertLevel: (t['@_alertLevel'] as string) ?? '',
+    operator: (t['@_operator'] as string) ?? '',
+    value: String(fromValue?.['Qry:value'] ?? ''),
+  };
+  if (fromValue?.['Qry:type'] === 'VariableCIN') threshold['valueIsVariable'] = true;
+  const toVal = toValueNode?.['Qry:value'];
+  if (toVal !== undefined) threshold['toValue'] = String(toVal);
+  if (toValueNode?.['Qry:type'] === 'VariableCIN') threshold['toValueIsVariable'] = true;
+  return threshold;
+}
+
+function parseQueryException(ex: Record<string, unknown>): Record<string, unknown> {
+  const exTokens = ensureArray(ex['Qry:tokens']) as Record<string, unknown>[];
+  const thresholds = exTokens.map(parseExceptionThreshold);
+  const cellMode = (tag: string) => {
+    const node = ex[tag] as Record<string, unknown> | undefined;
+    if (!node) return undefined;
+    const member = node['Qry:member'] as string | undefined;
+    return { mode: (node['Qry:dataCellMode'] as string) ?? '', ...(member ? { member } : {}) };
+  };
+  const exception: Record<string, unknown> = {
+    id: (ex['@_id'] as string) ?? '',
+    active: ex['@_active'] !== 'false' && ex['@_active'] !== false,
+    evaluateBeforeListCalc: ex['@_evaluateBeforeListCalc'] !== 'false' && ex['@_evaluateBeforeListCalc'] !== false,
+    affectsChasNotListed: (ex['@_affectsChasNotListed'] as string) ?? '',
+    affectsDataCells: ex['@_affectsDataCells'] !== 'false' && ex['@_affectsDataCells'] !== false,
+    description: ((ex['Qry:description'] as Record<string, unknown> | undefined)?.['@_value'] as string) ?? '',
+    thresholds,
+  };
+  const scope: [string, string][] = [
+    ['definedOnFirstStructure', 'Qry:definedCellFirstStruc'],
+    ['definedOnSecondStructure', 'Qry:definedCellSecondStruc'],
+    ['shownOnFirstStructure', 'Qry:dataCellFirstStruc'],
+    ['shownOnSecondStructure', 'Qry:dataCellSecondStruc'],
+  ];
+  for (const [key, tag] of scope) {
+    const cell = cellMode(tag);
+    if (cell) exception[key] = cell;
   }
+  return exception;
+}
 
-  // Step 8: Restricted Measures
-  const restrictedMeasures: Record<string, unknown>[] = [];
-  for (const [, rkf] of rkfMap) {
-    restrictedMeasures.push({
-      technicalName: rkf.technicalName,
-      description: rkf.description,
-      selections: parseSelectionGroups(ensureArray(rkf.member?.['Qry:groups']), ckfMap, rkfMap, variableMap),
-    });
-  }
-
-  // Step 9: Exceptions
-  const exceptionsRaw = ensureArray(mainComp['Qry:exceptions']) as Record<string, unknown>[];
-  const exceptions = exceptionsRaw.map((ex) => {
-    const exTokens = ensureArray(ex['Qry:tokens']) as Record<string, unknown>[];
-    const thresholds = exTokens.map((t) => {
-      const fromValue = t['Qry:fromValue'] as Record<string, unknown> | undefined;
-      const toValueNode = t['Qry:toValue'] as Record<string, unknown> | undefined;
-      const threshold: Record<string, unknown> = {
-        alertLevel: (t['@_alertLevel'] as string) ?? '',
-        operator: (t['@_operator'] as string) ?? '',
-        value: String(fromValue?.['Qry:value'] ?? ''),
-      };
-      if (fromValue?.['Qry:type'] === 'VariableCIN') threshold['valueIsVariable'] = true;
-      const toVal = toValueNode?.['Qry:value'];
-      if (toVal !== undefined) threshold['toValue'] = String(toVal);
-      if (toValueNode?.['Qry:type'] === 'VariableCIN') threshold['toValueIsVariable'] = true;
-      return threshold;
-    });
-    const cellMode = (tag: string) => {
-      const node = ex[tag] as Record<string, unknown> | undefined;
-      if (!node) return undefined;
-      const member = node['Qry:member'] as string | undefined;
-      return { mode: (node['Qry:dataCellMode'] as string) ?? '', ...(member ? { member } : {}) };
-    };
-    const exception: Record<string, unknown> = {
-      id: (ex['@_id'] as string) ?? '',
-      active: ex['@_active'] !== 'false' && ex['@_active'] !== false,
-      evaluateBeforeListCalc: ex['@_evaluateBeforeListCalc'] !== 'false' && ex['@_evaluateBeforeListCalc'] !== false,
-      affectsChasNotListed: (ex['@_affectsChasNotListed'] as string) ?? '',
-      affectsDataCells: ex['@_affectsDataCells'] !== 'false' && ex['@_affectsDataCells'] !== false,
-      description: ((ex['Qry:description'] as Record<string, unknown> | undefined)?.['@_value'] as string) ?? '',
-      thresholds,
-    };
-    const scope: [string, string][] = [
-      ['definedOnFirstStructure', 'Qry:definedCellFirstStruc'],
-      ['definedOnSecondStructure', 'Qry:definedCellSecondStruc'],
-      ['shownOnFirstStructure', 'Qry:dataCellFirstStruc'],
-      ['shownOnSecondStructure', 'Qry:dataCellSecondStruc'],
-    ];
-    for (const [key, tag] of scope) {
-      const cell = cellMode(tag);
-      if (cell) exception[key] = cell;
-    }
-    return exception;
-  });
-
-  // Step 10: Cell definitions
-  const gridCellsRaw = ensureArray(mainComp['Qry:gridCells']) as Record<string, unknown>[];
-  const helpCellsRaw = ensureArray(mainComp['Qry:helpCells']) as Record<string, unknown>[];
-  const hasCellDefinitions = gridCellsRaw.length > 0 || helpCellsRaw.length > 0;
-
-  // Cell coordinates and cell formula operands are ids; resolve them to the member
-  // descriptions and cell labels a reader can match against the layout.
+/** Member id → description (or id) of every member of the structures on rows and columns. */
+function collectStructureMemberNames(mainComp: Record<string, unknown>): Map<string, string> {
   const structureMemberNames = new Map<string, string>();
   const collectMembers = (nodes: Record<string, unknown>[]) => {
     for (const n of nodes) {
@@ -1142,11 +1317,18 @@ export function parseQueryDocument(
       collectMembers(ensureArray(n['Qry:childMembers']) as Record<string, unknown>[]);
     }
   };
-  if (hasCellDefinitions || exceptions.length > 0) {
-    for (const axis of [...ensureArray(mainComp['Qry:rows']), ...ensureArray(mainComp['Qry:columns'])] as Record<string, unknown>[]) {
-      if (axis['@_xsi:type'] === 'Qry:CustomDimension') collectMembers(ensureArray(axis['Qry:members']) as Record<string, unknown>[]);
-    }
+  for (const axis of [...ensureArray(mainComp['Qry:rows']), ...ensureArray(mainComp['Qry:columns'])] as Record<string, unknown>[]) {
+    if (axis['@_xsi:type'] === 'Qry:CustomDimension') collectMembers(ensureArray(axis['Qry:members']) as Record<string, unknown>[]);
   }
+  return structureMemberNames;
+}
+
+/** Name the first and second structure on each exception, and the members its cells refer to. */
+function annotateExceptionStructures(
+  mainComp: Record<string, unknown>,
+  exceptions: Record<string, unknown>[],
+  structureMemberNames: Map<string, string>
+): void {
   const structureAxes = ([...ensureArray(mainComp['Qry:rows']), ...ensureArray(mainComp['Qry:columns'])] as Record<string, unknown>[])
     .filter((a) => a['@_xsi:type'] === 'Qry:CustomDimension');
   const firstStructureIdx = Math.max(0, structureAxes.findIndex((a) => a['@_id'] === mainComp['@_firstCustomDimension']));
@@ -1162,6 +1344,24 @@ export function parseQueryDocument(
       if (cell?.member) cell.memberDescription = structureMemberNames.get(cell.member) ?? '';
     }
   }
+}
+
+function parseCellDefinitions(
+  mainComp: Record<string, unknown>,
+  exceptions: Record<string, unknown>[],
+  maps: QueryComponentMaps
+): { hasCellDefinitions: boolean; gridCells: Record<string, unknown>[]; helpCells: Record<string, unknown>[] } {
+  const { variableMap, ckfMap, rkfMap } = maps;
+  const gridCellsRaw = ensureArray(mainComp['Qry:gridCells']) as Record<string, unknown>[];
+  const helpCellsRaw = ensureArray(mainComp['Qry:helpCells']) as Record<string, unknown>[];
+  const hasCellDefinitions = gridCellsRaw.length > 0 || helpCellsRaw.length > 0;
+
+  // Cell coordinates and cell formula operands are ids; resolve them to the member
+  // descriptions and cell labels a reader can match against the layout.
+  const structureMemberNames = hasCellDefinitions || exceptions.length > 0
+    ? collectStructureMemberNames(mainComp)
+    : new Map<string, string>();
+  annotateExceptionStructures(mainComp, exceptions, structureMemberNames);
   const cellDescription = (c: Record<string, unknown>) =>
     ((c['Qry:description'] as Record<string, unknown> | undefined)?.['@_value'] as string) ?? '';
   const cellLabels = new Map<string, string>();
@@ -1206,8 +1406,13 @@ export function parseQueryDocument(
     else cell['selections'] = parseSelectionGroups(ensureArray(hc['Qry:groups']), ckfMap, rkfMap, variableMap);
     return cell;
   });
+  return { hasCellDefinitions, gridCells, helpCells };
+}
 
-  // Step 11: Query-level settings
+function parseQuerySettings(
+  mainComp: Record<string, unknown>,
+  variableMap: Map<string, QueryVariableInfo>
+): Record<string, unknown> {
   const zeroSuppr = mainComp['Qry:zeroSuppression'] as Record<string, unknown> | undefined;
   const planningNode = mainComp['Qry:planning'] as Record<string, unknown> | undefined;
   const resultPosNode = mainComp['Qry:resultPosition'] as Record<string, unknown> | undefined;
@@ -1217,7 +1422,7 @@ export function parseQueryDocument(
   };
   if (zeroSuppr?.['@_mode']) zeroSuppression['mode'] = zeroSuppr['@_mode'] as string;
   const runtimeProps = mainComp['Qry:runtimeProperties'] as Record<string, unknown> | undefined;
-  const settings: Record<string, unknown> = {
+  return {
     usedAsInfoProvider: runtimeProps?.['@_infoProviderSupport'] === 'true' || runtimeProps?.['@_infoProviderSupport'] === true,
     rfcEnabled: mainComp['@_rfcEnabled'] === 'true' || mainComp['@_rfcEnabled'] === true,
     easyQuery: mainComp['@_easyQuery'] === 'true' || mainComp['@_easyQuery'] === true,
@@ -1238,40 +1443,6 @@ export function parseQueryDocument(
       onLeft: resultPosNode?.['@_onLeft'] === 'true' || resultPosNode?.['@_onLeft'] === true,
     },
   };
-
-  const output: Record<string, unknown> = {
-    name: (mainComp['@_technicalName'] as string) ?? queryName.toUpperCase(),
-    description: ((mainComp['Qry:description'] as Record<string, unknown> | undefined)?.['@_value'] as string) ?? '',
-    compuid: (mainComp['@_id'] as string) ?? '',
-    infoProvider: (mainComp['@_providerName'] as string) ?? '',
-    providerType,
-    ...(providerTlogo ? { providerTlogo } : {}),
-    package: (packageRef?.['@_adtCore:name'] as string) ?? '',
-    infoArea: stripInfoAreaSentinel((entityProps['infoArea'] as string) ?? ''),
-    // A query has no activation step: the A version is written on every save. The server's
-    // objectStatus has been seen reporting "inactive" for a query whose A version exists and
-    // opens with full content, so the status reflects which version was actually read.
-    status: versionNote ? 'inactive (no A version, M version shown)' : 'active',
-    responsible: (entityProps['@_adtCore:responsible'] as string) ?? '',
-    changedAt: (entityProps['@_adtCore:changedAt'] as string) ?? '',
-    createdAt: (entityProps['@_adtCore:createdAt'] as string) ?? '',
-    timestamp: (mainComp['@_timestamp'] as string) ?? '',
-    settings,
-    variables,
-    filter,
-    columns,
-    rows,
-    freeCharacteristics,
-    calculatedMeasures,
-    restrictedMeasures,
-    exceptions,
-    hasCellDefinitions,
-    gridCells,
-    helpCells,
-  };
-
-  if (versionNote) output['versionNote'] = versionNote;
-  return output;
 }
 
 type VariableRef = { technicalName: string; description: string };
@@ -1352,6 +1523,19 @@ export function collectVariableUsage(
     }
   };
 
+  const addTextUses = (obj: Record<string, unknown>, context: string) => {
+    const desc = ownDescription(obj);
+    for (const m of desc.matchAll(/&([A-Z0-9_/]+)&/gi)) {
+      const name = byName.get(m[1].toUpperCase());
+      if (name) add(name, `text of ${context}`);
+    }
+  };
+
+  const childLabel = (key: string, child: unknown, context: string): string =>
+    child && typeof child === 'object'
+      ? label(key, child as Record<string, unknown>, context)
+      : (key === 'Qry:keyDate' ? 'key date' : context);
+
   const walk = (node: unknown, context: string, ownId?: string) => {
     if (Array.isArray(node)) {
       for (const n of node) walk(n, context, ownId);
@@ -1363,32 +1547,25 @@ export function collectVariableUsage(
       return;
     }
     const obj = node as Record<string, unknown>;
-    const desc = ownDescription(obj);
-    for (const m of desc.matchAll(/&([A-Z0-9_/]+)&/gi)) {
-      const name = byName.get(m[1].toUpperCase());
-      if (name) add(name, `text of ${context}`);
+    addTextUses(obj, context);
+    for (const [key, value] of Object.entries(obj)) walkEntry(key, value, context, ownId);
+  };
+
+  const walkEntry = (key: string, value: unknown, context: string, ownId?: string) => {
+    if (key.startsWith('@_')) {
+      if (key === '@_id' || key === '@_xsi:type') return;
+      const v = variableMap.get(String(value));
+      if (v && String(value) !== ownId) add(v.technicalName, context);
+      return;
     }
-    for (const [key, value] of Object.entries(obj)) {
-      if (key.startsWith('@_')) {
-        if (key === '@_id' || key === '@_xsi:type') continue;
-        const v = variableMap.get(String(value));
-        if (v && String(value) !== ownId) add(v.technicalName, context);
-        continue;
-      }
-      if (key === '#text') {
-        walk(value, context, ownId);
-        continue;
-      }
-      // A description lists the ids of the text variables it names; the name is counted above.
-      if (key === 'Qry:description') continue;
-      const children = Array.isArray(value) ? value : [value];
-      for (const child of children) {
-        const childLabel = child && typeof child === 'object'
-          ? label(key, child as Record<string, unknown>, context)
-          : (key === 'Qry:keyDate' ? 'key date' : context);
-        walk(child, childLabel, ownId);
-      }
+    if (key === '#text') {
+      walk(value, context, ownId);
+      return;
     }
+    // A description lists the ids of the text variables it names; the name is counted above.
+    if (key === 'Qry:description') return;
+    const children = Array.isArray(value) ? value : [value];
+    for (const child of children) walk(child, childLabel(key, child, context), ownId);
   };
 
   const main = root['Qry:mainComponent'] as Record<string, unknown> | undefined;
@@ -1482,37 +1659,7 @@ export async function bwCreateQuery(
 
   // Resolve the InfoProvider. When copying, validate the source and — if no
   // infoprovider was given — derive it from the source query's providerName.
-  let iprovUpper: string;
-  let sourceRead: SaveRead | undefined;
-  if (copyFromLower) {
-    const srcExist = await client.rawGet(
-      `/sap/bw/modeling/queryint?action=compexist&compid=${copyFromLower}&type=ELEM`,
-      { 'bwmt-level': '50' });
-    if (srcExist.headers['compexist'] !== 'true') {
-      throw new Error(`Source query '${copyFromUpper}' does not exist (compexist != true).`);
-    }
-    // The backend copies the texts of the session language only, so the copy runs in the
-    // language readForSave picks for the source.
-    sourceRead = await readForSave(`/sap/bw/modeling/query/${bwSeg(copyFromLower)}/a`, queryAccept(), copyFromLower, 'copy');
-    if (args.infoprovider) {
-      iprovUpper = args.infoprovider.toUpperCase();
-    } else {
-      const mainOpen = sourceRead.body.match(/<Qry:mainComponent\b[^>]*>/)?.[0] ?? '';
-      const prov = mainOpen.match(/\bproviderName="([^"]+)"/)?.[1];
-      if (!prov) {
-        throw new Error(
-          `Could not derive the InfoProvider from source query '${copyFromUpper}' ` +
-          `(no providerName on its mainComponent).`
-        );
-      }
-      iprovUpper = prov.toUpperCase();
-    }
-  } else {
-    if (!args.infoprovider) {
-      throw new Error('infoprovider is required when copy_from is not set.');
-    }
-    iprovUpper = args.infoprovider.toUpperCase();
-  }
+  const { iprovUpper, sourceRead } = await resolveCreateProvider(client, args, copyFromLower, copyFromUpper);
 
   // Step 1: Validate the InfoProvider.
   const iprovResult = await client.rawGet(
@@ -1569,12 +1716,102 @@ export async function bwCreateQuery(
   };
 
   try {
-    // Step 4: Build the create XML (see payloads/query_create.md).
-    const language     = sourceRead?.saveLanguage ?? process.env.BW_LANGUAGE ?? 'DE';
-    const timestamp    = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
-    const descEsc      = escapeXml(description);
+    const createResponse = await postQueryCreate({
+      nameUpper, nameLower, description, copyFromUpper, pkg, transport, iprovUpper,
+      elemuid, lockHandle, masterSystem, responsible, sourceRead,
+    });
 
-    const xmlBody = `<?xml version="1.0" encoding="UTF-8"?>
+    // Step 6: Parse the atom feed check result. Only messageType "Error" is a
+    // failure; "Information" and "Warning" mean success.
+    const checkMessages = parseQueryCreateCheck(createResponse.body);
+
+    // Step 7: Verify persistence with a GET (same Accept header as bwGetQuery).
+    await verifyCreatedQuery(client, nameLower, nameUpper);
+
+    // Step 8: Unlock.
+    try {
+      await unlock();
+    } catch (unlockErr) {
+      process.stderr.write(`Warning: failed to unlock query/${nameLower} after creation: ${unlockErr}\n`);
+    }
+
+    return createQueryResult({
+      nameUpper, iprovUpper, infoproviderTlogo, infoarea, elemuid, pkg, transport, copyFromUpper, sourceRead, checkMessages,
+    });
+  } catch (err) {
+    // The lock was acquired; attempt to release it before rethrowing.
+    try {
+      await unlock();
+    } catch (unlockErr) {
+      process.stderr.write(`Warning: failed to unlock query/${nameLower} after error: ${unlockErr}\n`);
+    }
+    throw err;
+  }
+}
+
+/**
+ * The InfoProvider a new query is created on. When copying, the source is validated and
+ * read first, and — if no infoprovider was given — the provider is taken from the source.
+ */
+async function resolveCreateProvider(
+  client: BwClient,
+  args: CreateQueryArgs,
+  copyFromLower: string | undefined,
+  copyFromUpper: string | undefined
+): Promise<{ iprovUpper: string; sourceRead: SaveRead | undefined }> {
+  if (!copyFromLower) {
+    if (!args.infoprovider) {
+      throw new Error('infoprovider is required when copy_from is not set.');
+    }
+    return { iprovUpper: args.infoprovider.toUpperCase(), sourceRead: undefined };
+  }
+  const srcExist = await client.rawGet(
+    `/sap/bw/modeling/queryint?action=compexist&compid=${copyFromLower}&type=ELEM`,
+    { 'bwmt-level': '50' });
+  if (srcExist.headers['compexist'] !== 'true') {
+    throw new Error(`Source query '${copyFromUpper}' does not exist (compexist != true).`);
+  }
+  // The backend copies the texts of the session language only, so the copy runs in the
+  // language readForSave picks for the source.
+  const sourceRead = await readForSave(`/sap/bw/modeling/query/${bwSeg(copyFromLower)}/a`, queryAccept(), copyFromLower, 'copy');
+  if (args.infoprovider) {
+    return { iprovUpper: args.infoprovider.toUpperCase(), sourceRead };
+  }
+  const mainOpen = sourceRead.body.match(/<Qry:mainComponent\b[^>]*>/)?.[0] ?? '';
+  const prov = mainOpen.match(/\bproviderName="([^"]+)"/)?.[1];
+  if (!prov) {
+    throw new Error(
+      `Could not derive the InfoProvider from source query '${copyFromUpper}' ` +
+      `(no providerName on its mainComponent).`
+    );
+  }
+  return { iprovUpper: prov.toUpperCase(), sourceRead };
+}
+
+interface QueryCreateRequest {
+  nameUpper: string;
+  nameLower: string;
+  description: string;
+  copyFromUpper: string | undefined;
+  pkg: string;
+  transport: string | undefined;
+  iprovUpper: string;
+  elemuid: string;
+  lockHandle: string;
+  masterSystem: string;
+  responsible: string;
+  sourceRead: SaveRead | undefined;
+}
+
+/** Steps 4 and 5 of bwCreateQuery: build the create XML and POST it on a fresh client. */
+async function postQueryCreate(r: QueryCreateRequest): Promise<{ body: string }> {
+  const { nameUpper, nameLower, copyFromUpper, pkg, transport, iprovUpper, elemuid, lockHandle, masterSystem, responsible, sourceRead } = r;
+  // Step 4: Build the create XML (see payloads/query_create.md).
+  const language     = sourceRead?.saveLanguage ?? process.env.BW_LANGUAGE ?? 'DE';
+  const timestamp    = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const descEsc      = escapeXml(r.description);
+
+  const xmlBody = `<?xml version="1.0" encoding="UTF-8"?>
 <Qry:queryResource xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:Qry="http://www.sap.com/bw/Query.ecore" xmlns:adtcore="http://www.sap.com/adt/core">
   <Qry:schemaVersion>1.0</Qry:schemaVersion>
   <Qry:mainComponent xsi:type="Qry:Query" id="${elemuid}" componentVersion="110" providerName="${iprovUpper}" reusable="true" technicalName="${nameUpper}" sheetId="!VIRTUAL-003">
@@ -1604,91 +1841,92 @@ export async function bwCreateQuery(
   </Qry:mainComponent>
 </Qry:queryResource>`;
 
-    // Step 5: Create POST on a fresh client (session isolation from the lock).
-    const client2 = createClientFromEnv(sourceRead?.saveLanguage);
-    const csrf2 = await client2.getCsrfToken();
-    // Copy adds copyFromObjectName={SOURCE_UPPER} before compuid (payloads/query_copy.md).
-    const copyParam = copyFromUpper ? `copyFromObjectName=${copyFromUpper}&` : '';
-    const corrParam = transport ? `corrNr=${encodeURIComponent(transport)}&` : '';
-    const createResponse = await client2.rawPost(
-      `/sap/bw/modeling/query/${bwSeg(nameLower)}/a?${copyParam}compuid=${elemuid}&${corrParam}lockHandle=${lockHandle}`,
-      xmlBody,
-      {
-        'Development-Class': pkg,
-        'ELEMUID': elemuid,
-        'Content-Type': `application/xml, ${queryWriteMediaType()}`,
-        'Accept': queryAccept(),
-        'bwmt-level': '50',
-        'x-csrf-token': csrf2,
-      });
-
-    // Step 6: Parse the atom feed check result. Only messageType "Error" is a
-    // failure; "Information" and "Warning" mean success.
-    const checkMessages: string[] = [];
-    const errorTitles: string[] = [];
-    const entryRegex = /<atom:entry>([\s\S]*?)<\/atom:entry>/g;
-    let entryMatch: RegExpExecArray | null;
-    while ((entryMatch = entryRegex.exec(createResponse.body)) !== null) {
-      const entry = entryMatch[1];
-      const messageType = entry.match(/messageType="([^"]*)"/)?.[1] ?? '';
-      const title = entry.match(/<atom:title>([\s\S]*?)<\/atom:title>/)?.[1]?.trim() ?? '';
-      if (title) checkMessages.push(title);
-      if (messageType === 'Error') errorTitles.push(title || '(no title)');
-    }
-    if (errorTitles.length > 0) {
-      throw new Error(`Query creation reported errors: ${errorTitles.join('; ')}`);
-    }
-
-    // Step 7: Verify persistence with a GET (same Accept header as bwGetQuery).
-    try {
-      await client.get(`/sap/bw/modeling/query/${bwSeg(nameLower)}/a`, queryAccept());
-    } catch (verifyErr) {
-      throw new Error(
-        `Query '${nameUpper}' was not persisted after creation ` +
-        `(GET /sap/bw/modeling/query/${nameLower}/a failed): ${verifyErr}`
-      );
-    }
-
-    // Step 8: Unlock.
-    try {
-      await unlock();
-    } catch (unlockErr) {
-      process.stderr.write(`Warning: failed to unlock query/${nameLower} after creation: ${unlockErr}\n`);
-    }
-
-    const textNotes = sourceRead
-      ? [...(sourceRead.note ? [sourceRead.note] : []), ...emptyTextNote(sourceRead.body, sourceRead.language, 'copy')]
-      : [];
-
-    return JSON.stringify({
-      success: true,
-      query_name: nameUpper,
-      infoprovider: iprovUpper,
-      infoprovider_tlogo: infoproviderTlogo,
-      infoarea,
-      elemuid,
-      package: pkg,
-      ...(transport ? { transport } : {}),
-      ...(pkg !== '$TMP' && !transport
-        ? { note: `No transport was given: the query is assigned to package ${pkg} but not recorded in a transport request.` }
-        : {}),
-      ...(copyFromUpper ? { copied_from: copyFromUpper } : {}),
-      ...(sourceRead?.saveLanguage ? { copy_language: sourceRead.saveLanguage } : {}),
-      check_messages: checkMessages,
-      ...(textNotes.length ? { text_notes: textNotes } : {}),
-      message: copyFromUpper
-        ? `Query '${nameUpper}' created as a copy of '${copyFromUpper}' on InfoProvider '${iprovUpper}' ` +
-          `in package ${pkg}, including the full source content (layout, filter, variables, key figures).`
-        : `Query '${nameUpper}' created empty and consistent on InfoProvider '${iprovUpper}' ` +
-          `in package ${pkg}. It has no rows, columns, or key figures yet.`,
+  // Step 5: Create POST on a fresh client (session isolation from the lock).
+  const client2 = createClientFromEnv(sourceRead?.saveLanguage);
+  const csrf2 = await client2.getCsrfToken();
+  // Copy adds copyFromObjectName={SOURCE_UPPER} before compuid (payloads/query_copy.md).
+  const copyParam = copyFromUpper ? `copyFromObjectName=${copyFromUpper}&` : '';
+  const corrParam = transport ? `corrNr=${encodeURIComponent(transport)}&` : '';
+  return client2.rawPost(
+    `/sap/bw/modeling/query/${bwSeg(nameLower)}/a?${copyParam}compuid=${elemuid}&${corrParam}lockHandle=${lockHandle}`,
+    xmlBody,
+    {
+      'Development-Class': pkg,
+      'ELEMUID': elemuid,
+      'Content-Type': `application/xml, ${queryWriteMediaType()}`,
+      'Accept': queryAccept(),
+      'bwmt-level': '50',
+      'x-csrf-token': csrf2,
     });
-  } catch (err) {
-    // The lock was acquired; attempt to release it before rethrowing.
-    try {
-      await unlock();
-    } catch (unlockErr) {
-      process.stderr.write(`Warning: failed to unlock query/${nameLower} after error: ${unlockErr}\n`);
-    }
-    throw err;
+}
+
+/** The titles of the create's check messages; throws when one of them is an error. */
+function parseQueryCreateCheck(body: string): string[] {
+  const checkMessages: string[] = [];
+  const errorTitles: string[] = [];
+  const entryRegex = /<atom:entry>([\s\S]*?)<\/atom:entry>/g;
+  let entryMatch: RegExpExecArray | null;
+  while ((entryMatch = entryRegex.exec(body)) !== null) {
+    const entry = entryMatch[1];
+    const messageType = entry.match(/messageType="([^"]*)"/)?.[1] ?? '';
+    const title = entry.match(/<atom:title>([\s\S]*?)<\/atom:title>/)?.[1]?.trim() ?? '';
+    if (title) checkMessages.push(title);
+    if (messageType === 'Error') errorTitles.push(title || '(no title)');
   }
+  if (errorTitles.length > 0) {
+    throw new Error(`Query creation reported errors: ${errorTitles.join('; ')}`);
+  }
+  return checkMessages;
+}
+
+async function verifyCreatedQuery(client: BwClient, nameLower: string, nameUpper: string): Promise<void> {
+  try {
+    await client.get(`/sap/bw/modeling/query/${bwSeg(nameLower)}/a`, queryAccept());
+  } catch (verifyErr) {
+    throw new Error(
+      `Query '${nameUpper}' was not persisted after creation ` +
+      `(GET /sap/bw/modeling/query/${nameLower}/a failed): ${verifyErr}`
+    );
+  }
+}
+
+function createQueryResult(r: {
+  nameUpper: string;
+  iprovUpper: string;
+  infoproviderTlogo: string;
+  infoarea: string;
+  elemuid: string;
+  pkg: string;
+  transport: string | undefined;
+  copyFromUpper: string | undefined;
+  sourceRead: SaveRead | undefined;
+  checkMessages: string[];
+}): string {
+  const { nameUpper, iprovUpper, pkg, transport, copyFromUpper, sourceRead } = r;
+  const textNotes = sourceRead
+    ? [...(sourceRead.note ? [sourceRead.note] : []), ...emptyTextNote(sourceRead.body, sourceRead.language, 'copy')]
+    : [];
+
+  return JSON.stringify({
+    success: true,
+    query_name: nameUpper,
+    infoprovider: iprovUpper,
+    infoprovider_tlogo: r.infoproviderTlogo,
+    infoarea: r.infoarea,
+    elemuid: r.elemuid,
+    package: pkg,
+    ...(transport ? { transport } : {}),
+    ...(pkg !== '$TMP' && !transport
+      ? { note: `No transport was given: the query is assigned to package ${pkg} but not recorded in a transport request.` }
+      : {}),
+    ...(copyFromUpper ? { copied_from: copyFromUpper } : {}),
+    ...(sourceRead?.saveLanguage ? { copy_language: sourceRead.saveLanguage } : {}),
+    check_messages: r.checkMessages,
+    ...(textNotes.length ? { text_notes: textNotes } : {}),
+    message: copyFromUpper
+      ? `Query '${nameUpper}' created as a copy of '${copyFromUpper}' on InfoProvider '${iprovUpper}' ` +
+        `in package ${pkg}, including the full source content (layout, filter, variables, key figures).`
+      : `Query '${nameUpper}' created empty and consistent on InfoProvider '${iprovUpper}' ` +
+        `in package ${pkg}. It has no rows, columns, or key figures yet.`,
+  });
 }

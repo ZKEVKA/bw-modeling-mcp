@@ -346,14 +346,27 @@ function setPriority(doc: string, list: 'scaling' | 'decimals', cellId: string, 
   let lm = block.match(listRe(list));
   if (!lm || lm.index === undefined) {
     if (!present) return doc;
-    const scaling = block.match(listRe('scaling'));
-    const at = list === 'decimals' && scaling?.index !== undefined
-      ? scaling.index + scaling[0].length
-      : '<Qry:priorities>'.length;
-    block = block.slice(0, at) + `\n      <Qry:${list}/>` + block.slice(at);
+    block = insertPriorityList(block, list);
     lm = block.match(listRe(list))!;
   }
   const listXml = lm[0];
+  const updated = updatePriorityTokens(listXml, list, cellId, present);
+  const newBlock = block.slice(0, lm.index!) + updated + block.slice(lm.index! + listXml.length);
+  const newSub = sub.slice(0, blockStart) + newBlock + sub.slice(blockStart + pm[0].length);
+  return doc.slice(0, region.start) + newSub + doc.slice(region.end);
+}
+
+/** Add an empty list to the priorities block: decimals after scaling, scaling first. */
+function insertPriorityList(block: string, list: 'scaling' | 'decimals'): string {
+  const scaling = block.match(listRe('scaling'));
+  const at = list === 'decimals' && scaling?.index !== undefined
+    ? scaling.index + scaling[0].length
+    : '<Qry:priorities>'.length;
+  return block.slice(0, at) + `\n      <Qry:${list}/>` + block.slice(at);
+}
+
+/** The list with the cell's entry dropped, and appended with the next priority when present. */
+function updatePriorityTokens(listXml: string, list: string, cellId: string, present: boolean): string {
   const tokenRe = new RegExp(`\\s*<Qry:tokens id="${escapeRegex(cellId)}"[^>]*\\/>`, 'g');
   let updated = listXml.replace(tokenRe, '');
   if (present) {
@@ -367,9 +380,7 @@ function setPriority(doc: string, list: 'scaling' | 'decimals', cellId: string, 
   } else if (!/<Qry:tokens\b/.test(updated)) {
     updated = `<Qry:${list}/>`;
   }
-  const newBlock = block.slice(0, lm.index!) + updated + block.slice(lm.index! + listXml.length);
-  const newSub = sub.slice(0, blockStart) + newBlock + sub.slice(blockStart + pm[0].length);
-  return doc.slice(0, region.start) + newSub + doc.slice(region.end);
+  return updated;
 }
 
 function checkDigit(value: number, what: string): void {
@@ -461,106 +472,121 @@ function dependents(doc: string, cellId: string): CellElement[] {
 
 function applyOperation(state: { doc: string }, op: CellOperation, reports: CellReport[]): void {
   const structures = findStructures(state.doc);
-  const context = op.action;
-  const created: string[] = [];
-
   switch (op.action) {
-    case 'add_reference_cell': {
-      const { coord1, coord2 } = resolveCoordinates(structures, op.row_member, op.column_member, context);
-      const existing = cellAt(state.doc, coord1, coord2);
-      if (existing) {
-        throw new Error(`${context}: the intersection already has a cell, ${existing.id} (${existing.type}). Use update_cell or remove_cell.`);
-      }
-      const vid = allocateVirtualId(state.doc);
-      state.doc = insertCell(state.doc, 'gridCells', buildReferenceCell(vid, nextCellNumber(state.doc), op.description, coord1, coord2));
-      const props = applyCellProperties(state.doc, vid, op);
-      state.doc = props.doc;
-      reports.push({ action: op.action, cell_id: vid, type: 'ReferenceCell', description: op.description, coordinates: { member_1: coord1, member_2: coord2 }, applied: props.applied });
-      return;
-    }
-    case 'add_formula_cell': {
-      if (!op.formula) throw new Error(`${context}: formula is required.`);
-      const { coord1, coord2 } = resolveCoordinates(structures, op.row_member, op.column_member, context);
-      const existing = cellAt(state.doc, coord1, coord2);
-      if (existing) {
-        throw new Error(`${context}: the intersection already has a cell, ${existing.id} (${existing.type}). Use update_cell to change its formula.`);
-      }
-      const formulaXml = renderCellFormula(state, structures, op.formula, created);
-      const vid = allocateVirtualId(state.doc);
-      state.doc = insertCell(state.doc, 'gridCells', buildFormulaCell('gridCells', vid, nextCellNumber(state.doc), op.description, formulaXml, { coord1, coord2 }));
-      const props = applyCellProperties(state.doc, vid, op);
-      state.doc = props.doc;
-      reports.push({ action: op.action, cell_id: vid, type: 'FormulaCell', description: op.description, coordinates: { member_1: coord1, member_2: coord2 }, applied: props.applied, created_reference_cells: created });
-      return;
-    }
-    case 'add_help_cell': {
-      if (!op.description) throw new Error(`${context}: description is required — a help cell is referenced by it.`);
-      if (findCells(state.doc).some((c) => c.description === op.description)) {
-        throw new Error(`${context}: a cell with description '${op.description}' already exists.`);
-      }
-      if (!!op.formula === !!op.key_figure) {
-        throw new Error(`${context}: give either formula (a formula help cell) or key_figure (a selection help cell).`);
-      }
-      let xml: string;
-      let type: string;
-      let vid: string;
-      if (op.formula) {
-        const formulaXml = renderCellFormula(state, structures, op.formula, created);
-        vid = allocateVirtualId(state.doc);
-        xml = buildFormulaCell('helpCells', vid, nextCellNumber(state.doc), op.description, formulaXml);
-        type = 'FormulaCell';
-      } else {
-        vid = allocateVirtualId(state.doc);
-        xml = buildSelectionHelpCell(vid, op.description, op.key_figure!, buildRestrictionGroups(op.restrictions));
-        type = 'SelectionCell';
-      }
-      state.doc = insertCell(state.doc, 'helpCells', xml);
-      const props = applyCellProperties(state.doc, vid, op);
-      state.doc = props.doc;
-      reports.push({ action: op.action, cell_id: vid, type, description: op.description, applied: props.applied, created_reference_cells: created });
-      return;
-    }
-    case 'update_cell': {
-      const target = locateTarget(state.doc, structures, op, context);
-      const applied: string[] = [];
-      if (op.formula) {
-        if (target.type !== 'FormulaCell') throw new Error(`${context}: ${target.id} is a ${target.type}; only a FormulaCell has a formula.`);
-        const formulaXml = renderCellFormula(state, structures, op.formula, created);
-        const cell = findCells(state.doc).find((c) => c.id === target.id)!;
-        state.doc = replaceRange(state.doc, cell.start, cell.end,
-          setCellChild(cell.full, 'formulaDefinition', `<Qry:formulaDefinition>${formulaXml}</Qry:formulaDefinition>`));
-        applied.push('formula');
-      }
-      if (op.description !== undefined) {
-        const cell = findCells(state.doc).find((c) => c.id === target.id)!;
-        state.doc = replaceRange(state.doc, cell.start, cell.end, setCellChild(cell.full, 'description', descEl(op.description)));
-        applied.push('description');
-      }
-      const props = applyCellProperties(state.doc, target.id, op);
-      state.doc = props.doc;
-      applied.push(...props.applied);
-      if (applied.length === 0) throw new Error(`${context}: nothing to change — give formula, description, decimals or scaling.`);
-      reports.push({ action: op.action, cell_id: target.id, type: target.type, applied, created_reference_cells: created });
-      return;
-    }
-    case 'remove_cell': {
-      const target = locateTarget(state.doc, structures, op, context);
-      const users = dependents(state.doc, target.id);
-      if (users.length > 0) {
-        const list = users.map((c) => `${c.id} (${c.description || c.type})`).join('; ');
-        throw new Error(`${context}: ${target.id} is referenced by the formula of ${list}. Change or remove those cells first.`);
-      }
-      const lineStart = state.doc.lastIndexOf('\n', target.start - 1);
-      const from = lineStart >= 0 && state.doc.slice(lineStart, target.start).trim() === '' ? lineStart : target.start;
-      state.doc = replaceRange(state.doc, from, target.end, '');
-      state.doc = setPriority(state.doc, 'decimals', target.id, false);
-      state.doc = setPriority(state.doc, 'scaling', target.id, false);
-      reports.push({ action: op.action, cell_id: target.id, type: target.type, description: target.description });
-      return;
-    }
+    case 'add_reference_cell':
+      return applyAddReferenceCell(state, structures, op, reports);
+    case 'add_formula_cell':
+      return applyAddFormulaCell(state, structures, op, reports);
+    case 'add_help_cell':
+      return applyAddHelpCell(state, structures, op, reports);
+    case 'update_cell':
+      return applyUpdateCell(state, structures, op, reports);
+    case 'remove_cell':
+      return applyRemoveCell(state, structures, op, reports);
     default:
       throw new Error(`Unknown cell action '${String((op as { action?: string }).action)}'.`);
   }
+}
+
+function applyAddReferenceCell(state: { doc: string }, structures: Structure[], op: CellOperation, reports: CellReport[]): void {
+  const context = op.action;
+  const { coord1, coord2 } = resolveCoordinates(structures, op.row_member, op.column_member, context);
+  const existing = cellAt(state.doc, coord1, coord2);
+  if (existing) {
+    throw new Error(`${context}: the intersection already has a cell, ${existing.id} (${existing.type}). Use update_cell or remove_cell.`);
+  }
+  const vid = allocateVirtualId(state.doc);
+  state.doc = insertCell(state.doc, 'gridCells', buildReferenceCell(vid, nextCellNumber(state.doc), op.description, coord1, coord2));
+  const props = applyCellProperties(state.doc, vid, op);
+  state.doc = props.doc;
+  reports.push({ action: op.action, cell_id: vid, type: 'ReferenceCell', description: op.description, coordinates: { member_1: coord1, member_2: coord2 }, applied: props.applied });
+}
+
+function applyAddFormulaCell(state: { doc: string }, structures: Structure[], op: CellOperation, reports: CellReport[]): void {
+  const context = op.action;
+  const created: string[] = [];
+  if (!op.formula) throw new Error(`${context}: formula is required.`);
+  const { coord1, coord2 } = resolveCoordinates(structures, op.row_member, op.column_member, context);
+  const existing = cellAt(state.doc, coord1, coord2);
+  if (existing) {
+    throw new Error(`${context}: the intersection already has a cell, ${existing.id} (${existing.type}). Use update_cell to change its formula.`);
+  }
+  const formulaXml = renderCellFormula(state, structures, op.formula, created);
+  const vid = allocateVirtualId(state.doc);
+  state.doc = insertCell(state.doc, 'gridCells', buildFormulaCell('gridCells', vid, nextCellNumber(state.doc), op.description, formulaXml, { coord1, coord2 }));
+  const props = applyCellProperties(state.doc, vid, op);
+  state.doc = props.doc;
+  reports.push({ action: op.action, cell_id: vid, type: 'FormulaCell', description: op.description, coordinates: { member_1: coord1, member_2: coord2 }, applied: props.applied, created_reference_cells: created });
+}
+
+function applyAddHelpCell(state: { doc: string }, structures: Structure[], op: CellOperation, reports: CellReport[]): void {
+  const context = op.action;
+  const created: string[] = [];
+  if (!op.description) throw new Error(`${context}: description is required — a help cell is referenced by it.`);
+  if (findCells(state.doc).some((c) => c.description === op.description)) {
+    throw new Error(`${context}: a cell with description '${op.description}' already exists.`);
+  }
+  if (!!op.formula === !!op.key_figure) {
+    throw new Error(`${context}: give either formula (a formula help cell) or key_figure (a selection help cell).`);
+  }
+  let xml: string;
+  let type: string;
+  let vid: string;
+  if (op.formula) {
+    const formulaXml = renderCellFormula(state, structures, op.formula, created);
+    vid = allocateVirtualId(state.doc);
+    xml = buildFormulaCell('helpCells', vid, nextCellNumber(state.doc), op.description, formulaXml);
+    type = 'FormulaCell';
+  } else {
+    vid = allocateVirtualId(state.doc);
+    xml = buildSelectionHelpCell(vid, op.description, op.key_figure!, buildRestrictionGroups(op.restrictions));
+    type = 'SelectionCell';
+  }
+  state.doc = insertCell(state.doc, 'helpCells', xml);
+  const props = applyCellProperties(state.doc, vid, op);
+  state.doc = props.doc;
+  reports.push({ action: op.action, cell_id: vid, type, description: op.description, applied: props.applied, created_reference_cells: created });
+}
+
+function applyUpdateCell(state: { doc: string }, structures: Structure[], op: CellOperation, reports: CellReport[]): void {
+  const context = op.action;
+  const created: string[] = [];
+  const target = locateTarget(state.doc, structures, op, context);
+  const applied: string[] = [];
+  if (op.formula) {
+    if (target.type !== 'FormulaCell') throw new Error(`${context}: ${target.id} is a ${target.type}; only a FormulaCell has a formula.`);
+    const formulaXml = renderCellFormula(state, structures, op.formula, created);
+    const cell = findCells(state.doc).find((c) => c.id === target.id)!;
+    state.doc = replaceRange(state.doc, cell.start, cell.end,
+      setCellChild(cell.full, 'formulaDefinition', `<Qry:formulaDefinition>${formulaXml}</Qry:formulaDefinition>`));
+    applied.push('formula');
+  }
+  if (op.description !== undefined) {
+    const cell = findCells(state.doc).find((c) => c.id === target.id)!;
+    state.doc = replaceRange(state.doc, cell.start, cell.end, setCellChild(cell.full, 'description', descEl(op.description)));
+    applied.push('description');
+  }
+  const props = applyCellProperties(state.doc, target.id, op);
+  state.doc = props.doc;
+  applied.push(...props.applied);
+  if (applied.length === 0) throw new Error(`${context}: nothing to change — give formula, description, decimals or scaling.`);
+  reports.push({ action: op.action, cell_id: target.id, type: target.type, applied, created_reference_cells: created });
+}
+
+function applyRemoveCell(state: { doc: string }, structures: Structure[], op: CellOperation, reports: CellReport[]): void {
+  const context = op.action;
+  const target = locateTarget(state.doc, structures, op, context);
+  const users = dependents(state.doc, target.id);
+  if (users.length > 0) {
+    const list = users.map((c) => `${c.id} (${c.description || c.type})`).join('; ');
+    throw new Error(`${context}: ${target.id} is referenced by the formula of ${list}. Change or remove those cells first.`);
+  }
+  const lineStart = state.doc.lastIndexOf('\n', target.start - 1);
+  const from = lineStart >= 0 && state.doc.slice(lineStart, target.start).trim() === '' ? lineStart : target.start;
+  state.doc = replaceRange(state.doc, from, target.end, '');
+  state.doc = setPriority(state.doc, 'decimals', target.id, false);
+  state.doc = setPriority(state.doc, 'scaling', target.id, false);
+  reports.push({ action: op.action, cell_id: target.id, type: target.type, description: target.description });
 }
 
 function locateTarget(doc: string, structures: Structure[], op: CellOperation, context: string): CellElement {

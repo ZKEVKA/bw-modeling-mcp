@@ -223,24 +223,28 @@ export function validateTextArgs(args: CreateVariableArgs): void {
     throw new Error('A text variable always represents a single value.');
   }
   if (procType === 'ReplacementPath') {
-    if (!args.iobj_name) throw new Error('A text variable by replacement path needs iobj_name: the characteristic whose value it shows.');
-    // Saved as consistent, but the query generator then refuses every query using it.
-    if (args.ready_for_input) throw new Error('A text variable by replacement path cannot be ready for input.');
-    if (args.replacement_type && !(TEXT_REPLACEMENT_TYPES as readonly string[]).includes(args.replacement_type)) {
-      throw new Error(`replacement_type must be one of ${TEXT_REPLACEMENT_TYPES.join(', ')}.`);
-    }
-    if (args.replacement_interval && !(TEXT_REPLACEMENT_INTERVALS as readonly string[]).includes(args.replacement_interval)) {
-      throw new Error(`replacement_interval must be one of ${TEXT_REPLACEMENT_INTERVALS.join(', ')}.`);
-    }
-    for (const field of ['offset_start', 'offset_length'] as const) {
-      const v = args[field];
-      if (v !== undefined && (!Number.isInteger(v) || v < 0 || v > 9999)) throw new Error(`${field} must be a whole number from 0 to 9999.`);
-    }
+    validateTextReplacementPathArgs(args);
   } else {
     if (args.iobj_name && args.iobj_name.toUpperCase() !== TEXT_IOBJ) {
       throw new Error(`A text variable filled by ${procType} is not defined on a characteristic: leave iobj_name out.`);
     }
     refuseFields(args, TEXT_FIELDS, 'text variables by replacement path only');
+  }
+}
+
+function validateTextReplacementPathArgs(args: CreateVariableArgs): void {
+  if (!args.iobj_name) throw new Error('A text variable by replacement path needs iobj_name: the characteristic whose value it shows.');
+  // Saved as consistent, but the query generator then refuses every query using it.
+  if (args.ready_for_input) throw new Error('A text variable by replacement path cannot be ready for input.');
+  if (args.replacement_type && !(TEXT_REPLACEMENT_TYPES as readonly string[]).includes(args.replacement_type)) {
+    throw new Error(`replacement_type must be one of ${TEXT_REPLACEMENT_TYPES.join(', ')}.`);
+  }
+  if (args.replacement_interval && !(TEXT_REPLACEMENT_INTERVALS as readonly string[]).includes(args.replacement_interval)) {
+    throw new Error(`replacement_interval must be one of ${TEXT_REPLACEMENT_INTERVALS.join(', ')}.`);
+  }
+  for (const field of ['offset_start', 'offset_length'] as const) {
+    const v = args[field];
+    if (v !== undefined && (!Number.isInteger(v) || v < 0 || v > 9999)) throw new Error(`${field} must be a whole number from 0 to 9999.`);
   }
 }
 
@@ -372,15 +376,9 @@ export async function bwCreateVariable(
   const variableType = args.variable_type ?? 'CharacteristicValue';
   const isFormula = variableType === 'Formula';
   const isText = variableType === 'Text';
-  if (isFormula) validateFormulaArgs(args);
-  else if (isText) validateTextArgs(args);
-  else validateCharacteristicArgs(args);
+  validateVariableArgs(args, isFormula, isText);
   const procType = isText ? textProcType(args) : args.processing_type ?? 'UserEntry';
-  const iobjName = isFormula
-    ? FORMULA_IOBJ
-    : isText && procType !== 'ReplacementPath'
-      ? TEXT_IOBJ
-      : args.iobj_name!.toUpperCase();
+  const iobjName = variableIobjName(args, isFormula, isText, procType);
   const pkg = args.package ?? args.development_class ?? '$TMP';
   const transport = args.transport?.toUpperCase();
   const readyForInput = args.ready_for_input ?? (isText ? procType === 'UserEntry' : true);
@@ -388,12 +386,7 @@ export async function bwCreateVariable(
   const represents = isFormula || isText ? 'SingleValue' : args.represents ?? 'Interval';
   const inputType = args.input_type ?? 'Optional';
   const dimension = isFormula ? args.dimension ?? 'Number' : 'Blank';
-  // Formula variables carry the hint Eclipse writes (Constant / 5) and attribute 1ATTRKEY; with
-  // the characteristic-style hint value 1FORMULA the variable saves as consistent, but every
-  // query computing with it fails with "DEFAULTHINT: value 1FORMULA not supported".
-  const constantHint = isFormula || (isText && procType !== 'ReplacementPath');
-  const hintType = constantHint ? 'Constant' : 'InfoObject';
-  const hintValue = constantHint ? '5' : iobjName;
+  const { hintType, hintValue } = variableDefaultHint(isFormula, isText, procType, iobjName);
   const attributeAttr = isFormula ? ' attribute="1ATTRKEY"' : '';
   const defaultLiteral =
     isFormula && args.default_value !== undefined
@@ -402,13 +395,7 @@ export async function bwCreateVariable(
   // Only the current-member variant is supported; it needs no donor object.
   const sourceVariable =
     isText && args.replacement_variable ? await resolveSourceVariable(client, args.replacement_variable, iobjName) : undefined;
-  const replacementPathXml =
-    isText && procType === 'ReplacementPath'
-      ? textReplacementPathXml(args, sourceVariable)
-      : procType === 'ReplacementPath'
-      ? '<Qry:replacementPath type="CurrentMember" asBoolean="false" offsetStart="0000"' +
-        ' offsetLength="0000" calculateBeforeNonCum="false"/>'
-      : '';
+  const replacementPathXml = replacementPathXmlFor(args, isText, procType, sourceVariable);
   const language = args.master_language?.toUpperCase() ?? process.env.BW_LANGUAGE?.toUpperCase() ?? 'EN';
   const masterSystem = await resolveMasterSystem(client);
   const responsible = await resolveLogonUser(client);
@@ -446,6 +433,97 @@ export async function bwCreateVariable(
     throw new Error(`No <LOCK_HANDLE> in CREA lock response:\n${lockResult.body}`);
   }
 
+  const messages = await postVariableCreate(client, {
+    args, nameUpper, nameLower, elemUid, lockHandle, pkg, transport, basePath, enqPath, variableType, procType,
+    iobjName, isFormula, isText, reusable, readyForInput, represents, inputType, dimension, hintType, hintValue,
+    attributeAttr, defaultLiteral, replacementPathXml, language, masterSystem, responsible, timestampIso, descEsc,
+  });
+
+  return variableCreateResult({
+    args, nameUpper, elemUid, iobjName, pkg, procType, variableType, isFormula, isText, dimension, defaultLiteral,
+    sourceVariable, represents, inputType, readyForInput, reusable, language, messages,
+  });
+}
+
+function validateVariableArgs(args: CreateVariableArgs, isFormula: boolean, isText: boolean): void {
+  if (isFormula) validateFormulaArgs(args);
+  else if (isText) validateTextArgs(args);
+  else validateCharacteristicArgs(args);
+}
+
+function variableDefaultHint(
+  isFormula: boolean,
+  isText: boolean,
+  procType: string,
+  iobjName: string
+): { hintType: string; hintValue: string } {
+  // Formula variables carry the hint Eclipse writes (Constant / 5) and attribute 1ATTRKEY; with
+  // the characteristic-style hint value 1FORMULA the variable saves as consistent, but every
+  // query computing with it fails with "DEFAULTHINT: value 1FORMULA not supported".
+  const constantHint = isFormula || (isText && procType !== 'ReplacementPath');
+  const hintType = constantHint ? 'Constant' : 'InfoObject';
+  const hintValue = constantHint ? '5' : iobjName;
+  return { hintType, hintValue };
+}
+
+function variableIobjName(args: CreateVariableArgs, isFormula: boolean, isText: boolean, procType: string): string {
+  if (isFormula) return FORMULA_IOBJ;
+  return isText && procType !== 'ReplacementPath' ? TEXT_IOBJ : args.iobj_name!.toUpperCase();
+}
+
+function replacementPathXmlFor(
+  args: CreateVariableArgs,
+  isText: boolean,
+  procType: string,
+  sourceVariable: SourceVariable | undefined
+): string {
+  if (isText && procType === 'ReplacementPath') return textReplacementPathXml(args, sourceVariable);
+  return procType === 'ReplacementPath'
+    ? '<Qry:replacementPath type="CurrentMember" asBoolean="false" offsetStart="0000"' +
+      ' offsetLength="0000" calculateBeforeNonCum="false"/>'
+    : '';
+}
+
+interface VariableCreateRequest {
+  args: CreateVariableArgs;
+  nameUpper: string;
+  nameLower: string;
+  elemUid: string;
+  lockHandle: string;
+  pkg: string;
+  transport: string | undefined;
+  basePath: string;
+  enqPath: string;
+  variableType: string;
+  procType: string;
+  iobjName: string;
+  isFormula: boolean;
+  isText: boolean;
+  reusable: boolean;
+  readyForInput: boolean;
+  represents: string;
+  inputType: string;
+  dimension: string;
+  hintType: string;
+  hintValue: string;
+  attributeAttr: string;
+  defaultLiteral: string | undefined;
+  replacementPathXml: string;
+  language: string;
+  masterSystem: string;
+  responsible: string;
+  timestampIso: string;
+  descEsc: string;
+}
+
+/**
+ * Steps 3 to 5 of bwCreateVariable, under the CREA lock: transportchecks, the create POST
+ * on a fresh session, and the release of the lock either way.
+ */
+async function postVariableCreate(client: BwClient, r: VariableCreateRequest): Promise<string[]> {
+  const { args, nameUpper, nameLower, elemUid, lockHandle, pkg, transport, basePath, enqPath, variableType, procType } = r;
+  const { iobjName, isFormula, isText, reusable, readyForInput, represents, inputType, dimension, hintType, hintValue } = r;
+  const { attributeAttr, defaultLiteral, replacementPathXml, language, masterSystem, responsible, timestampIso, descEsc } = r;
   let messages: string[] = [];
   try {
     // Step 3: transportchecks.
@@ -529,6 +607,31 @@ export async function bwCreateVariable(
     }
   }
 
+  return messages;
+}
+
+function variableCreateResult(r: {
+  args: CreateVariableArgs;
+  nameUpper: string;
+  elemUid: string;
+  iobjName: string;
+  pkg: string;
+  procType: string;
+  variableType: string;
+  isFormula: boolean;
+  isText: boolean;
+  dimension: string;
+  defaultLiteral: string | undefined;
+  sourceVariable: SourceVariable | undefined;
+  represents: string;
+  inputType: string;
+  readyForInput: boolean;
+  reusable: boolean;
+  language: string;
+  messages: string[];
+}): string {
+  const { args, nameUpper, elemUid, iobjName, pkg, procType, variableType, isFormula, isText, dimension } = r;
+  const { defaultLiteral, sourceVariable, represents, inputType, readyForInput, reusable, language, messages } = r;
   return JSON.stringify(
     {
       success: true,

@@ -173,28 +173,28 @@ export function formatCheckResult(result: CheckResult, linked: LinkedComponents,
     lines.push('', `Missing elements (${result.missingElements.length}): referenced in the definition, but not stored.`, ...result.missingElements.map((id) => `- ${id}`));
   }
   if (result.repairElements.length > 0) {
-    lines.push('', `Inconsistent entries (${result.repairElements.length}):`);
-    for (const r of result.repairElements) {
-      const what = PROBLEM_TYPES[r.problemType] ?? r.problemType;
-      const detail = [
-        r.table && `table ${r.table}`,
-        r.refId && `refers to ${r.refId}`,
-        r.definitionType && `type ${r.definitionType}${r.subDefinitionType ? `/${r.subDefinitionType}` : ''}`,
-        r.repairable ? `repairable${r.deleteOperation ? ' by deleting the entry' : ''}` : 'not repairable automatically',
-      ].filter(Boolean);
-      lines.push(`- ${r.id}: ${what} (${detail.join(', ')})`);
-    }
+    lines.push('', `Inconsistent entries (${result.repairElements.length}):`, ...result.repairElements.map(repairElementLine));
   }
   if (result.messages.length > 0) lines.push('', 'Messages:', ...result.messages.map((m) => `- ${m}`));
-  if (linked.known) {
-    lines.push(
-      '',
-      linked.linked
-        ? `Linked components: yes. ${c.name} is linked with copies on other InfoProviders, and a change to it is carried over to them when they are synchronized.`
-        : 'Linked components: none.',
-    );
-  }
+  if (linked.known) lines.push('', linkedComponentsLine(c, linked));
   return lines.join('\n');
+}
+
+function repairElementLine(r: RepairElement): string {
+  const what = PROBLEM_TYPES[r.problemType] ?? r.problemType;
+  const detail = [
+    r.table && `table ${r.table}`,
+    r.refId && `refers to ${r.refId}`,
+    r.definitionType && `type ${r.definitionType}${r.subDefinitionType ? `/${r.subDefinitionType}` : ''}`,
+    r.repairable ? `repairable${r.deleteOperation ? ' by deleting the entry' : ''}` : 'not repairable automatically',
+  ].filter(Boolean);
+  return `- ${r.id}: ${what} (${detail.join(', ')})`;
+}
+
+function linkedComponentsLine(c: CheckedComponent, linked: LinkedComponents): string {
+  return linked.linked
+    ? `Linked components: yes. ${c.name} is linked with copies on other InfoProviders, and a change to it is carried over to them when they are synchronized.`
+    : 'Linked components: none.';
 }
 
 /** Whether a component has linked copies on other InfoProviders. */

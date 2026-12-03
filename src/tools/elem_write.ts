@@ -284,33 +284,44 @@ async function resolveFormulaTree(
     return { ...node, operands: resolved };
   }
 
-  if (type === 'component' && !node['component_id']) {
-    const name = node['component_name'];
-    if (!name) throw new Error('Formula component operand requires component_name.');
-    const key = String(name).toUpperCase();
-    const uid = uidCache.get(key) ?? (await resolveComponentUid(client, key));
-    uidCache.set(key, uid);
-    return { type: 'component', component_id: uid, component_name: key };
-  }
-
-  if (type === 'variable' && !node['variable_id']) {
-    const name = node['variable_name'];
-    if (!name) throw new Error('Formula variable operand requires variable_name.');
-    const key = String(name).toUpperCase();
-    const cacheKey = `VAR:${key}`;
-    let uid = uidCache.get(cacheKey);
-    if (!uid) {
-      const { body } = await client.get(`/sap/bw/modeling/variable/${bwSeg(key.toLowerCase())}/a`, variableAccept());
-      const openTag = body.match(/<Qry:mainComponent\b[^>]*>/)?.[0] ?? '';
-      assertFormulaVariable(key, openTag.match(/\binfoObject="([^"]+)"/)?.[1]);
-      uid = openTag.match(/\bid="([^"]+)"/)?.[1];
-      if (!uid) throw new Error(`Variable '${key}' has no id.`);
-      uidCache.set(cacheKey, uid);
-    }
-    return { type: 'variable', variable_id: uid, variable_name: key };
-  }
+  if (type === 'component' && !node['component_id']) return resolveComponentOperand(client, node, uidCache);
+  if (type === 'variable' && !node['variable_id']) return resolveVariableOperand(client, node, uidCache);
 
   return node;
+}
+
+async function resolveComponentOperand(
+  client: BwClient,
+  node: FormulaNode,
+  uidCache: Map<string, string>
+): Promise<FormulaNode> {
+  const name = node['component_name'];
+  if (!name) throw new Error('Formula component operand requires component_name.');
+  const key = String(name).toUpperCase();
+  const uid = uidCache.get(key) ?? (await resolveComponentUid(client, key));
+  uidCache.set(key, uid);
+  return { type: 'component', component_id: uid, component_name: key };
+}
+
+async function resolveVariableOperand(
+  client: BwClient,
+  node: FormulaNode,
+  uidCache: Map<string, string>
+): Promise<FormulaNode> {
+  const name = node['variable_name'];
+  if (!name) throw new Error('Formula variable operand requires variable_name.');
+  const key = String(name).toUpperCase();
+  const cacheKey = `VAR:${key}`;
+  let uid = uidCache.get(cacheKey);
+  if (!uid) {
+    const { body } = await client.get(`/sap/bw/modeling/variable/${bwSeg(key.toLowerCase())}/a`, variableAccept());
+    const openTag = body.match(/<Qry:mainComponent\b[^>]*>/)?.[0] ?? '';
+    assertFormulaVariable(key, openTag.match(/\binfoObject="([^"]+)"/)?.[1]);
+    uid = openTag.match(/\bid="([^"]+)"/)?.[1];
+    if (!uid) throw new Error(`Variable '${key}' has no id.`);
+    uidCache.set(cacheKey, uid);
+  }
+  return { type: 'variable', variable_id: uid, variable_name: key };
 }
 
 /**
@@ -322,58 +333,64 @@ async function resolveFormulaTree(
 export function renderFormulaTree(node: FormulaNode, tag: string): string {
   if (!node || typeof node !== 'object') throw new Error('Invalid formula node.');
   const type = node['type'];
-
-  if (type === 'operator') {
-    const rawCode = String(node['code'] ?? '');
-    if (!rawCode) throw new Error('Formula operator node requires a code.');
-    const code = rawCode.toUpperCase();
-    const operands = Array.isArray(node['operands']) ? (node['operands'] as FormulaNode[]) : [];
-    const arity = FORMULA_OPERATOR_ARITY[code];
-    if (arity) {
-      const [min, max] = arity;
-      if (operands.length < min || operands.length > max) {
-        const expected = min === max ? `${min}` : `${min}-${max}`;
-        throw new Error(`Formula operator '${code}' expects ${expected} operand(s) but got ${operands.length}.`);
-      }
-    } else if (operands.length === 0) {
-      throw new Error(`Formula operator '${code}' requires at least one operand.`);
-    }
-    const xsiType = ['+', '-', '*', '/'].includes(code)
-      ? 'Qry:FormulaInfixOperator'
-      : 'Qry:FormulaPrefixOperator';
-    const children = operands.map((o) => renderFormulaTree(o, 'Qry:childToken')).join('');
-    return `<${tag} xsi:type="${xsiType}" code="${escapeXml(code)}">${children}</${tag}>`;
-  }
-
-  if (type === 'component') {
-    const uid = node['component_id'];
-    if (!uid) throw new Error('Formula component operand was not resolved to an ELEMUID.');
-    return `<${tag} xsi:type="Qry:FormulaMemberOperand" member="${escapeXml(String(uid))}" operandType="Formula"/>`;
-  }
-
-  if (type === 'variable') {
-    const uid = node['variable_id'];
-    if (!uid) throw new Error('Formula variable operand was not resolved to an ELEMUID.');
-    return `<${tag} xsi:type="Qry:FormulaMemberOperand" member="${escapeXml(String(uid))}" operandType="Variable"/>`;
-  }
-
-  if (type === 'key_figure') {
-    const name = node['name'];
-    if (!name) throw new Error('Formula key_figure operand requires name.');
-    return `<${tag} xsi:type="Qry:FormulaIObjectOperand" infoObject="${escapeXml(String(name).toUpperCase())}"/>`;
-  }
-
-  if (type === 'constant') {
-    if (node['value'] === undefined || node['value'] === null) {
-      throw new Error('Formula constant operand requires value.');
-    }
-    return `<${tag} xsi:type="Qry:FormulaConstant" value="${escapeXml(String(node['value']))}"/>`;
-  }
-
+  if (type === 'operator') return renderOperatorNode(node, tag);
+  const renderLeaf = FORMULA_LEAF_RENDERERS.get(type as string);
+  if (renderLeaf) return renderLeaf(node, tag);
   throw new Error(
     `Unknown formula node type '${String(type)}' (expected operator, component, variable, key_figure, or constant).`
   );
 }
+
+function renderOperatorNode(node: FormulaNode, tag: string): string {
+  const rawCode = String(node['code'] ?? '');
+  if (!rawCode) throw new Error('Formula operator node requires a code.');
+  const code = rawCode.toUpperCase();
+  const operands = Array.isArray(node['operands']) ? (node['operands'] as FormulaNode[]) : [];
+  checkOperatorArity(code, operands.length);
+  const xsiType = ['+', '-', '*', '/'].includes(code)
+    ? 'Qry:FormulaInfixOperator'
+    : 'Qry:FormulaPrefixOperator';
+  const children = operands.map((o) => renderFormulaTree(o, 'Qry:childToken')).join('');
+  return `<${tag} xsi:type="${xsiType}" code="${escapeXml(code)}">${children}</${tag}>`;
+}
+
+function checkOperatorArity(code: string, count: number): void {
+  const arity = FORMULA_OPERATOR_ARITY[code];
+  if (arity) {
+    const [min, max] = arity;
+    if (count < min || count > max) {
+      const expected = min === max ? `${min}` : `${min}-${max}`;
+      throw new Error(`Formula operator '${code}' expects ${expected} operand(s) but got ${count}.`);
+    }
+  } else if (count === 0) {
+    throw new Error(`Formula operator '${code}' requires at least one operand.`);
+  }
+}
+
+/** Renderers of the operand nodes of a formula tree, by node type. */
+const FORMULA_LEAF_RENDERERS = new Map<string, (node: FormulaNode, tag: string) => string>([
+  ['component', (node, tag) => {
+    const uid = node['component_id'];
+    if (!uid) throw new Error('Formula component operand was not resolved to an ELEMUID.');
+    return `<${tag} xsi:type="Qry:FormulaMemberOperand" member="${escapeXml(String(uid))}" operandType="Formula"/>`;
+  }],
+  ['variable', (node, tag) => {
+    const uid = node['variable_id'];
+    if (!uid) throw new Error('Formula variable operand was not resolved to an ELEMUID.');
+    return `<${tag} xsi:type="Qry:FormulaMemberOperand" member="${escapeXml(String(uid))}" operandType="Variable"/>`;
+  }],
+  ['key_figure', (node, tag) => {
+    const name = node['name'];
+    if (!name) throw new Error('Formula key_figure operand requires name.');
+    return `<${tag} xsi:type="Qry:FormulaIObjectOperand" infoObject="${escapeXml(String(name).toUpperCase())}"/>`;
+  }],
+  ['constant', (node, tag) => {
+    if (node['value'] === undefined || node['value'] === null) {
+      throw new Error('Formula constant operand requires value.');
+    }
+    return `<${tag} xsi:type="Qry:FormulaConstant" value="${escapeXml(String(node['value']))}"/>`;
+  }],
+]);
 
 /**
  * Replace the exception aggregation of the main component's member. The setting must sit
@@ -420,68 +437,30 @@ export interface CreateCkfArgs {
   transport_request?: string;
 }
 
+interface ComponentSkeletonRequest {
+  elemUid: string;
+  lockHandleA: string;
+  transport: string | undefined;
+  pkg: string;
+  basePath: string;
+  enqPath: string;
+  nameUpper: string;
+  nameLower: string;
+  provider: string;
+  descEsc: string;
+  timestampIso: string;
+  responsible: string;
+  language: string;
+  masterSystem: string;
+}
+
 /**
- * Create a reusable Calculated Key Figure. Mirrors bw_create_rkf: a two-phase create
- * (POST an empty-formula skeleton under a CREA lock, then PUT the real formula under
- * an edit lock), because the create resource does not accept a formula on the POST.
+ * Phase A of bwCreateCkf, under the CREA lock: transportchecks and the POST of the
+ * empty-formula skeleton on a fresh session. The lock is released either way.
  */
-export async function bwCreateCkf(client: BwClient, args: CreateCkfArgs): Promise<string> {
-  if (!args.provider_name) throw new Error('provider_name is required.');
-  if (!args.technical_name) throw new Error('technical_name is required.');
-  if (!args.description) throw new Error('description is required.');
-  if (!args.formula) throw new Error('formula is required.');
-  if (args.decimals !== undefined && (args.decimals < 0 || args.decimals > 9)) {
-    throw new Error('decimals must be between 0 and 9.');
-  }
-
-  const provider = args.provider_name.toUpperCase();
-  const nameUpper = args.technical_name.toUpperCase();
-  const nameLower = args.technical_name.toLowerCase();
-  const pkg = args.package ?? '$TMP';
-  const transport = args.transport_request?.toUpperCase();
-  const infoArea = args.info_area?.toUpperCase();
-
-  const language = process.env.BW_LANGUAGE ?? 'DE';
-  const masterSystem = await resolveMasterSystem(client);
-  const responsible = await resolveLogonUser(client);
-  const timestampIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
-  const descEsc = escapeXml(args.description);
-
-  const basePath = `/sap/bw/modeling/ckf/${bwSeg(nameLower)}/a`;
-  const enqPath = `/sap/bw/modeling/comp/enq/${bwSeg(nameLower)}`;
-
-  // Render the formula up front: a failure here must happen before anything is locked.
-  const uidCache = new Map<string, string>();
-  const formulaXml = await renderComponentFormula(client, args.formula, 'Qry:formulaToken', uidCache);
-  const exceptionAggregation = normalizeExceptionAggregation(args.exception_aggregation);
-  const excAggXml = excAggEl(exceptionAggregation);
-
-  // Step 1: compexist — name check + server-generated ELEMUID.
-  const existResult = await client.rawGet(
-    `/sap/bw/modeling/queryint?action=compexist&compid=${encodeURIComponent(nameLower)}&type=ELEM`,
-    { 'bwmt-level': '50' }
-  );
-  if (header(existResult.headers, 'compexist') === 'true') {
-    throw new Error(`A component named '${nameUpper}' already exists.`);
-  }
-  const elemUid = header(existResult.headers, 'elemuid');
-  if (!elemUid) {
-    throw new Error(`compexist did not return an ELEMUID header for '${nameUpper}'.`);
-  }
-  const objUri = header(existResult.headers, 'objuri') ?? basePath.replace(/\/a$/, '/A');
-
-  // Step 2: lock (CREA). The generic comp/enq endpoint negotiates on the query media
-  // type for every ELEM component — the ckf type is only valid on /ckf/<name>/a.
-  const lockA = await client.rawPost(`${enqPath}?action=lock&compuid=${elemUid}`, '', {
-    activity_context: 'CREA',
-    Accept: `${queryWriteMediaType()}, ${QUERY_ACCEPT_LIST}`,
-    'bwmt-level': '50',
-    'x-csrf-token': await client.getCsrfToken(),
-    ...lockSessionHeader(),
-  });
-  const lockHandleA = lockA.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1];
-  if (!lockHandleA) throw new Error(`No <LOCK_HANDLE> in CREA lock response:\n${lockA.body}`);
-
+async function createCkfSkeleton(client: BwClient, r: ComponentSkeletonRequest): Promise<void> {
+  const { elemUid, lockHandleA, transport, pkg, basePath, enqPath, nameUpper, nameLower, provider, descEsc } = r;
+  const { timestampIso, responsible, language, masterSystem } = r;
   const corrNrPrefix = transport ? `corrNr=${transport}&` : '';
 
   try {
@@ -550,6 +529,68 @@ export async function bwCreateCkf(client: BwClient, args: CreateCkfArgs): Promis
       process.stderr.write(`Warning: failed to release CREA lock for ckf/${nameLower}: ${unlockErr}\n`);
     }
   }
+}
+
+/**
+ * Create a reusable Calculated Key Figure. Mirrors bw_create_rkf: a two-phase create
+ * (POST an empty-formula skeleton under a CREA lock, then PUT the real formula under
+ * an edit lock), because the create resource does not accept a formula on the POST.
+ */
+export async function bwCreateCkf(client: BwClient, args: CreateCkfArgs): Promise<string> {
+  checkCreateCkfArgs(args);
+
+  const provider = args.provider_name.toUpperCase();
+  const nameUpper = args.technical_name.toUpperCase();
+  const nameLower = args.technical_name.toLowerCase();
+  const pkg = args.package ?? '$TMP';
+  const transport = args.transport_request?.toUpperCase();
+  const infoArea = args.info_area?.toUpperCase();
+
+  const language = process.env.BW_LANGUAGE ?? 'DE';
+  const masterSystem = await resolveMasterSystem(client);
+  const responsible = await resolveLogonUser(client);
+  const timestampIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const descEsc = escapeXml(args.description);
+
+  const basePath = `/sap/bw/modeling/ckf/${bwSeg(nameLower)}/a`;
+  const enqPath = `/sap/bw/modeling/comp/enq/${bwSeg(nameLower)}`;
+
+  // Render the formula up front: a failure here must happen before anything is locked.
+  const uidCache = new Map<string, string>();
+  const formulaXml = await renderComponentFormula(client, args.formula, 'Qry:formulaToken', uidCache);
+  const exceptionAggregation = normalizeExceptionAggregation(args.exception_aggregation);
+  const excAggXml = excAggEl(exceptionAggregation);
+
+  // Step 1: compexist — name check + server-generated ELEMUID.
+  const existResult = await client.rawGet(
+    `/sap/bw/modeling/queryint?action=compexist&compid=${encodeURIComponent(nameLower)}&type=ELEM`,
+    { 'bwmt-level': '50' }
+  );
+  if (header(existResult.headers, 'compexist') === 'true') {
+    throw new Error(`A component named '${nameUpper}' already exists.`);
+  }
+  const elemUid = header(existResult.headers, 'elemuid');
+  if (!elemUid) {
+    throw new Error(`compexist did not return an ELEMUID header for '${nameUpper}'.`);
+  }
+  const objUri = header(existResult.headers, 'objuri') ?? basePath.replace(/\/a$/, '/A');
+
+  // Step 2: lock (CREA). The generic comp/enq endpoint negotiates on the query media
+  // type for every ELEM component — the ckf type is only valid on /ckf/<name>/a.
+  const lockA = await client.rawPost(`${enqPath}?action=lock&compuid=${elemUid}`, '', {
+    activity_context: 'CREA',
+    Accept: `${queryWriteMediaType()}, ${QUERY_ACCEPT_LIST}`,
+    'bwmt-level': '50',
+    'x-csrf-token': await client.getCsrfToken(),
+    ...lockSessionHeader(),
+  });
+  const lockHandleA = lockA.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1];
+  if (!lockHandleA) throw new Error(`No <LOCK_HANDLE> in CREA lock response:\n${lockA.body}`);
+
+  await createCkfSkeleton(client, {
+    elemUid, lockHandleA, transport, pkg, basePath, enqPath, nameUpper, nameLower, provider, descEsc,
+    timestampIso, responsible, language, masterSystem,
+  });
 
   // Phase B: PUT the real formula onto the freshly created skeleton.
   const clientB = createClientFromEnv();
@@ -563,37 +604,7 @@ export async function bwCreateCkf(client: BwClient, args: CreateCkfArgs): Promis
     clientB,
     'ckf',
     nameLower,
-    (doc) => {
-      // Replace the skeleton member wholesale: it carries no formula yet, and every
-      // attribute the server filled in (id, drillStateExec, flatPosition) is preserved
-      // by keeping its opening tag.
-      const openMatch = doc.match(/<Qry:member\b[^>]*>/);
-      if (!openMatch) throw new Error('Created CKF has no <Qry:member> element to fill.');
-      const memberStart = doc.indexOf(openMatch[0]);
-      const memberEnd = doc.indexOf('</Qry:member>', memberStart);
-      if (memberEnd === -1) throw new Error('Created CKF has no </Qry:member> closing tag.');
-      const newMember = `${openMatch[0]}
-      <Qry:defaultHint/>
-      <Qry:description default="false" value="${descEsc}"/>
-      <Qry:calculation default="true"/>
-      <Qry:emphasize default="true"/>
-      <Qry:signInversion default="true"/>
-      <Qry:hidden default="true"/>
-      <Qry:scaling default="true"/>
-      ${decimalsEl}
-      <Qry:mapName>${nameUpper}</Qry:mapName>
-      <Qry:formulaDefinition>${formulaXml}</Qry:formulaDefinition>
-      ${excAggXml}
-    `;
-      let next = doc.slice(0, memberStart) + newMember + doc.slice(memberEnd);
-      if (infoAreaEl && !next.includes('<infoArea>')) {
-        next = next.replace('</adtCore:packageRef>', `</adtCore:packageRef>${infoAreaEl}`);
-        if (!next.includes('<infoArea>')) {
-          next = next.replace(/(<adtCore:packageRef\b[^>]*\/>)/, `$1${infoAreaEl}`);
-        }
-      }
-      return next;
-    },
+    (doc) => fillCkfSkeletonMember(doc, { descEsc, decimalsEl, nameUpper, formulaXml, excAggXml, infoAreaEl }),
     transport
   );
 
@@ -618,6 +629,53 @@ export async function bwCreateCkf(client: BwClient, args: CreateCkfArgs): Promis
     null,
     2
   );
+}
+
+function checkCreateCkfArgs(args: CreateCkfArgs): void {
+  if (!args.provider_name) throw new Error('provider_name is required.');
+  if (!args.technical_name) throw new Error('technical_name is required.');
+  if (!args.description) throw new Error('description is required.');
+  if (!args.formula) throw new Error('formula is required.');
+  if (args.decimals !== undefined && (args.decimals < 0 || args.decimals > 9)) {
+    throw new Error('decimals must be between 0 and 9.');
+  }
+}
+
+/** The member of a freshly created CKF skeleton, filled with the formula and settings. */
+function fillCkfSkeletonMember(
+  doc: string,
+  f: { descEsc: string; decimalsEl: string; nameUpper: string; formulaXml: string; excAggXml: string; infoAreaEl: string }
+): string {
+  const { descEsc, decimalsEl, nameUpper, formulaXml, excAggXml, infoAreaEl } = f;
+  // Replace the skeleton member wholesale: it carries no formula yet, and every
+  // attribute the server filled in (id, drillStateExec, flatPosition) is preserved
+  // by keeping its opening tag.
+  const openMatch = doc.match(/<Qry:member\b[^>]*>/);
+  if (!openMatch) throw new Error('Created CKF has no <Qry:member> element to fill.');
+  const memberStart = doc.indexOf(openMatch[0]);
+  const memberEnd = doc.indexOf('</Qry:member>', memberStart);
+  if (memberEnd === -1) throw new Error('Created CKF has no </Qry:member> closing tag.');
+  const newMember = `${openMatch[0]}
+      <Qry:defaultHint/>
+      <Qry:description default="false" value="${descEsc}"/>
+      <Qry:calculation default="true"/>
+      <Qry:emphasize default="true"/>
+      <Qry:signInversion default="true"/>
+      <Qry:hidden default="true"/>
+      <Qry:scaling default="true"/>
+      ${decimalsEl}
+      <Qry:mapName>${nameUpper}</Qry:mapName>
+      <Qry:formulaDefinition>${formulaXml}</Qry:formulaDefinition>
+      ${excAggXml}
+    `;
+  let next = doc.slice(0, memberStart) + newMember + doc.slice(memberEnd);
+  if (infoAreaEl && !next.includes('<infoArea>')) {
+    next = next.replace('</adtCore:packageRef>', `</adtCore:packageRef>${infoAreaEl}`);
+    if (!next.includes('<infoArea>')) {
+      next = next.replace(/(<adtCore:packageRef\b[^>]*\/>)/, `$1${infoAreaEl}`);
+    }
+  }
+  return next;
 }
 
 // ── bw_update_ckf ────────────────────────────────────────────────────────────
@@ -771,22 +829,7 @@ export function locateFormulaDefinition(doc: string): { start: number; end: numb
  * so a rejected operation leaves the stored formula untouched rather than half edited.
  */
 export async function bwUpdateCkf(client: BwClient, args: UpdateCkfArgs): Promise<string> {
-  if (!args.component_name) throw new Error('component_name is required.');
-  if (args.formula && args.operations && args.operations.length > 0) {
-    throw new Error('Pass either `formula` (replace) or `operations` (targeted edits), not both.');
-  }
-  if (
-    !args.formula &&
-    !args.operations?.length &&
-    args.description === undefined &&
-    args.decimals === undefined &&
-    args.exception_aggregation === undefined
-  ) {
-    throw new Error('Nothing to do: pass formula, operations, description, decimals, and/or exception_aggregation.');
-  }
-  if (args.decimals !== undefined && (args.decimals < 0 || args.decimals > 9)) {
-    throw new Error('decimals must be between 0 and 9.');
-  }
+  checkUpdateCkfArgs(args);
   const exceptionAggregation =
     args.exception_aggregation !== undefined ? normalizeExceptionAggregation(args.exception_aggregation) : undefined;
   const excAggXml = exceptionAggregation !== undefined ? excAggEl(exceptionAggregation) : undefined;
@@ -800,21 +843,7 @@ export async function bwUpdateCkf(client: BwClient, args: UpdateCkfArgs): Promis
   const replacement = args.formula
     ? renderFormulaTree(await resolveFormulaTree(client, args.formula, uidCache), 'Qry:formulaToken')
     : undefined;
-  const resolvedOperands: Array<FormulaNode | undefined> = [];
-  const removeTargets: Array<string | undefined> = [];
-  for (const op of args.operations ?? []) {
-    if (op.action === 'append_operand') {
-      if (!op.operand) throw new Error('append_operand requires an operand.');
-      resolvedOperands.push(await resolveFormulaTree(client, op.operand, uidCache));
-      removeTargets.push(undefined);
-    } else if (op.action === 'remove_operand') {
-      if (!op.component_name) throw new Error('remove_operand requires component_name.');
-      resolvedOperands.push(undefined);
-      removeTargets.push(await resolveComponentUid(client, op.component_name));
-    } else {
-      throw new Error(`Unknown action '${String((op as CkfOperandOperation).action)}'.`);
-    }
-  }
+  const { resolvedOperands, removeTargets } = await resolveCkfOperations(client, args.operations ?? [], uidCache);
 
   const applied: string[] = [];
   const { messages, document } = await withElementDocument(
@@ -824,41 +853,12 @@ export async function bwUpdateCkf(client: BwClient, args: UpdateCkfArgs): Promis
     (doc) => {
       let next = doc;
 
-      if (args.description !== undefined) {
-        const descEsc = escapeXml(args.description);
-        // Only the description elements of the main component, not those of embedded
-        // sub-components, which are other objects' texts.
-        const mainStart = next.indexOf('<Qry:mainComponent');
-        const head = next.slice(0, mainStart);
-        const tail = next
-          .slice(mainStart)
-          .replace(/<Qry:description\b[^>]*?\/>/g, `<Qry:description default="false" value="${descEsc}"/>`)
-          .replace(/(<Qry:entityProperties\b[^>]*?adtCore:description=")[^"]*"/, `$1${descEsc}"`);
-        next = head + tail;
-        applied.push(`description set to "${args.description}"`);
-      }
-
-      if (args.decimals !== undefined) {
-        const mainStart = next.indexOf('<Qry:mainComponent');
-        const head = next.slice(0, mainStart);
-        const tail = next
-          .slice(mainStart)
-          .replace(/<Qry:decimals\b[^>]*?\/>/, `<Qry:decimals default="false" number="${args.decimals}"/>`);
-        next = head + tail;
-        applied.push(`decimals set to ${args.decimals}`);
-      }
+      if (args.description !== undefined) next = setCkfDescription(next, args.description, applied);
+      if (args.decimals !== undefined) next = setCkfDecimals(next, args.decimals, applied);
 
       if (excAggXml !== undefined) {
         next = setCkfExceptionAggregation(next, excAggXml);
-        const ea = exceptionAggregation;
-        applied.push(
-          ea
-            ? `exception aggregation set to ${String(ea.type).toUpperCase()} over ` +
-                (ea.reference_characteristics?.length ? ea.reference_characteristics : [ea.reference_characteristic])
-                  .map((r) => String(r).toUpperCase())
-                  .join(', ')
-            : 'exception aggregation reset to standard aggregation'
-        );
+        applied.push(describeExceptionAggregationChange(exceptionAggregation));
       }
 
       if (replacement !== undefined) {
@@ -872,61 +872,7 @@ export async function bwUpdateCkf(client: BwClient, args: UpdateCkfArgs): Promis
       }
 
       if (args.operations?.length) {
-        const loc = locateFormulaDefinition(next);
-        let tree = parseFormulaXml(loc.body);
-
-        args.operations.forEach((op, idx) => {
-          if (op.action === 'append_operand') {
-            const operand = resolvedOperands[idx] as FormulaNode;
-            const code = (op.operator ?? '+').toUpperCase();
-            if (tree === undefined) {
-              // An empty formula takes the new operand as the whole expression.
-              tree = operand;
-            } else {
-              // A BW sum of N summands is a left-nested chain of binary operators, so
-              // another summand joins by wrapping the existing formula rather than by
-              // becoming a third operand of the outermost one.
-              tree = {
-                type: 'operator',
-                code,
-                operands: op.before ? [operand, tree] : [tree, operand],
-              };
-            }
-            const label = (op.operand as FormulaNode)['component_name'] ?? (op.operand as FormulaNode)['name'];
-            applied.push(`operand ${label ? `'${String(label)}' ` : ''}joined with '${code}'`);
-          } else {
-            if (tree === undefined) {
-              throw new Error(`remove_operand: the formula of '${nameUpper}' is empty.`);
-            }
-            const uid = removeTargets[idx] as string;
-            const refs = countComponentRefs(tree, uid);
-            if (refs === 0) {
-              throw new Error(
-                `remove_operand: the formula of '${nameUpper}' does not reference component '${op.component_name}'.`
-              );
-            }
-            if (refs > 1) {
-              throw new Error(
-                `remove_operand: component '${op.component_name}' is referenced ${refs} times in the formula — ` +
-                  'which one to drop is ambiguous, so pass `formula` to rewrite the expression instead.'
-              );
-            }
-            const reduced = removeOperandByComponent(tree, uid);
-            if (reduced === undefined) {
-              throw new Error(
-                `remove_operand: component '${op.component_name}' is the entire formula — ` +
-                  'removing it would leave the CKF without one.'
-              );
-            }
-            tree = reduced;
-            applied.push(`operand '${op.component_name!.toUpperCase()}' removed`);
-          }
-        });
-
-        next =
-          next.slice(0, loc.start) +
-          `<Qry:formulaDefinition>${renderFormulaTree(tree as FormulaNode, 'Qry:formulaToken')}</Qry:formulaDefinition>` +
-          next.slice(loc.end);
+        next = applyCkfOperandOperations(next, args.operations, { resolvedOperands, removeTargets, nameUpper, applied });
       }
 
       return next;
@@ -951,6 +897,166 @@ export async function bwUpdateCkf(client: BwClient, args: UpdateCkfArgs): Promis
     null,
     2
   );
+}
+
+function checkUpdateCkfArgs(args: UpdateCkfArgs): void {
+  if (!args.component_name) throw new Error('component_name is required.');
+  if (args.formula && args.operations && args.operations.length > 0) {
+    throw new Error('Pass either `formula` (replace) or `operations` (targeted edits), not both.');
+  }
+  if (
+    !args.formula &&
+    !args.operations?.length &&
+    args.description === undefined &&
+    args.decimals === undefined &&
+    args.exception_aggregation === undefined
+  ) {
+    throw new Error('Nothing to do: pass formula, operations, description, decimals, and/or exception_aggregation.');
+  }
+  if (args.decimals !== undefined && (args.decimals < 0 || args.decimals > 9)) {
+    throw new Error('decimals must be between 0 and 9.');
+  }
+}
+
+/** Resolve the operands to append and the components to remove, index-aligned with the operations. */
+async function resolveCkfOperations(
+  client: BwClient,
+  operations: CkfOperandOperation[],
+  uidCache: Map<string, string>
+): Promise<{ resolvedOperands: Array<FormulaNode | undefined>; removeTargets: Array<string | undefined> }> {
+  const resolvedOperands: Array<FormulaNode | undefined> = [];
+  const removeTargets: Array<string | undefined> = [];
+  for (const op of operations) {
+    if (op.action === 'append_operand') {
+      if (!op.operand) throw new Error('append_operand requires an operand.');
+      resolvedOperands.push(await resolveFormulaTree(client, op.operand, uidCache));
+      removeTargets.push(undefined);
+    } else if (op.action === 'remove_operand') {
+      if (!op.component_name) throw new Error('remove_operand requires component_name.');
+      resolvedOperands.push(undefined);
+      removeTargets.push(await resolveComponentUid(client, op.component_name));
+    } else {
+      throw new Error(`Unknown action '${String((op as CkfOperandOperation).action)}'.`);
+    }
+  }
+  return { resolvedOperands, removeTargets };
+}
+
+function setCkfDescription(doc: string, description: string, applied: string[]): string {
+  const descEsc = escapeXml(description);
+  // Only the description elements of the main component, not those of embedded
+  // sub-components, which are other objects' texts.
+  const mainStart = doc.indexOf('<Qry:mainComponent');
+  const head = doc.slice(0, mainStart);
+  const tail = doc
+    .slice(mainStart)
+    .replace(/<Qry:description\b[^>]*?\/>/g, `<Qry:description default="false" value="${descEsc}"/>`)
+    .replace(/(<Qry:entityProperties\b[^>]*?adtCore:description=")[^"]*"/, `$1${descEsc}"`);
+  applied.push(`description set to "${description}"`);
+  return head + tail;
+}
+
+function setCkfDecimals(doc: string, decimals: number, applied: string[]): string {
+  const mainStart = doc.indexOf('<Qry:mainComponent');
+  const head = doc.slice(0, mainStart);
+  const tail = doc
+    .slice(mainStart)
+    .replace(/<Qry:decimals\b[^>]*?\/>/, `<Qry:decimals default="false" number="${decimals}"/>`);
+  applied.push(`decimals set to ${decimals}`);
+  return head + tail;
+}
+
+function describeExceptionAggregationChange(ea: ReturnType<typeof normalizeExceptionAggregation> | undefined): string {
+  return ea
+    ? `exception aggregation set to ${String(ea.type).toUpperCase()} over ` +
+        (ea.reference_characteristics?.length ? ea.reference_characteristics : [ea.reference_characteristic])
+          .map((r) => String(r).toUpperCase())
+          .join(', ')
+    : 'exception aggregation reset to standard aggregation';
+}
+
+interface CkfOperandContext {
+  resolvedOperands: Array<FormulaNode | undefined>;
+  removeTargets: Array<string | undefined>;
+  nameUpper: string;
+  applied: string[];
+}
+
+/** Apply the append/remove operations to the formula of the document, in order. */
+function applyCkfOperandOperations(doc: string, operations: CkfOperandOperation[], ctx: CkfOperandContext): string {
+  const loc = locateFormulaDefinition(doc);
+  let tree = parseFormulaXml(loc.body);
+
+  operations.forEach((op, idx) => {
+    tree = op.action === 'append_operand'
+      ? appendCkfOperand(tree, op, ctx.resolvedOperands[idx] as FormulaNode, ctx.applied)
+      : removeCkfOperand(tree, op, ctx.removeTargets[idx] as string, ctx);
+  });
+
+  return (
+    doc.slice(0, loc.start) +
+    `<Qry:formulaDefinition>${renderFormulaTree(tree as FormulaNode, 'Qry:formulaToken')}</Qry:formulaDefinition>` +
+    doc.slice(loc.end)
+  );
+}
+
+function appendCkfOperand(
+  tree: FormulaNode | undefined,
+  op: CkfOperandOperation,
+  operand: FormulaNode,
+  applied: string[]
+): FormulaNode {
+  const code = (op.operator ?? '+').toUpperCase();
+  let next: FormulaNode;
+  if (tree === undefined) {
+    // An empty formula takes the new operand as the whole expression.
+    next = operand;
+  } else {
+    // A BW sum of N summands is a left-nested chain of binary operators, so
+    // another summand joins by wrapping the existing formula rather than by
+    // becoming a third operand of the outermost one.
+    next = {
+      type: 'operator',
+      code,
+      operands: op.before ? [operand, tree] : [tree, operand],
+    };
+  }
+  const label = (op.operand as FormulaNode)['component_name'] ?? (op.operand as FormulaNode)['name'];
+  applied.push(`operand ${label ? `'${String(label)}' ` : ''}joined with '${code}'`);
+  return next;
+}
+
+function removeCkfOperand(
+  tree: FormulaNode | undefined,
+  op: CkfOperandOperation,
+  uid: string,
+  ctx: CkfOperandContext
+): FormulaNode {
+  const { nameUpper } = ctx;
+  if (tree === undefined) {
+    throw new Error(`remove_operand: the formula of '${nameUpper}' is empty.`);
+  }
+  const refs = countComponentRefs(tree, uid);
+  if (refs === 0) {
+    throw new Error(
+      `remove_operand: the formula of '${nameUpper}' does not reference component '${op.component_name}'.`
+    );
+  }
+  if (refs > 1) {
+    throw new Error(
+      `remove_operand: component '${op.component_name}' is referenced ${refs} times in the formula — ` +
+        'which one to drop is ambiguous, so pass `formula` to rewrite the expression instead.'
+    );
+  }
+  const reduced = removeOperandByComponent(tree, uid);
+  if (reduced === undefined) {
+    throw new Error(
+      `remove_operand: component '${op.component_name}' is the entire formula — ` +
+        'removing it would leave the CKF without one.'
+    );
+  }
+  ctx.applied.push(`operand '${op.component_name!.toUpperCase()}' removed`);
+  return reduced;
 }
 
 // ── bw_update_rkf ────────────────────────────────────────────────────────────
@@ -1069,92 +1175,23 @@ export async function bwUpdateRkf(client: BwClient, args: UpdateRkfArgs): Promis
   if (args.description === undefined && !args.base_key_figure && !args.restrictions) {
     throw new Error('Nothing to do: pass description, base_key_figure, and/or restrictions.');
   }
-  for (const r of args.restrictions ?? []) {
-    if (!r.characteristic) throw new Error('Each restriction requires a characteristic.');
-    if (!Array.isArray(r.values) || r.values.length === 0) {
-      throw new Error(`Restriction on '${r.characteristic}' requires a non-empty values array.`);
-    }
-    for (const v of r.values as RkfRestrictionValue[]) {
-      if (!v.low) throw new Error(`Restriction on '${r.characteristic}' has a value without 'low'.`);
-      if ((r.operator ?? 'Equal') === 'Between' && !v.high) {
-        throw new Error(`Between restriction on '${r.characteristic}' requires 'high' for every value.`);
-      }
-    }
-  }
+  checkRkfRestrictions(args.restrictions ?? []);
 
   const nameUpper = args.component_name.toUpperCase();
   const path = `/sap/bw/modeling/rkf/${bwSeg(nameUpper.toLowerCase())}/a`;
 
   // The provider is needed to validate restriction values, and validation must happen
   // before the document is locked.
-  let groupsXml: string | undefined;
-  if (args.restrictions) {
-    const { body } = await client.get(path, rkfAccept());
-    const provider = body.match(/<Qry:mainComponent\b[^>]*?\bproviderName="([^"]*)"/)?.[1];
-    if (!provider) throw new Error(`Could not determine the InfoProvider of RKF '${nameUpper}'.`);
-    const parts: string[] = [];
-    for (const r of args.restrictions) {
-      const characteristic = r.characteristic.toUpperCase();
-      const operator = r.operator ?? 'Equal';
-      const tokens: string[] = [];
-      for (const v of r.values as RkfRestrictionValue[]) {
-        const validated = await validateValue(
-          client,
-          characteristic,
-          provider,
-          v.low,
-          operator === 'Between' ? v.high : undefined
-        );
-        tokens.push(buildRestrictionToken(operator, r.exclude === true, validated));
-      }
-      parts.push(`<Qry:groups infoObject="${characteristic}">${tokens.join('')}</Qry:groups>`);
-    }
-    groupsXml = parts.join('');
-  }
+  const groupsXml = args.restrictions
+    ? await buildRkfRestrictionGroups(client, path, nameUpper, args.restrictions)
+    : undefined;
 
   const applied: string[] = [];
   const { messages, document } = await withElementDocument(
     client,
     'rkf',
     nameUpper,
-    (doc) => {
-      const mainStart = doc.indexOf('<Qry:mainComponent');
-      if (mainStart === -1) throw new Error('Document has no <Qry:mainComponent>.');
-      const head = doc.slice(0, mainStart);
-      let main = doc.slice(mainStart);
-
-      if (args.description !== undefined) {
-        const descEsc = escapeXml(args.description);
-        main = main
-          .replace(/<Qry:description\b[^>]*?\/>/g, `<Qry:description default="false" value="${descEsc}"/>`)
-          .replace(/(<Qry:entityProperties\b[^>]*?adtCore:description=")[^"]*"/, `$1${descEsc}"`);
-        applied.push(`description set to "${args.description}"`);
-      }
-
-      if (args.base_key_figure || groupsXml !== undefined) {
-        const memberMatch = main.match(/<Qry:member\b[^>]*?>[\s\S]*?<\/Qry:member>/);
-        if (!memberMatch) throw new Error('Document has no <Qry:member> in the main component.');
-        const memberXml = memberMatch[0];
-        const { keyFigureGroup, others, firstGroupIdx } = splitMemberGroups(memberXml);
-
-        let kyfGroup = keyFigureGroup;
-        if (args.base_key_figure) {
-          const kyf = args.base_key_figure.toUpperCase();
-          kyfGroup = `<Qry:groups description="Key Figures" infoObject="1KYFNM"><Qry:tokens xsi:type="Qry:SelectionRange" usageType="asFilter" selectionType="keyFigure" fromValueDesc="${escapeXml(kyf)}" operator="Equal"><Qry:fromValue><Qry:type>Value</Qry:type><Qry:value>${escapeXml(kyf)}</Qry:value></Qry:fromValue></Qry:tokens></Qry:groups>`;
-          applied.push(`base key figure set to ${kyf}`);
-        }
-        const keptOthers = groupsXml !== undefined ? '' : others.join('');
-        if (groupsXml !== undefined) {
-          applied.push(`${args.restrictions!.length} restriction(s) replaced the previous set`);
-        }
-
-        const newGroups = `${kyfGroup ?? ''}${keptOthers}${groupsXml ?? ''}`;
-        const replaced = replaceMemberGroups(memberXml, newGroups, firstGroupIdx);
-        main = main.replace(memberXml, () => replaced);
-      }
-
-      return head + main;
-    },
+    (doc) => applyRkfChanges(doc, args, groupsXml, applied),
     args.transport_request?.toUpperCase()
   );
 
@@ -1175,6 +1212,95 @@ export async function bwUpdateRkf(client: BwClient, args: UpdateRkfArgs): Promis
     null,
     2
   );
+}
+
+function checkRkfRestrictions(restrictions: RkfRestriction[]): void {
+  for (const r of restrictions) {
+    if (!r.characteristic) throw new Error('Each restriction requires a characteristic.');
+    if (!Array.isArray(r.values) || r.values.length === 0) {
+      throw new Error(`Restriction on '${r.characteristic}' requires a non-empty values array.`);
+    }
+    for (const v of r.values as RkfRestrictionValue[]) {
+      if (!v.low) throw new Error(`Restriction on '${r.characteristic}' has a value without 'low'.`);
+      if ((r.operator ?? 'Equal') === 'Between' && !v.high) {
+        throw new Error(`Between restriction on '${r.characteristic}' requires 'high' for every value.`);
+      }
+    }
+  }
+}
+
+/** Validate every restriction value on the RKF's provider and render the restriction groups. */
+async function buildRkfRestrictionGroups(
+  client: BwClient,
+  path: string,
+  nameUpper: string,
+  restrictions: RkfRestriction[]
+): Promise<string> {
+  const { body } = await client.get(path, rkfAccept());
+  const provider = body.match(/<Qry:mainComponent\b[^>]*?\bproviderName="([^"]*)"/)?.[1];
+  if (!provider) throw new Error(`Could not determine the InfoProvider of RKF '${nameUpper}'.`);
+  const parts: string[] = [];
+  for (const r of restrictions) {
+    const characteristic = r.characteristic.toUpperCase();
+    const operator = r.operator ?? 'Equal';
+    const tokens: string[] = [];
+    for (const v of r.values as RkfRestrictionValue[]) {
+      const validated = await validateValue(
+        client,
+        characteristic,
+        provider,
+        v.low,
+        operator === 'Between' ? v.high : undefined
+      );
+      tokens.push(buildRestrictionToken(operator, r.exclude === true, validated));
+    }
+    parts.push(`<Qry:groups infoObject="${characteristic}">${tokens.join('')}</Qry:groups>`);
+  }
+  return parts.join('');
+}
+
+function applyRkfChanges(doc: string, args: UpdateRkfArgs, groupsXml: string | undefined, applied: string[]): string {
+  const mainStart = doc.indexOf('<Qry:mainComponent');
+  if (mainStart === -1) throw new Error('Document has no <Qry:mainComponent>.');
+  const head = doc.slice(0, mainStart);
+  let main = doc.slice(mainStart);
+
+  if (args.description !== undefined) {
+    const descEsc = escapeXml(args.description);
+    main = main
+      .replace(/<Qry:description\b[^>]*?\/>/g, `<Qry:description default="false" value="${descEsc}"/>`)
+      .replace(/(<Qry:entityProperties\b[^>]*?adtCore:description=")[^"]*"/, `$1${descEsc}"`);
+    applied.push(`description set to "${args.description}"`);
+  }
+
+  if (args.base_key_figure || groupsXml !== undefined) {
+    main = replaceRkfMemberGroups(main, args, groupsXml, applied);
+  }
+
+  return head + main;
+}
+
+/** Swap the base key figure group and/or the restriction groups of the RKF's member. */
+function replaceRkfMemberGroups(main: string, args: UpdateRkfArgs, groupsXml: string | undefined, applied: string[]): string {
+  const memberMatch = main.match(/<Qry:member\b[^>]*?>[\s\S]*?<\/Qry:member>/);
+  if (!memberMatch) throw new Error('Document has no <Qry:member> in the main component.');
+  const memberXml = memberMatch[0];
+  const { keyFigureGroup, others, firstGroupIdx } = splitMemberGroups(memberXml);
+
+  let kyfGroup = keyFigureGroup;
+  if (args.base_key_figure) {
+    const kyf = args.base_key_figure.toUpperCase();
+    kyfGroup = `<Qry:groups description="Key Figures" infoObject="1KYFNM"><Qry:tokens xsi:type="Qry:SelectionRange" usageType="asFilter" selectionType="keyFigure" fromValueDesc="${escapeXml(kyf)}" operator="Equal"><Qry:fromValue><Qry:type>Value</Qry:type><Qry:value>${escapeXml(kyf)}</Qry:value></Qry:fromValue></Qry:tokens></Qry:groups>`;
+    applied.push(`base key figure set to ${kyf}`);
+  }
+  const keptOthers = groupsXml !== undefined ? '' : others.join('');
+  if (groupsXml !== undefined) {
+    applied.push(`${args.restrictions!.length} restriction(s) replaced the previous set`);
+  }
+
+  const newGroups = `${kyfGroup ?? ''}${keptOthers}${groupsXml ?? ''}`;
+  const replaced = replaceMemberGroups(memberXml, newGroups, firstGroupIdx);
+  return main.replace(memberXml, () => replaced);
 }
 
 // ── Reusable structures ──────────────────────────────────────────────────────
@@ -1468,9 +1594,7 @@ export interface CreateStructureArgs {
  * only establishes the (empty) component, the members go in with the following PUT.
  */
 export async function bwCreateStructure(client: BwClient, args: CreateStructureArgs): Promise<string> {
-  if (!args.provider_name) throw new Error('provider_name is required.');
-  if (!args.technical_name) throw new Error('technical_name is required.');
-  if (!args.description) throw new Error('description is required.');
+  checkCreateStructureArgs(args);
 
   const provider = args.provider_name.toUpperCase();
   const nameUpper = args.technical_name.toUpperCase();
@@ -1516,6 +1640,68 @@ export async function bwCreateStructure(client: BwClient, args: CreateStructureA
   const lockHandleA = lockA.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1];
   if (!lockHandleA) throw new Error(`No <LOCK_HANDLE> in CREA lock response:\n${lockA.body}`);
 
+  await createStructureSkeleton(client, {
+    elemUid, lockHandleA, transport, pkg, basePath, enqPath, nameUpper, nameLower, provider, descEsc,
+    timestampIso, responsible, language, masterSystem,
+  });
+
+  let messages: string[] = [];
+  if (args.members?.length) {
+    const infoAreaEl = infoArea ? `<infoArea>${escapeXml(infoArea)}</infoArea>` : '';
+    ({ messages } = await withElementDocument(
+      createClientFromEnv(),
+      'structure',
+      nameLower,
+      (doc) => fillStructureMembers(doc, args.members!, componentRefs, infoAreaEl),
+      transport
+    ));
+  }
+
+  const storedMembers = args.members?.length ? await countStoredMembers(nameLower) : 0;
+  if (storedMembers !== (args.members?.length ?? 0)) {
+    throw new Error(
+      `Structure '${nameUpper}' was created but holds ${storedMembers} of ${args.members!.length} member(s) — ` +
+        'the backend accepted the save and dropped the rest. The structure exists; add the missing ' +
+        'members with bw_update_structure once the cause is clear.'
+    );
+  }
+
+  const recorded = transport ? await recordedIn(client, elemUid) : undefined;
+
+  return JSON.stringify(
+    {
+      success: true,
+      object_type: 'structure',
+      technical_name: nameUpper,
+      provider_name: provider,
+      member_count: storedMembers,
+      obj_uri: objUri,
+      package: pkg,
+      ...(infoArea ? { info_area: infoArea } : {}),
+      ...(transport ? { transport_request: transport } : {}),
+      ...(recorded ? { recorded_in: recorded } : {}),
+      consistency_messages: messages,
+      message: `Structure '${nameUpper}' created on InfoProvider '${provider}' with ${args.members?.length ?? 0} member(s).`,
+      debug: { elem_uid: elemUid },
+    },
+    null,
+    2
+  );
+}
+
+function checkCreateStructureArgs(args: CreateStructureArgs): void {
+  if (!args.provider_name) throw new Error('provider_name is required.');
+  if (!args.technical_name) throw new Error('technical_name is required.');
+  if (!args.description) throw new Error('description is required.');
+}
+
+/**
+ * Phase A of bwCreateStructure, under the CREA lock: transportchecks and the POST of the
+ * empty structure on a fresh session. The lock is released either way.
+ */
+async function createStructureSkeleton(client: BwClient, r: ComponentSkeletonRequest): Promise<void> {
+  const { elemUid, lockHandleA, transport, pkg, basePath, enqPath, nameUpper, nameLower, provider, descEsc } = r;
+  const { timestampIso, responsible, language, masterSystem } = r;
   const corrNrPrefix = transport ? `corrNr=${transport}&` : '';
 
   try {
@@ -1573,66 +1759,31 @@ export async function bwCreateStructure(client: BwClient, args: CreateStructureA
       process.stderr.write(`Warning: failed to release CREA lock for structure/${nameLower}: ${unlockErr}\n`);
     }
   }
+}
 
-  let messages: string[] = [];
-  if (args.members?.length) {
-    const infoAreaEl = infoArea ? `<infoArea>${escapeXml(infoArea)}</infoArea>` : '';
-    ({ messages } = await withElementDocument(
-      createClientFromEnv(),
-      'structure',
-      nameLower,
-      (doc) => {
-        let next = doc;
-        args.members!.forEach((spec, idx) => {
-          const ref = componentRefs[idx];
-          if (ref) next = ensureSubComponent(next, ref.uid, ref.xml);
-          const vid = allocateVirtualId(next);
-          next = insertStructureMember(
-            next,
-            buildStructureMember(vid, spec, ref?.uid, next),
-            undefined,
-            undefined
-          );
-        });
-        if (infoAreaEl && !next.includes('<infoArea>')) {
-          next = next.replace(/(<adtCore:packageRef\b[^>]*?(?:\/>|<\/adtCore:packageRef>))/, `$1${infoAreaEl}`);
-        }
-        return next;
-      },
-      transport
-    ));
-  }
-
-  const storedMembers = args.members?.length ? await countStoredMembers(nameLower) : 0;
-  if (storedMembers !== (args.members?.length ?? 0)) {
-    throw new Error(
-      `Structure '${nameUpper}' was created but holds ${storedMembers} of ${args.members!.length} member(s) — ` +
-        'the backend accepted the save and dropped the rest. The structure exists; add the missing ' +
-        'members with bw_update_structure once the cause is clear.'
+/** Insert the members of a new structure, with the sub-components they reference. */
+function fillStructureMembers(
+  doc: string,
+  members: StructureMemberSpec[],
+  componentRefs: Array<{ uid: string; xml: string } | undefined>,
+  infoAreaEl: string
+): string {
+  let next = doc;
+  members.forEach((spec, idx) => {
+    const ref = componentRefs[idx];
+    if (ref) next = ensureSubComponent(next, ref.uid, ref.xml);
+    const vid = allocateVirtualId(next);
+    next = insertStructureMember(
+      next,
+      buildStructureMember(vid, spec, ref?.uid, next),
+      undefined,
+      undefined
     );
+  });
+  if (infoAreaEl && !next.includes('<infoArea>')) {
+    next = next.replace(/(<adtCore:packageRef\b[^>]*?(?:\/>|<\/adtCore:packageRef>))/, `$1${infoAreaEl}`);
   }
-
-  const recorded = transport ? await recordedIn(client, elemUid) : undefined;
-
-  return JSON.stringify(
-    {
-      success: true,
-      object_type: 'structure',
-      technical_name: nameUpper,
-      provider_name: provider,
-      member_count: storedMembers,
-      obj_uri: objUri,
-      package: pkg,
-      ...(infoArea ? { info_area: infoArea } : {}),
-      ...(transport ? { transport_request: transport } : {}),
-      ...(recorded ? { recorded_in: recorded } : {}),
-      consistency_messages: messages,
-      message: `Structure '${nameUpper}' created on InfoProvider '${provider}' with ${args.members?.length ?? 0} member(s).`,
-      debug: { elem_uid: elemUid },
-    },
-    null,
-    2
-  );
+  return next;
 }
 
 // ── bw_update_structure ──────────────────────────────────────────────────────
@@ -1689,142 +1840,21 @@ export async function bwUpdateStructure(client: BwClient, args: UpdateStructureA
   const componentCache = new Map<string, { uid: string; xml: string }>();
 
   // Resolve component references before locking the document.
-  const componentRefs: Array<{ uid: string; xml: string } | undefined> = [];
-  for (const op of args.operations) {
-    if (op.position !== undefined && (!Number.isInteger(op.position) || op.position < 0)) {
-      throw new Error(`${op.action}: position must be a non-negative integer, got ${op.position}.`);
-    }
-    if (op.action === 'remove_member' && (op.position !== undefined || op.parent !== undefined)) {
-      throw new Error('remove_member takes neither position nor parent.');
-    }
-    if (op.action === 'set_member_properties' && !op.properties && op.position === undefined && op.parent === undefined) {
-      throw new Error('set_member_properties requires properties, position, or parent.');
-    }
-    if (op.action === 'add_member') {
-      componentRefs.push(await resolveMemberSpec(client, op, componentCache));
-    } else if (op.action === 'remove_member' || op.action === 'set_member_properties') {
-      if (!op.member_id && !op.description && !op.component_name) {
-        throw new Error(`${op.action} requires member_id, description, or component_name.`);
-      }
-      componentRefs.push(
-        op.component_name
-          ? { uid: await resolveComponentUid(client, op.component_name), xml: '' }
-          : undefined
-      );
-    } else {
-      throw new Error(`Unknown action '${String((op as StructureOperation).action)}'.`);
-    }
-  }
+  const componentRefs = await resolveStructureOperations(client, args.operations, componentCache);
 
-  const applied: string[] = [];
-  // Member count the document should end up with, checked against the saved result.
-  // A member the backend does not accept is dropped silently and the save still
-  // reports "consistent", so counting is the only thing that makes that visible.
-  let expectedMembers = 0;
-  const moved = new Set<string>();
+  // `expectedMembers` is the member count the document should end up with, checked against
+  // the saved result. A member the backend does not accept is dropped silently and the save
+  // still reports "consistent", so counting is the only thing that makes that visible.
+  const state: StructureEditState = { expectedMembers: 0, applied: [], moved: new Set<string>() };
+  const { applied } = state;
   let finalDocument = '';
   const { messages, document, unchanged } = await withElementDocument(
     client,
     'structure',
     nameUpper,
     (doc) => {
-      let next = doc;
-      expectedMembers = walkMembers(structureMembersRegion(doc).xml).length;
-
-      if (args.description !== undefined) {
-        const descEsc = escapeXml(args.description);
-        const mainStart = next.indexOf('<Qry:mainComponent');
-        const openEnd = next.indexOf('>', mainStart) + 1;
-        next =
-          next.slice(0, openEnd) +
-          next
-            .slice(openEnd)
-            .replace(/<Qry:description\b[^>]*?\/>/, `<Qry:description default="false" value="${descEsc}"/>`)
-            .replace(/(<Qry:entityProperties\b[^>]*?adtCore:description=")[^"]*"/, `$1${descEsc}"`);
-        applied.push(`structure description set to "${args.description}"`);
-      }
-
-      args.operations.forEach((op, idx) => {
-        if (op.action === 'add_member') {
-          const ref = componentRefs[idx];
-          if (ref) next = ensureSubComponent(next, ref.uid, ref.xml);
-          const vid = allocateVirtualId(next);
-          const memberXml = buildStructureMember(vid, op, ref?.uid, next, op.parent ? 'childMembers' : 'members');
-          next = insertStructureMember(next, memberXml, op.parent, op.position);
-          expectedMembers++;
-          const label = op.component_name?.toUpperCase() ?? op.key_figure?.toUpperCase() ?? '';
-          applied.push(
-            `member '${label}' added` +
-              (op.parent ? ` under '${op.parent}'` : '') +
-              (op.position === undefined ? '' : ` at position ${op.position}`)
-          );
-          return;
-        }
-
-        // Matching by component goes through the selection token, which is the only
-        // place a member records which component it shows.
-        const ref = op.member_id ?? op.description;
-        let target: { id: string; start: number; end: number; full: string };
-        if (ref) {
-          target = resolveStructureMember(next, ref, op.action);
-        } else {
-          const region = structureMembersRegion(next);
-          const uid = componentRefs[idx]!.uid;
-          const matches = walkMembers(region.xml).filter((m) => m.full.includes(`component="${uid}"`));
-          if (matches.length === 0) {
-            throw new Error(`${op.action}: no member references component '${op.component_name}'.`);
-          }
-          if (matches.length > 1) {
-            throw new Error(
-              `${op.action}: ${matches.length} members reference component '${op.component_name}' — pass member_id.`
-            );
-          }
-          target = {
-            id: matches[0].id,
-            start: region.start + matches[0].start,
-            end: region.start + matches[0].end,
-            full: matches[0].full,
-          };
-        }
-
-        if (op.action === 'remove_member') {
-          next = next.slice(0, target.start) + next.slice(target.end);
-          expectedMembers -= walkMembers(target.full).length;
-          applied.push(`member '${target.id}' removed`);
-        } else {
-          if (op.properties) {
-            const updated = applyMemberProperties(target.full, op.properties, next);
-            if (updated !== target.full) {
-              next = next.slice(0, target.start) + updated + next.slice(target.end);
-              applied.push(`properties of member '${target.id}' changed`);
-            } else {
-              applied.push(`properties of member '${target.id}' already as requested`);
-            }
-          }
-          if (op.position !== undefined || op.parent !== undefined) {
-            const before = structureMemberPlacement(next, target.id)!;
-            next = moveStructureMember(next, target.id, op.parent, op.position);
-            const after = structureMemberPlacement(next, target.id)!;
-            moved.add(target.id);
-            const where =
-              `position ${after.index}` + (after.parentId ? ` under '${after.parentId}'` : ' at the top level');
-            applied.push(
-              before.parentId === after.parentId && before.index === after.index
-                ? `member '${target.id}' already at ${where}`
-                : `member '${target.id}' moved from position ${before.index}` +
-                    (before.parentId === after.parentId
-                      ? ''
-                      : before.parentId
-                        ? ` under '${before.parentId}'`
-                        : ' at the top level') +
-                    ` to ${where}`
-            );
-          }
-        }
-      });
-
-      finalDocument = next;
-      return next;
+      finalDocument = applyStructureOperations(doc, args, componentRefs, state);
+      return finalDocument;
     },
     args.transport_request?.toUpperCase()
   );
@@ -1836,7 +1866,7 @@ export async function bwUpdateStructure(client: BwClient, args: UpdateStructureA
         changed: false,
         object_type: 'structure',
         technical_name: nameUpper,
-        member_count: expectedMembers,
+        member_count: state.expectedMembers,
         applied_operations: applied,
         message: `Structure '${nameUpper}' already matches the request — nothing was saved or recorded in a transport.`,
       },
@@ -1847,31 +1877,14 @@ export async function bwUpdateStructure(client: BwClient, args: UpdateStructureA
 
   const stored = await readStoredStructure(nameUpper);
   const storedMembers = walkMembers(structureMembersRegion(stored).xml).length;
-  if (storedMembers !== expectedMembers) {
+  if (storedMembers !== state.expectedMembers) {
     throw new Error(
-      `Structure '${nameUpper}' was saved with ${storedMembers} member(s) but ${expectedMembers} were ` +
+      `Structure '${nameUpper}' was saved with ${storedMembers} member(s) but ${state.expectedMembers} were ` +
         `expected — the backend accepted the save and dropped part of it. The operations applied were: ` +
         `${applied.join('; ')}. Read the structure back before retrying.`
     );
   }
-
-  // The save reports "consistent" whether or not the order it was sent survived, so a
-  // move counts as done only once the stored document shows the member in place.
-  for (const id of moved) {
-    const wanted = structureMemberPlacement(finalDocument, id);
-    // A member added in the same call is renamed by the backend, and one removed later
-    // in the call has nothing left to check.
-    if (!wanted || id.startsWith('!VIRTUAL-')) continue;
-    const actual = structureMemberPlacement(stored, id);
-    if (!actual || wanted.parentId !== actual.parentId || wanted.index !== actual.index) {
-      const describe = (p?: { parentId?: string; index: number }) =>
-        p ? `position ${p.index} ${p.parentId ? `under '${p.parentId}'` : 'at the top level'}` : 'not found';
-      throw new Error(
-        `Structure '${nameUpper}' was saved, but member '${id}' is stored at ${describe(actual)} instead of ` +
-          `${describe(wanted)}. The operations applied were: ${applied.join('; ')}.`
-      );
-    }
-  }
+  verifyStoredMoves(nameUpper, finalDocument, stored, state);
 
   const elemUid = document.match(/<Qry:mainComponent\b[^>]*?\bid="([^"]+)"/)?.[1];
   const recorded = args.transport_request && elemUid ? await recordedIn(client, elemUid) : undefined;
@@ -1891,6 +1904,209 @@ export async function bwUpdateStructure(client: BwClient, args: UpdateStructureA
     null,
     2
   );
+}
+
+type ComponentRef = { uid: string; xml: string };
+
+interface StructureEditState {
+  expectedMembers: number;
+  applied: string[];
+  moved: Set<string>;
+}
+
+function checkStructureOperation(op: StructureOperation): void {
+  if (op.position !== undefined && (!Number.isInteger(op.position) || op.position < 0)) {
+    throw new Error(`${op.action}: position must be a non-negative integer, got ${op.position}.`);
+  }
+  if (op.action === 'remove_member' && (op.position !== undefined || op.parent !== undefined)) {
+    throw new Error('remove_member takes neither position nor parent.');
+  }
+  if (op.action === 'set_member_properties' && !op.properties && op.position === undefined && op.parent === undefined) {
+    throw new Error('set_member_properties requires properties, position, or parent.');
+  }
+}
+
+/** Validate the operations and resolve the component each one names, index-aligned with them. */
+async function resolveStructureOperations(
+  client: BwClient,
+  operations: StructureOperation[],
+  componentCache: Map<string, ComponentRef>
+): Promise<Array<ComponentRef | undefined>> {
+  const componentRefs: Array<ComponentRef | undefined> = [];
+  for (const op of operations) {
+    checkStructureOperation(op);
+    if (op.action === 'add_member') {
+      componentRefs.push(await resolveMemberSpec(client, op, componentCache));
+    } else if (op.action === 'remove_member' || op.action === 'set_member_properties') {
+      if (!op.member_id && !op.description && !op.component_name) {
+        throw new Error(`${op.action} requires member_id, description, or component_name.`);
+      }
+      componentRefs.push(
+        op.component_name
+          ? { uid: await resolveComponentUid(client, op.component_name), xml: '' }
+          : undefined
+      );
+    } else {
+      throw new Error(`Unknown action '${String((op as StructureOperation).action)}'.`);
+    }
+  }
+  return componentRefs;
+}
+
+function applyStructureOperations(
+  doc: string,
+  args: UpdateStructureArgs,
+  componentRefs: Array<ComponentRef | undefined>,
+  state: StructureEditState
+): string {
+  let next = doc;
+  state.expectedMembers = walkMembers(structureMembersRegion(doc).xml).length;
+
+  if (args.description !== undefined) {
+    const descEsc = escapeXml(args.description);
+    const mainStart = next.indexOf('<Qry:mainComponent');
+    const openEnd = next.indexOf('>', mainStart) + 1;
+    next =
+      next.slice(0, openEnd) +
+      next
+        .slice(openEnd)
+        .replace(/<Qry:description\b[^>]*?\/>/, `<Qry:description default="false" value="${descEsc}"/>`)
+        .replace(/(<Qry:entityProperties\b[^>]*?adtCore:description=")[^"]*"/, `$1${descEsc}"`);
+    state.applied.push(`structure description set to "${args.description}"`);
+  }
+
+  args.operations.forEach((op, idx) => {
+    next = op.action === 'add_member'
+      ? addStructureMember(next, op, componentRefs[idx], state)
+      : changeStructureMember(next, op, componentRefs[idx], state);
+  });
+  return next;
+}
+
+function addStructureMember(
+  doc: string,
+  op: StructureOperation,
+  ref: ComponentRef | undefined,
+  state: StructureEditState
+): string {
+  let next = doc;
+  if (ref) next = ensureSubComponent(next, ref.uid, ref.xml);
+  const vid = allocateVirtualId(next);
+  const memberXml = buildStructureMember(vid, op, ref?.uid, next, op.parent ? 'childMembers' : 'members');
+  next = insertStructureMember(next, memberXml, op.parent, op.position);
+  state.expectedMembers++;
+  const label = op.component_name?.toUpperCase() ?? op.key_figure?.toUpperCase() ?? '';
+  state.applied.push(
+    `member '${label}' added` +
+      (op.parent ? ` under '${op.parent}'` : '') +
+      (op.position === undefined ? '' : ` at position ${op.position}`)
+  );
+  return next;
+}
+
+type StructureTarget = { id: string; start: number; end: number; full: string };
+
+/**
+ * The member an operation addresses. Matching by component goes through the selection
+ * token, which is the only place a member records which component it shows.
+ */
+function locateStructureTarget(doc: string, op: StructureOperation, ref: ComponentRef | undefined): StructureTarget {
+  const memberRef = op.member_id ?? op.description;
+  if (memberRef) return resolveStructureMember(doc, memberRef, op.action);
+  const region = structureMembersRegion(doc);
+  const uid = ref!.uid;
+  const matches = walkMembers(region.xml).filter((m) => m.full.includes(`component="${uid}"`));
+  if (matches.length === 0) {
+    throw new Error(`${op.action}: no member references component '${op.component_name}'.`);
+  }
+  if (matches.length > 1) {
+    throw new Error(
+      `${op.action}: ${matches.length} members reference component '${op.component_name}' — pass member_id.`
+    );
+  }
+  return {
+    id: matches[0].id,
+    start: region.start + matches[0].start,
+    end: region.start + matches[0].end,
+    full: matches[0].full,
+  };
+}
+
+/** remove_member and set_member_properties. */
+function changeStructureMember(
+  doc: string,
+  op: StructureOperation,
+  ref: ComponentRef | undefined,
+  state: StructureEditState
+): string {
+  let next = doc;
+  const target = locateStructureTarget(next, op, ref);
+
+  if (op.action === 'remove_member') {
+    next = next.slice(0, target.start) + next.slice(target.end);
+    state.expectedMembers -= walkMembers(target.full).length;
+    state.applied.push(`member '${target.id}' removed`);
+    return next;
+  }
+  if (op.properties) {
+    const updated = applyMemberProperties(target.full, op.properties, next);
+    if (updated !== target.full) {
+      next = next.slice(0, target.start) + updated + next.slice(target.end);
+      state.applied.push(`properties of member '${target.id}' changed`);
+    } else {
+      state.applied.push(`properties of member '${target.id}' already as requested`);
+    }
+  }
+  if (op.position !== undefined || op.parent !== undefined) {
+    next = moveStructureMemberOp(next, op, target.id, state);
+  }
+  return next;
+}
+
+function moveStructureMemberOp(doc: string, op: StructureOperation, id: string, state: StructureEditState): string {
+  const before = structureMemberPlacement(doc, id)!;
+  const next = moveStructureMember(doc, id, op.parent, op.position);
+  const after = structureMemberPlacement(next, id)!;
+  state.moved.add(id);
+  state.applied.push(describeMemberMove(id, before, after));
+  return next;
+}
+
+type MemberPlacement = { parentId?: string; index: number };
+
+function describeMemberMove(id: string, before: MemberPlacement, after: MemberPlacement): string {
+  const where =
+    `position ${after.index}` + (after.parentId ? ` under '${after.parentId}'` : ' at the top level');
+  if (before.parentId === after.parentId && before.index === after.index) return `member '${id}' already at ${where}`;
+  return `member '${id}' moved from position ${before.index}` +
+    (before.parentId === after.parentId
+      ? ''
+      : before.parentId
+        ? ` under '${before.parentId}'`
+        : ' at the top level') +
+    ` to ${where}`;
+}
+
+/**
+ * The save reports "consistent" whether or not the order it was sent survived, so a
+ * move counts as done only once the stored document shows the member in place.
+ */
+function verifyStoredMoves(nameUpper: string, finalDocument: string, stored: string, state: StructureEditState): void {
+  for (const id of state.moved) {
+    const wanted = structureMemberPlacement(finalDocument, id);
+    // A member added in the same call is renamed by the backend, and one removed later
+    // in the call has nothing left to check.
+    if (!wanted || id.startsWith('!VIRTUAL-')) continue;
+    const actual = structureMemberPlacement(stored, id);
+    if (!actual || wanted.parentId !== actual.parentId || wanted.index !== actual.index) {
+      const describe = (p?: { parentId?: string; index: number }) =>
+        p ? `position ${p.index} ${p.parentId ? `under '${p.parentId}'` : 'at the top level'}` : 'not found';
+      throw new Error(
+        `Structure '${nameUpper}' was saved, but member '${id}' is stored at ${describe(actual)} instead of ` +
+          `${describe(wanted)}. The operations applied were: ${state.applied.join('; ')}.`
+      );
+    }
+  }
 }
 
 // ── bw_update_variable ───────────────────────────────────────────────────────
@@ -1946,54 +2162,11 @@ export function applyVariableChanges(
   const isFormula = /\binfoObject="1FORMULA"/.test(mainOpen);
   const dimension = mainOpen.match(/\bdimIndicator="([^"]*)"/)?.[1] ?? '';
 
-  if (isFormula) {
-    if (args.processing_type !== undefined && !['UserEntry', 'CustomerExit'].includes(args.processing_type)) {
-      throw new Error(`A formula variable is filled by "UserEntry" or "CustomerExit", not "${args.processing_type}".`);
-    }
-    if (args.represents !== undefined && args.represents !== 'SingleValue') {
-      throw new Error('A formula variable always represents a single value.');
-    }
-  } else {
-    for (const field of ['default_value', 'currency', 'unit'] as const) {
-      if (args[field] !== undefined) throw new Error(`${field} can only be changed on a formula variable.`);
-    }
-  }
-
-  if (/<Qry:type>Text<\/Qry:type>/.test(main)) {
-    const current = main.match(/<Qry:procType>([^<]*)<\/Qry:procType>/)?.[1] ?? '';
-    const target = args.processing_type ?? current;
-    // A replacement path sits on the characteristic it shows, the others on 1TEXT, and the
-    // reference characteristic cannot be changed on an existing variable.
-    if ((current === 'ReplacementPath') !== (target === 'ReplacementPath')) {
-      throw new Error(
-        `A text variable cannot change between "ReplacementPath" and "${current === 'ReplacementPath' ? target : current}": ` +
-          'they differ in the characteristic it sits on. Delete the variable and create it again.'
-      );
-    }
-    if (!['ReplacementPath', 'CustomerExit', 'UserEntry'].includes(target)) {
-      throw new Error(`A text variable is filled by "ReplacementPath", "CustomerExit" or "UserEntry", not "${target}".`);
-    }
-    if (args.represents !== undefined && args.represents !== 'SingleValue') {
-      throw new Error('A text variable always represents a single value.');
-    }
-    if (target === 'ReplacementPath' && args.ready_for_input) {
-      throw new Error('A text variable by replacement path cannot be ready for input: every query using it would fail to generate.');
-    }
-  }
+  checkVariableKindFields(isFormula, args);
+  if (/<Qry:type>Text<\/Qry:type>/.test(main)) checkTextVariableChange(main, args);
 
   if (isFormula && (args.currency !== undefined || args.unit !== undefined)) {
-    const currentKey = (tag: string) => main.match(new RegExp(`<Qry:${tag}\\b[^>]*\\bkey="([^"]*)"`))?.[1];
-    const currency = args.currency !== undefined ? args.currency : currentKey('currency');
-    const unit = args.unit !== undefined ? args.unit : currentKey('unit');
-    checkUnitCurrency(dimension, currency || undefined, unit || undefined);
-    for (const [tag, value] of [['currency', args.currency], ['unit', args.unit]] as const) {
-      if (value === undefined) continue;
-      const el = value ? `<Qry:${tag} key="${escapeXml(value.toUpperCase())}"/>` : `<Qry:${tag}/>`;
-      const re = new RegExp(`<Qry:${tag}\\b[^>]*?(\\/>|>[\\s\\S]*?<\\/Qry:${tag}>)`);
-      if (!re.test(main)) throw new Error(`Document has no <Qry:${tag}> element.`);
-      main = main.replace(re, el);
-      applied.push(`${tag} set to ${value ? value.toUpperCase() : '(none)'}`);
-    }
+    main = setVariableUnitCurrency(main, args, dimension, applied);
   }
 
   if (isFormula && defaultValue) {
@@ -2030,8 +2203,68 @@ export function applyVariableChanges(
   if (propsEnd === -1) throw new Error('Document has no </Qry:entityProperties>.');
   const splitAt = propsEnd + '</Qry:entityProperties>'.length;
   const beforeEnums = main.slice(0, splitAt);
-  let enums = main.slice(splitAt);
+  const enums = setVariableEnums(main.slice(splitAt), args, applied);
 
+  return { document: head + beforeEnums + enums, applied };
+}
+
+/** Refuse the fields that do not apply to the kind of variable (formula or not). */
+function checkVariableKindFields(isFormula: boolean, args: UpdateVariableArgs): void {
+  if (isFormula) {
+    if (args.processing_type !== undefined && !['UserEntry', 'CustomerExit'].includes(args.processing_type)) {
+      throw new Error(`A formula variable is filled by "UserEntry" or "CustomerExit", not "${args.processing_type}".`);
+    }
+    if (args.represents !== undefined && args.represents !== 'SingleValue') {
+      throw new Error('A formula variable always represents a single value.');
+    }
+  } else {
+    for (const field of ['default_value', 'currency', 'unit'] as const) {
+      if (args[field] !== undefined) throw new Error(`${field} can only be changed on a formula variable.`);
+    }
+  }
+}
+
+function checkTextVariableChange(main: string, args: UpdateVariableArgs): void {
+  const current = main.match(/<Qry:procType>([^<]*)<\/Qry:procType>/)?.[1] ?? '';
+  const target = args.processing_type ?? current;
+  // A replacement path sits on the characteristic it shows, the others on 1TEXT, and the
+  // reference characteristic cannot be changed on an existing variable.
+  if ((current === 'ReplacementPath') !== (target === 'ReplacementPath')) {
+    throw new Error(
+      `A text variable cannot change between "ReplacementPath" and "${current === 'ReplacementPath' ? target : current}": ` +
+        'they differ in the characteristic it sits on. Delete the variable and create it again.'
+    );
+  }
+  if (!['ReplacementPath', 'CustomerExit', 'UserEntry'].includes(target)) {
+    throw new Error(`A text variable is filled by "ReplacementPath", "CustomerExit" or "UserEntry", not "${target}".`);
+  }
+  if (args.represents !== undefined && args.represents !== 'SingleValue') {
+    throw new Error('A text variable always represents a single value.');
+  }
+  if (target === 'ReplacementPath' && args.ready_for_input) {
+    throw new Error('A text variable by replacement path cannot be ready for input: every query using it would fail to generate.');
+  }
+}
+
+function setVariableUnitCurrency(main: string, args: UpdateVariableArgs, dimension: string, applied: string[]): string {
+  let out = main;
+  const currentKey = (tag: string) => out.match(new RegExp(`<Qry:${tag}\\b[^>]*\\bkey="([^"]*)"`))?.[1];
+  const currency = args.currency !== undefined ? args.currency : currentKey('currency');
+  const unit = args.unit !== undefined ? args.unit : currentKey('unit');
+  checkUnitCurrency(dimension, currency || undefined, unit || undefined);
+  for (const [tag, value] of [['currency', args.currency], ['unit', args.unit]] as const) {
+    if (value === undefined) continue;
+    const el = value ? `<Qry:${tag} key="${escapeXml(value.toUpperCase())}"/>` : `<Qry:${tag}/>`;
+    const re = new RegExp(`<Qry:${tag}\\b[^>]*?(\\/>|>[\\s\\S]*?<\\/Qry:${tag}>)`);
+    if (!re.test(out)) throw new Error(`Document has no <Qry:${tag}> element.`);
+    out = out.replace(re, el);
+    applied.push(`${tag} set to ${value ? value.toUpperCase() : '(none)'}`);
+  }
+  return out;
+}
+
+function setVariableEnums(enumsXml: string, args: UpdateVariableArgs, applied: string[]): string {
+  let enums = enumsXml;
   const setElement = (tag: string, value: string): void => {
     const re = new RegExp(`<Qry:${tag}>[^<]*</Qry:${tag}>|<Qry:${tag}/>`);
     if (!re.test(enums)) throw new Error(`Document has no <Qry:${tag}> element.`);
@@ -2061,8 +2294,7 @@ export function applyVariableChanges(
     );
     applied.push(`processing_type set to ${args.processing_type}`);
   }
-
-  return { document: head + beforeEnums + enums, applied };
+  return enums;
 }
 
 /**
