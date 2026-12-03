@@ -80,7 +80,7 @@ export async function bwChangePackage(
 
   const response = await client.postRaw(path, xml, CTO_MEDIA_TYPE);
 
-  const writeResultMatch = response.match(/writeResult="([^"]*)"/);
+  const writeResultMatch = /writeResult="([^"]*)"/.exec(response);
   const writeResult = writeResultMatch ? writeResultMatch[1] : '';
   const writeOk = writeResult === 'S';
 
@@ -145,7 +145,7 @@ async function verifyDatasourcePackage(
   try {
     const raw = await bwGetDatasource(client, nameUpper, sourceSystemUpper, 'raw');
     const verifiedPackage =
-      raw.match(/<adtcore:packageRef\b[\s\S]*?\badtcore:name="([^"]*)"/)?.[1]?.trim() || '';
+      (/<adtcore:packageRef\b[\s\S]*?\badtcore:name="([^"]*)"/.exec(raw))?.[1]?.trim() || '';
     return { verifiedPackage, resolved: verifiedPackage.toUpperCase() === pkg.toUpperCase() };
   } catch {
     // The DataSource key did not resolve to an existing object at all.
@@ -168,7 +168,7 @@ export interface ListChangeableTransportsArgs {
 }
 
 function ctoAttr(attrs: string, name: string): string {
-  return attrs.match(new RegExp(`\\b${name}="([^"]*)"`))?.[1] ?? '';
+  return (new RegExp(String.raw`\b${name}="([^"]*)"`).exec(attrs))?.[1] ?? '';
 }
 
 /**

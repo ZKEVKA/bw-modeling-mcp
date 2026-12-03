@@ -25,14 +25,14 @@ function parseNodes(xml: string): DataflowNode[] {
     const attrs = m[1];
     const body = m[2];
 
-    const id = parseInt(attrs.match(/\bnodeID="([^"]*)"/)?.[1] ?? '0', 10);
-    const objectName = attrs.match(/\bobjectName="([^"]*)"/)?.[1] ?? '';
-    const objectType = attrs.match(/\bobjectType="([^"]*)"/)?.[1] ?? '';
-    const objectSubType = attrs.match(/\bobjectSubType="([^"]*)"/)?.[1] ?? '';
-    const objectDescription = attrs.match(/\bobjectDescription="([^"]*)"/)?.[1] ?? '';
-    const objectStatus = attrs.match(/\bobjectStatus="([^"]*)"/)?.[1] ?? '';
-    const persistent = attrs.match(/\bpersistent="([^"]*)"/)?.[1] === 'true';
-    const exists = attrs.match(/\bexists="([^"]*)"/)?.[1] === 'true';
+    const id = parseInt((/\bnodeID="([^"]*)"/.exec(attrs))?.[1] ?? '0', 10);
+    const objectName = (/\bobjectName="([^"]*)"/.exec(attrs))?.[1] ?? '';
+    const objectType = (/\bobjectType="([^"]*)"/.exec(attrs))?.[1] ?? '';
+    const objectSubType = (/\bobjectSubType="([^"]*)"/.exec(attrs))?.[1] ?? '';
+    const objectDescription = (/\bobjectDescription="([^"]*)"/.exec(attrs))?.[1] ?? '';
+    const objectStatus = (/\bobjectStatus="([^"]*)"/.exec(attrs))?.[1] ?? '';
+    const persistent = (/\bpersistent="([^"]*)"/.exec(attrs))?.[1] === 'true';
+    const exists = (/\bexists="([^"]*)"/.exec(attrs))?.[1] === 'true';
 
     const sourceNodeIds: number[] = [];
     const sourceRe = /<sourceNode>#\/\/\/(\d+)<\/sourceNode>/g;
@@ -161,7 +161,7 @@ export async function bwGetDataflow(
   let encodedName: string;
   if (typeUpper === 'RSDS') {
     const padded = objectName.toUpperCase().padEnd(30) + sourceSystem!.toUpperCase();
-    encodedName = padded.replace(/ /g, '+');
+    encodedName = padded.replaceAll(' ', '+');
   } else {
     encodedName = encodeURIComponent(objectName.toUpperCase());
   }

@@ -68,7 +68,7 @@ function findSelection(doc: string, iobj: string): { start: number; end: number;
   re.lastIndex = mainIdx;
   let m: RegExpExecArray | null;
   while ((m = re.exec(doc)) !== null) {
-    const open = m[0].match(/^<Qry:selections\b[^>]*?\/?>/)?.[0] ?? '';
+    const open = (/^<Qry:selections\b[^>]*?\/?>/.exec(m[0]))?.[0] ?? '';
     if (open.includes(`infoObject="${iobj}"`) && open.includes('usageType="asFilter"')) {
       return { start: m.index, end: m.index + m[0].length, full: m[0] };
     }
@@ -129,7 +129,7 @@ function applyRemove(doc: string, op: PlanningFilterOperation, levelCharacterist
   const varIds = [...found.full.matchAll(/\bvariable="([^"]+)"/g)].map((m) => m[1]);
   let xml = doc.slice(0, found.start) + doc.slice(found.end);
   for (const id of varIds) {
-    if (!new RegExp(`\\bvariable="${escapeRegex(id)}"`).test(xml)) xml = removeSubComponentById(xml, id);
+    if (!new RegExp(String.raw`\bvariable="${escapeRegex(id)}"`).test(xml)) xml = removeSubComponentById(xml, id);
   }
   return { xml, applied: `${iobj}: removed` };
 }
@@ -173,8 +173,8 @@ function feedMessages(body: string): { ok: boolean; messages: string[] } {
   const messages: string[] = [];
   let ok = true;
   for (const e of body.matchAll(/<atom:entry>([\s\S]*?)<\/atom:entry>/g)) {
-    const type = e[1].match(/messageType="([^"]*)"/)?.[1] ?? '';
-    const title = e[1].match(/<atom:title>([\s\S]*?)<\/atom:title>/)?.[1]?.trim() ?? '';
+    const type = (/messageType="([^"]*)"/.exec(e[1]))?.[1] ?? '';
+    const title = (/<atom:title>([\s\S]*?)<\/atom:title>/.exec(e[1]))?.[1]?.trim() ?? '';
     if (type === 'Error') ok = false;
     if (title) messages.push(type ? `${type}: ${title}` : title);
   }
@@ -218,7 +218,7 @@ export function setFilterDescription(doc: string, description: string): string {
   const end = firstSelection < 0 ? doc.lastIndexOf('</Qry:mainComponent>') : firstSelection;
   const head = doc
     .slice(main, end)
-    .replace(/(<Qry:description\b[^>]*?\bvalue=")[^"]*(")/g, `$1${escapeXml(description)}$2`);
+    .replaceAll(/(<Qry:description\b[^>]*?\bvalue=")[^"]*(")/g, `$1${escapeXml(description)}$2`);
   return doc.slice(0, main) + head + doc.slice(end);
 }
 
@@ -231,7 +231,7 @@ export async function bwUpdatePlanningFilter(client: BwClient, args: UpdatePlann
   const name = args.filter_name.toUpperCase();
   const path = filterPath(name);
   const read = await client.rawGet(`${path}?forceCacheUpdate=true`, { Accept: FILTER_ACCEPT });
-  const level = read.body.match(/<Qry:mainComponent\b[^>]*?\bproviderName="([^"]*)"/)?.[1] ?? '';
+  const level = (/<Qry:mainComponent\b[^>]*?\bproviderName="([^"]*)"/.exec(read.body))?.[1] ?? '';
   // Resolve everything that needs a request before the lock is taken.
   const variables = await resolveVariables(client, ops);
   const chars = await levelCharacteristics(client, level);
@@ -243,7 +243,7 @@ export async function bwUpdatePlanningFilter(client: BwClient, args: UpdatePlann
 
   const csrf = await client.getCsrfToken();
   const lock = await client.rawPost(`${path}?action=lock`, '', { Accept: FILTER_ACCEPT, 'x-csrf-token': csrf, ...lockSessionHeader() });
-  const handle = lock.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1];
+  const handle = (/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(lock.body))?.[1];
   if (!handle) throw new Error(`No <LOCK_HANDLE> in lock response:\n${lock.body}`);
   let result: { ok: boolean; messages: string[] };
   try {
@@ -325,7 +325,7 @@ export async function bwCreatePlanningFilter(client: BwClient, args: CreatePlann
     'x-csrf-token': await client.getCsrfToken(),
     ...lockSessionHeader(),
   });
-  const handle = lock.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1];
+  const handle = (/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(lock.body))?.[1];
   if (!handle) throw new Error(`No <LOCK_HANDLE> in the creation lock response:\n${lock.body}`);
   let created: { ok: boolean; messages: string[] };
   try {

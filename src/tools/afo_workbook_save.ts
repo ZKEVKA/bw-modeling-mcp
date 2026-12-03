@@ -82,9 +82,9 @@ export function afoDefinition(file: Buffer): string | undefined {
 }
 
 function xmlText(xml: string, tag: string): string | undefined {
-  const m = xml.match(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`));
+  const m = new RegExp(String.raw`<${tag}>([\s\S]*?)</${tag}>`).exec(xml);
   if (!m) return undefined;
-  return m[1].replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+  return m[1].replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&quot;', '"').replaceAll('&apos;', "'").replaceAll('&amp;', '&');
 }
 
 export interface WorkbookUsage {
@@ -335,7 +335,7 @@ function validatedName(args: SaveAfoWorkbookArgs, local: boolean): string {
 
 /** The workbook file, checked to be an Excel workbook whose where-used list can be built. */
 function readWorkbook(args: SaveAfoWorkbookArgs): { file: Buffer; fileType: string; usage: WorkbookUsage } {
-  const file = args.file_path ? readFileSync(args.file_path) : Buffer.from(args.content_base64!.replace(/\s+/g, ''), 'base64');
+  const file = args.file_path ? readFileSync(args.file_path) : Buffer.from(args.content_base64!.replaceAll(/\s+/g, ''), 'base64');
   if (!isOfficePackage(file)) throw new Error('The content is not an Office document (no ZIP signature).');
   const names = zipNames(file);
   const isPowerPoint = names.some((n) => n.startsWith('ppt/'));

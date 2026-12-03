@@ -78,13 +78,13 @@ export interface PlanningFunctionChanges {
 
 function escapeXmlText(value: string): string {
   return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;');
 }
 
 function escapeXmlAttr(value: string): string {
-  return escapeXmlText(value).replace(/"/g, '&quot;');
+  return escapeXmlText(value).replaceAll('"', '&quot;');
 }
 
 function escapeRegex(value: string): string {
@@ -94,7 +94,7 @@ function escapeRegex(value: string): string {
 /** Rewrites the short references of a GET body into the form the PUT is sent with. */
 export function toPutReferences(xml: string): string {
   return xml
-    .replace(/(=")([A-Za-z0-9_$]+)\.composite#/g,'$1../../../infoprov/a/$2.composite#')
+    .replaceAll(/(=")([A-Za-z0-9_$]+)\.composite#/g,'$1../../../infoprov/a/$2.composite#')
     .replace(/(planningServiceType=")([A-Za-z0-9_]+)\.plst#\/\//, '$1../../../plst/$2/a/model.plst#//');
 }
 
@@ -129,7 +129,7 @@ function resolveCharacteristic(requested: string, available: string[], funcName:
 /** The id of a reusable variable, which a reference to it carries next to its name. */
 async function variableUid(client: BwClient, name: string): Promise<string> {
   const result = await client.get(`/sap/bw/modeling/variable/${bwSeg(name.toLowerCase())}/a`, variableAccept());
-  const id = result.body.match(/<Qry:mainComponent\b[^>]*?\bid="([^"]+)"/)?.[1];
+  const id = (/<Qry:mainComponent\b[^>]*?\bid="([^"]+)"/.exec(result.body))?.[1];
   if (!id) throw new Error(`Variable ${name.toUpperCase()} could not be resolved to a component id.`);
   return id;
 }
@@ -149,7 +149,7 @@ async function qryValueXml(
     );
   }
   // FOX code only compiles with CRLF line ends; with bare LF every line runs into the next.
-  const value = (input.value ?? '').replace(/\r?\n/g, '\r\n');
+  const value = (input.value ?? '').replaceAll(/\r?\n/g, '\r\n');
   return `<qry:${tag}><qry:type>Value</qry:type><qry:value>${escapeXmlText(value)}</qry:value></qry:${tag}>`;
 }
 
@@ -206,7 +206,7 @@ function placeRow(
     return body.slice(0, at) + element + body.slice(at);
   }
   const target = items[row - 1];
-  if (!target || target.index === undefined) {
+  if (target?.index === undefined) {
     throw new Error(`Parameter ${label} has ${items.length} row(s); row ${row} does not exist (${items.length + 1} adds one).`);
   }
   return body.slice(0, target.index) + element + body.slice(target.index + target[0].length);
@@ -230,14 +230,14 @@ function resolveKeyFigure(requested: string, available: string[], funcName: stri
 function conditionSpan(xml: string, rule: number): { start: number; end: number } | undefined {
   const blocks = [...xml.matchAll(/<condition>([\s\S]*?)<\/condition>/g)];
   const block = blocks[rule - 1];
-  if (!block || block.index === undefined) return undefined;
+  if (block?.index === undefined) return undefined;
   const start = block.index + '<condition>'.length;
   return { start, end: start + block[1].length };
 }
 
 function findMatchingClose(xml: string, tagName: string, bodyStart: number): number {
   const closeStr = `</${tagName}>`;
-  const openRe = new RegExp(`<${tagName}\\b[^>]*?(/?)>`, 'g');
+  const openRe = new RegExp(String.raw`<${tagName}\b[^>]*?(/?)>`, 'g');
   let depth = 1;
   let pos = bodyStart;
   while (depth > 0) {
@@ -273,7 +273,7 @@ function collectParameters(xml: string, offset: number, parents: string[] = []):
   const openRe = /<parameter\b[^>]*?(\/?)>/g;
   let m: RegExpExecArray | null;
   while ((m = openRe.exec(xml)) !== null) {
-    const name = m[0].match(/\bname="([^"]*)"/)?.[1] ?? '';
+    const name = (/\bname="([^"]*)"/.exec(m[0]))?.[1] ?? '';
     const path = [...parents, name];
     if (m[1] === '/') {
       out.push({ path, start: offset + m.index, end: offset + m.index + m[0].length, openTag: m[0], body: '', hasChildren: false });
@@ -366,7 +366,7 @@ function applyCharUsage(xml: string, change: CharUsageChange, ctx: ChangeContext
     throw new Error(`Unknown characteristic usage "${change.usage}". Use one of: ${CHAR_USAGES.join(', ')}.`);
   }
   const name = resolveCharacteristic(change.characteristic, ctx.charRefs, funcName);
-  const re = new RegExp(`<charUsage\\b[^>]*?\\binfoObject="[^"]*/${escapeRegex(name)}"[^>]*?/?>`);
+  const re = new RegExp(String.raw`<charUsage\b[^>]*?\binfoObject="[^"]*/${escapeRegex(name)}"[^>]*?/?>`);
   const tag = xml.match(re)?.[0];
   if (!tag) throw new Error(`Characteristic usage of ${name} not found in Planning Function ${funcName}.`);
   // The backend decides per function type and level which characteristics a function may
@@ -398,7 +398,7 @@ async function applyCondition(xml: string, change: ConditionChange, ctx: ChangeC
   const span = conditionSpan(xml, ctx.rule)!;
   const body = xml.slice(span.start, span.end);
   const existingRe = new RegExp(
-    `<fieldSelection\\b[^>]*?\\bcharacteristic="[^"]*/${escapeRegex(name)}"[^>]*>[\\s\\S]*?</fieldSelection>`
+    String.raw`<fieldSelection\b[^>]*?\bcharacteristic="[^"]*/${escapeRegex(name)}"[^>]*>[\s\S]*?</fieldSelection>`
   );
   const existing = body.match(existingRe);
   const constraints = change.constraints ?? [];
@@ -410,7 +410,7 @@ async function applyCondition(xml: string, change: ConditionChange, ctx: ChangeC
       `${await constraintsXml(ctx.client, name, constraints, ctx.uids)}</fieldSelection>`;
   }
 
-  if (existing && existing.index !== undefined) {
+  if (existing?.index !== undefined) {
     const at = span.start + existing.index;
     return {
       xml: xml.slice(0, at) + element + xml.slice(at + existing[0].length),
@@ -517,7 +517,7 @@ function parameterTarget(xml: string, change: ParameterChange, ctx: ChangeContex
   if (node.hasChildren) {
     throw new Error(`Parameter ${label} is a structure; set its fields instead (e.g. "${label}/FIELD").`);
   }
-  const paramType = node.openTag.match(/\bparameterType="(\d+)"/)?.[1] ?? '';
+  const paramType = (/\bparameterType="(\d+)"/.exec(node.openTag))?.[1] ?? '';
   return {
     node,
     label,
@@ -556,7 +556,7 @@ export async function applyPlanningFunctionChanges(
 ): Promise<{ xml: string; applied: string[] }> {
   let xml = xmlIn;
   const applied: string[] = [];
-  const funcName = xml.match(/<bwPlanningService:planningService\b[^>]*?\bname="([^"]*)"/)?.[1] ?? '';
+  const funcName = (/<bwPlanningService:planningService\b[^>]*?\bname="([^"]*)"/.exec(xml))?.[1] ?? '';
 
   if (changes.description !== undefined) {
     xml = applyDescription(xml, changes.description, funcName);
@@ -569,7 +569,7 @@ export async function applyPlanningFunctionChanges(
     rule: changes.rule ?? 1,
     uids: new Map<string, string>(),
     charRefs: [...xml.matchAll(/<charUsage\b[^>]*?\binfoObject="([^"]*)"/g)].map((m) => refName(m[1])),
-    alvlRef: xml.match(/<charUsage\b[^>]*?\binfoObject="([^"]*\.composite#\/\/)\//)?.[1] ?? '',
+    alvlRef: (/<charUsage\b[^>]*?\binfoObject="([^"]*\.composite#\/\/)\//.exec(xml))?.[1] ?? '',
     keyFigureNames,
   };
 
@@ -599,8 +599,8 @@ function parseSaveFeed(body: string): SaveResult {
   const messages: string[] = [];
   let ok = true;
   for (const e of entries) {
-    const type = e.match(/messageType="([^"]*)"/)?.[1] ?? '';
-    const title = e.match(/<atom:title>([^<]*)<\/atom:title>/)?.[1] ?? '';
+    const type = (/messageType="([^"]*)"/.exec(e))?.[1] ?? '';
+    const title = (/<atom:title>([^<]*)<\/atom:title>/.exec(e))?.[1] ?? '';
     if (type === 'Error') ok = false;
     if (title) messages.push(type ? `${type}: ${title}` : title);
   }
@@ -627,7 +627,7 @@ async function savePlanningFunction(
     'x-csrf-token': csrf,
     ...lockSessionHeader(),
   });
-  const lockHandle = lock.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1];
+  const lockHandle = (/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(lock.body))?.[1];
   if (!lockHandle) throw new Error(`No <LOCK_HANDLE> in lock response:\n${lock.body}`);
   try {
     const corr = transport ? `corrNr=${encodeURIComponent(transport)}&` : '';
@@ -645,7 +645,7 @@ async function savePlanningFunction(
 
 /** The key figures of the aggregation level a function sits on, as its references name them. */
 async function aggregationLevelKeyFigures(client: BwClient, plseXml: string): Promise<string[]> {
-  const alvl = plseXml.match(/<bwPlanningService:planningService\b[^>]*?\balvl="([A-Za-z0-9_\/]+?)\./)?.[1];
+  const alvl = (/<bwPlanningService:planningService\b[^>]*?\balvl="([A-Za-z0-9_\/]+?)\./.exec(plseXml))?.[1];
   if (!alvl) return [];
   const res = await client.rawGet(`/sap/bw/modeling/alvl/${bwSeg(alvl.toLowerCase())}/m`, { Accept: MEDIA_TYPES['alvl'] });
   return parseAggLevelXml(res.body, '').keyfigures.map((k) => k.name);
@@ -734,7 +734,7 @@ export async function bwCreatePlanningFunction(
     const alvl = await client.rawGet(`/sap/bw/modeling/alvl/${bwSeg(alvlUpper.toLowerCase())}/a`, {
       Accept: MEDIA_TYPES['alvl'],
     });
-    infoArea = alvl.body.match(/<infoArea>([^<]+)<\/infoArea>/)?.[1]?.trim();
+    infoArea = (/<infoArea>([^<]+)<\/infoArea>/.exec(alvl.body))?.[1]?.trim();
     if (!infoArea) {
       throw new Error(`Could not read the InfoArea of Aggregation Level ${alvlUpper}; pass info_area.`);
     }
@@ -766,7 +766,7 @@ export async function bwCreatePlanningFunction(
     parent_type: 'ALVL',
     ...lockSessionHeader(),
   });
-  const lockHandle = lock.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1];
+  const lockHandle = (/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(lock.body))?.[1];
   if (!lockHandle) throw new Error(`No <LOCK_HANDLE> in lock response:\n${lock.body}`);
 
   let created: SaveResult;

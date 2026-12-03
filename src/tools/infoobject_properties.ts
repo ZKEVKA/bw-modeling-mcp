@@ -44,7 +44,7 @@ const KEY_FIGURE_DATA_TYPES: Record<string, string[]> = {
 const HIGH_PRECISION_DATA_TYPES = ['CURR', 'QUAN', 'DEC'];
 
 function elementText(xml: string, name: string): string | undefined {
-  return xml.match(new RegExp(`<${name}>([^<]*)</${name}>`))?.[1];
+  return (new RegExp(`<${name}>([^<]*)</${name}>`).exec(xml))?.[1];
 }
 
 /** Set the text of a simple element, inserting it in front of the first anchor that exists. */
@@ -53,31 +53,31 @@ function setElement(xml: string, name: string, value: string, anchors: string[])
   const existing = new RegExp(`<${name}>[^<]*</${name}>|<${name}/>`);
   if (existing.test(xml)) return xml.replace(existing, element);
   for (const anchor of anchors) {
-    const at = xml.search(new RegExp(`<${anchor}[\\s/>]`));
+    const at = xml.search(new RegExp(String.raw`<${anchor}[\s/>]`));
     if (at >= 0) return xml.slice(0, at) + element + xml.slice(at);
   }
   throw new Error(`Cannot place <${name}>: the document has none of ${anchors.join(', ')}.`);
 }
 
 function removeElement(xml: string, name: string): string {
-  return xml.replace(new RegExp(`<${name}\\b[^>]*/>|<${name}\\b[^>]*>[\\s\\S]*?</${name}>`), '');
+  return xml.replace(new RegExp(String.raw`<${name}\b[^>]*/>|<${name}\b[^>]*>[\s\S]*?</${name}>`), '');
 }
 
 function rootAttribute(xml: string, name: string): string | undefined {
-  return xml.match(/<iobj:infoObject\b[^>]*>/)?.[0].match(new RegExp(`\\s${name}="([^"]*)"`))?.[1];
+  return (/<iobj:infoObject\b[^>]*>/.exec(xml))?.[0].match(new RegExp(String.raw`\s${name}="([^"]*)"`))?.[1];
 }
 
 function setRootAttribute(xml: string, name: string, value: string): string {
   return xml.replace(/<iobj:infoObject\b[^>]*>/, (root) =>
-    new RegExp(`\\s${name}="[^"]*"`).test(root)
-      ? root.replace(new RegExp(`\\s${name}="[^"]*"`), ` ${name}="${value}"`)
+    new RegExp(String.raw`\s${name}="[^"]*"`).test(root)
+      ? root.replace(new RegExp(String.raw`\s${name}="[^"]*"`), ` ${name}="${value}"`)
       : root.replace(/^<iobj:infoObject\b/, `<iobj:infoObject ${name}="${value}"`),
   );
 }
 
 /** A value inside <displayProperties>, which every InfoObject document has. */
 function setDisplayProperty(xml: string, name: string, value: string | undefined): string {
-  const block = xml.match(/<displayProperties>([\s\S]*?)<\/displayProperties>|<displayProperties\/>/);
+  const block = /<displayProperties>([\s\S]*?)<\/displayProperties>|<displayProperties\/>/.exec(xml);
   if (!block) throw new Error('The document has no <displayProperties> element.');
   let inner = (block[1] ?? '').replace(new RegExp(`<${name}>[^<]*</${name}>`), '');
   if (value !== undefined) inner += `<${name}>${value}</${name}>`;
@@ -134,7 +134,7 @@ function applyKeyFigureAggregation(s: KeyFigureEdit, args: KeyFigureProperties, 
 }
 
 function applyExceptionAggregation(s: KeyFigureEdit, args: KeyFigureProperties, aggregation: string): void {
-  const exception = s.out.match(/<exceptionAggregation\b[^>]*>([\s\S]*?)<\/exceptionAggregation>/);
+  const exception = /<exceptionAggregation\b[^>]*>([\s\S]*?)<\/exceptionAggregation>/.exec(s.out);
   const exceptionNow = exception?.[1].match(/<aggregationType>([^<]*)<\/aggregationType>/)?.[1];
   const referenceNow = exception?.[1].match(/<referencedCharacteristic\b[^>]*\bname="([^"]*)"/)?.[1];
   const wantsException = args.exception_aggregation !== undefined || args.exception_aggregation_reference !== undefined;
@@ -205,8 +205,8 @@ function applyDigitSettings(s: KeyFigureEdit, args: KeyFigureProperties): void {
     if (value === undefined) continue;
     if (s.type === 'DAT' || s.type === 'TIM') throw new Error(`${arg} does not apply to a date or time key figure.`);
     const wanted = digitSetting(value, arg);
-    const block = s.out.match(/<displayProperties>([\s\S]*?)<\/displayProperties>/)?.[1] ?? '';
-    const now = block.match(new RegExp(`<${element}>([^<]*)</${element}>`))?.[1];
+    const block = (/<displayProperties>([\s\S]*?)<\/displayProperties>/.exec(s.out))?.[1] ?? '';
+    const now = (new RegExp(`<${element}>([^<]*)</${element}>`).exec(block))?.[1];
     if (now !== wanted) {
       s.out = setDisplayProperty(s.out, element, wanted);
       s.changes.push(`${what} ${wanted ?? 'default'}`);
@@ -349,8 +349,8 @@ function applyBooleanSetting(s: CharacteristicEdit, value: boolean | undefined, 
 function applyDisplay(s: CharacteristicEdit, display: string | undefined): void {
   if (display === undefined) return;
   const code = codeOf(DISPLAY_CODES, display, 'display');
-  const block = s.out.match(/<displayProperties>([\s\S]*?)<\/displayProperties>/)?.[1] ?? '';
-  if (block.match(/<display>([^<]*)<\/display>/)?.[1] === code) return;
+  const block = (/<displayProperties>([\s\S]*?)<\/displayProperties>/.exec(s.out))?.[1] ?? '';
+  if ((/<display>([^<]*)<\/display>/.exec(block))?.[1] === code) return;
   const inner = /<display>[^<]*<\/display>/.test(block)
     ? block.replace(/<display>[^<]*<\/display>/, `<display>${code}</display>`)
     : block.replace(/(<selection>|$)/, `<display>${code}</display>$1`);
@@ -359,7 +359,7 @@ function applyDisplay(s: CharacteristicEdit, display: string | undefined): void 
 }
 
 function applyQueryFilterValues(s: CharacteristicEdit, args: CharacteristicProperties): void {
-  const filter = s.out.match(/<queryFilterValue\b[^>]*\/>/)?.[0];
+  const filter = (/<queryFilterValue\b[^>]*\/>/.exec(s.out))?.[0];
   let newFilter = filter;
   for (const [arg, attribute, table] of [
     ['filter_values_query_definition', 'forQueryDefinition', FILTER_DEFINITION_CODES],
@@ -370,11 +370,11 @@ function applyQueryFilterValues(s: CharacteristicEdit, args: CharacteristicPrope
     if (value === undefined) continue;
     if (!newFilter) throw new Error('The document has no <queryFilterValue> element.');
     const code = codeOf(table, value, arg);
-    if (newFilter.match(new RegExp(`\\s${attribute}="([^"]*)"`))?.[1] === code) continue;
-    newFilter = new RegExp(`\\s${attribute}="[^"]*"`).test(newFilter)
-      ? newFilter.replace(new RegExp(`\\s${attribute}="[^"]*"`), ` ${attribute}="${code}"`)
+    if ((new RegExp(String.raw`\s${attribute}="([^"]*)"`).exec(newFilter))?.[1] === code) continue;
+    newFilter = new RegExp(String.raw`\s${attribute}="[^"]*"`).test(newFilter)
+      ? newFilter.replace(new RegExp(String.raw`\s${attribute}="[^"]*"`), ` ${attribute}="${code}"`)
       : newFilter.replace(/\/>$/, ` ${attribute}="${code}"/>`);
-    s.changes.push(`${arg.replace(/_/g, ' ')} ${value.trim().toLowerCase()}`);
+    s.changes.push(`${arg.replaceAll('_', ' ')} ${value.trim().toLowerCase()}`);
   }
   if (filter && newFilter && newFilter !== filter) s.out = s.out.replace(filter, newFilter);
 }
@@ -411,14 +411,14 @@ export function applyXxlAttributes(xml: string, names: string[] | undefined): { 
   const duplicate = wanted.find((n, i) => wanted.indexOf(n) !== i);
   if (duplicate) throw new Error(`XXL attribute ${duplicate} is listed twice.`);
   const element = /<xxlAttribute\b(?:[^>\/]|\/(?!>))*(?:\/>|>[\s\S]*?<\/xxlAttribute>)/g;
-  const now = [...xml.matchAll(element)].map((m) => m[0].match(/\bname="([^"]+)"/)?.[1] ?? '');
+  const now = [...xml.matchAll(element)].map((m) => (/\bname="([^"]+)"/.exec(m[0]))?.[1] ?? '');
   if (now.length === wanted.length && now.every((n, i) => n === wanted[i])) return { xml, changes: [] };
   if (wanted.length > 0 && !/<masterDataProperties\b[^>]*\bwithMasterData="true"/.test(xml)) {
     throw new Error('XXL attributes need master data: pass with_master_data true in the same call.');
   }
-  const kept = new Map([...xml.matchAll(element)].map((m) => [m[0].match(/\bname="([^"]+)"/)?.[1] ?? '', m[0]]));
+  const kept = new Map([...xml.matchAll(element)].map((m) => [(/\bname="([^"]+)"/.exec(m[0]))?.[1] ?? '', m[0]]));
   const list = wanted.map((n) => kept.get(n) ?? `<xxlAttribute name="${n}"/>`).join('');
-  let out = xml.replace(element, '');
+  let out = xml.replaceAll(element, '');
   const at = out.search(/<semantics[\s/>]/);
   out = at >= 0 ? out.slice(0, at) + list + out.slice(at) : out.replace('</iobj:infoObject>', `${list}</iobj:infoObject>`);
   return { xml: out, changes: [`XXL attributes ${wanted.join(', ') || '(none)'}`] };

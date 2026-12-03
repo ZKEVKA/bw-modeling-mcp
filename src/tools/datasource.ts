@@ -33,15 +33,15 @@ function parseEntries(xml: string): ParsedEntry[] {
   while ((em = entryRegex.exec(xml)) !== null) {
     const body = em[1];
 
-    const bwObjMatch = body.match(/<bwModel:object\b([\s\S]*?)(?:\/>|>)/);
+    const bwObjMatch = /<bwModel:object\b([\s\S]*?)(?:\/>|>)/.exec(body);
     const bwAttrs = bwObjMatch?.[1] ?? '';
-    const objectName = bwAttrs.match(/\bobjectName="([^"]*)"/)?.[1] ?? '';
-    const objectType = bwAttrs.match(/\bobjectType="([^"]*)"/)?.[1] ?? '';
-    const objectSubtype = bwAttrs.match(/\bobjectSubtype="([^"]*)"/)?.[1] ?? null;
-    const objectStatus = bwAttrs.match(/\bobjectStatus="([^"]*)"/)?.[1] ?? null;
-    const displayObjectName = bwAttrs.match(/\bdisplayObjectName="([^"]*)"/)?.[1] ?? null;
+    const objectName = (/\bobjectName="([^"]*)"/.exec(bwAttrs))?.[1] ?? '';
+    const objectType = (/\bobjectType="([^"]*)"/.exec(bwAttrs))?.[1] ?? '';
+    const objectSubtype = (/\bobjectSubtype="([^"]*)"/.exec(bwAttrs))?.[1] ?? null;
+    const objectStatus = (/\bobjectStatus="([^"]*)"/.exec(bwAttrs))?.[1] ?? null;
+    const displayObjectName = (/\bdisplayObjectName="([^"]*)"/.exec(bwAttrs))?.[1] ?? null;
 
-    const title = body.match(/<atom:title[^>]*>([^<]*)<\/atom:title>/)?.[1] ?? '';
+    const title = (/<atom:title[^>]*>([^<]*)<\/atom:title>/.exec(body))?.[1] ?? '';
 
     let selfHref: string | null = null;
     let childrenHref: string | null = null;
@@ -50,8 +50,8 @@ function parseEntries(xml: string): ParsedEntry[] {
     let lm: RegExpExecArray | null;
     while ((lm = linkRegex.exec(body)) !== null) {
       const attrs = lm[1];
-      const rel = attrs.match(/\brel="([^"]*)"/)?.[1] ?? '';
-      const href = attrs.match(/\bhref="([^"]*)"/)?.[1] ?? '';
+      const rel = (/\brel="([^"]*)"/.exec(attrs))?.[1] ?? '';
+      const href = (/\bhref="([^"]*)"/.exec(attrs))?.[1] ?? '';
       if (rel === 'self') selfHref = href || null;
       else if (rel === 'http://www.sap.com/bw/modeling/relations:children') childrenHref = href || null;
     }
@@ -286,8 +286,7 @@ function adapterLines(adapter: Record<string, unknown>): string[] {
   if (Object.keys(adapter).length === 0) {
     // Seen on classic file DataSources: the definition holds only an unused converter entry,
     // and the file settings are part of the InfoPackage.
-    lines.push('(no active adapter in the DataSource definition)');
-    lines.push(
+    lines.push('(no active adapter in the DataSource definition)',
       'On a classic release the file settings of a file DataSource are kept in its InfoPackages: ' +
         'bw_read_metadata_tables with object_type="ISIP" and this DataSource name lists them.',
     );
@@ -345,7 +344,7 @@ function parseDescLabel(xml: string): string | null {
   let m: RegExpExecArray | null;
   while ((m = re.exec(xml)) !== null) {
     const attrs = m[1];
-    if (attrs.includes('textType="3"')) return attrs.match(/\blabel="([^"]*)"/)?.[1] ?? null;
+    if (attrs.includes('textType="3"')) return (/\blabel="([^"]*)"/.exec(attrs))?.[1] ?? null;
   }
   return null;
 }
@@ -366,31 +365,31 @@ function parseDatasourceKeyFields(segBody: string): Set<string> {
   const kfRe = /<keyField>([^<]*)<\/keyField>/g;
   let kfm: RegExpExecArray | null;
   while ((kfm = kfRe.exec(segBody)) !== null) {
-    const kv = kfm[1].trim().match(/^#\/\/\/0001\/(.+)$/);
+    const kv = /^#\/\/\/0001\/(.+)$/.exec(kfm[1].trim());
     if (kv) keyFields.add(kv[1]);
   }
   return keyFields;
 }
 
 function parseDatasourceField(fTag: string, fBody: string, keyFields: Set<string>): DatasourceField {
-  const fieldName = fTag.match(/\bname="([^"]*)"/)?.[1] ?? '';
+  const fieldName = (/\bname="([^"]*)"/.exec(fTag))?.[1] ?? '';
 
-  const itMatch = fBody.match(/<inlineType\b([\s\S]*?)(?:\/>|>)/);
+  const itMatch = /<inlineType\b([\s\S]*?)(?:\/>|>)/.exec(fBody);
   const itAttrs = itMatch?.[1] ?? '';
-  const fType = itAttrs.match(/\bname="([^"]*)"/)?.[1] ?? null;
-  const lengthRaw = itAttrs.match(/\blength="([^"]*)"/)?.[1];
+  const fType = (/\bname="([^"]*)"/.exec(itAttrs))?.[1] ?? null;
+  const lengthRaw = (/\blength="([^"]*)"/.exec(itAttrs))?.[1];
   const length = parseIntAttr(lengthRaw);
-  const precisionRaw = itAttrs.match(/\bprecision="([^"]*)"/)?.[1];
-  const scaleRaw = itAttrs.match(/\bscale="([^"]*)"/)?.[1];
+  const precisionRaw = (/\bprecision="([^"]*)"/.exec(itAttrs))?.[1];
+  const scaleRaw = (/\bscale="([^"]*)"/.exec(itAttrs))?.[1];
 
-  const fpMatch = fBody.match(/<fieldProperties\b([\s\S]*?)(?:\/>|>)/);
+  const fpMatch = /<fieldProperties\b([\s\S]*?)(?:\/>|>)/.exec(fBody);
   const fpAttrs = fpMatch?.[1] ?? '';
-  const transferRaw = fpAttrs.match(/\btransfer="([^"]*)"/)?.[1];
-  const selOptRaw = fpAttrs.match(/\bselectionOptions="([^"]*)"/)?.[1];
-  const posRaw = fpAttrs.match(/\bposition="([^"]*)"/)?.[1];
-  const convExit = fpAttrs.match(/\bconversionExitSource="([^"]*)"/)?.[1] || undefined;
+  const transferRaw = (/\btransfer="([^"]*)"/.exec(fpAttrs))?.[1];
+  const selOptRaw = (/\bselectionOptions="([^"]*)"/.exec(fpAttrs))?.[1];
+  const posRaw = (/\bposition="([^"]*)"/.exec(fpAttrs))?.[1];
+  const convExit = (/\bconversionExitSource="([^"]*)"/.exec(fpAttrs))?.[1] || undefined;
 
-  const ucRaw = fBody.match(/<unitCurrencyElement>([^<]*)<\/unitCurrencyElement>/)?.[1];
+  const ucRaw = (/<unitCurrencyElement>([^<]*)<\/unitCurrencyElement>/.exec(fBody))?.[1];
 
   const field: Record<string, unknown> = {
     name: fieldName,
@@ -424,28 +423,28 @@ function parseDatasourceFields(segBody: string): DatasourceField[] {
 
 /** Settings of an active extractor adapter, by adapter type. */
 function applyExtractorAdapter(adapter: Record<string, unknown>, aAttrs: string, aType: string): void {
-  const extObj = aAttrs.match(/\bexternalObject="([^"]*)"/)?.[1] || null;
+  const extObj = (/\bexternalObject="([^"]*)"/.exec(aAttrs))?.[1] || null;
 
-  adapter['adapter_name'] = aAttrs.match(/(?:^|\s)name="([^"]*)"/)?.[1] ?? null;
+  adapter['adapter_name'] = (/(?:^|\s)name="([^"]*)"/.exec(aAttrs))?.[1] ?? null;
   adapter['adapter_type'] = aType;
   if (extObj) adapter['external_object'] = extObj;
 
   if (aType === 'ExtractorODP') {
-    adapter['context_description'] = aAttrs.match(/\bcontextDescription="([^"]*)"/)?.[1] ?? null;
-    adapter['semantics'] = aAttrs.match(/\bsemantics="([^"]*)"/)?.[1] ?? null;
+    adapter['context_description'] = (/\bcontextDescription="([^"]*)"/.exec(aAttrs))?.[1] ?? null;
+    adapter['semantics'] = (/\bsemantics="([^"]*)"/.exec(aAttrs))?.[1] ?? null;
   } else if (aType === 'ExtractorHANA') {
-    adapter['hana_type'] = aAttrs.match(/\bhanaType="([^"]*)"/)?.[1] ?? null;
-    adapter['schema'] = aAttrs.match(/\bschema="([^"]*)"/)?.[1] ?? null;
-    adapter['remote_source'] = aAttrs.match(/\bremoteSource="([^"]*)"/)?.[1] ?? null;
+    adapter['hana_type'] = (/\bhanaType="([^"]*)"/.exec(aAttrs))?.[1] ?? null;
+    adapter['schema'] = (/\bschema="([^"]*)"/.exec(aAttrs))?.[1] ?? null;
+    adapter['remote_source'] = (/\bremoteSource="([^"]*)"/.exec(aAttrs))?.[1] ?? null;
   } else if (aType.startsWith('ExtractorFile')) {
-    const ignoreLines = aAttrs.match(/\bignoreLines="([^"]*)"/)?.[1] || null;
+    const ignoreLines = (/\bignoreLines="([^"]*)"/.exec(aAttrs))?.[1] || null;
     if (ignoreLines !== null) adapter['ignore_lines'] = ignoreLines;
   }
 }
 
 function applyConverterAdapter(adapter: Record<string, unknown>, aAttrs: string): void {
-  const dataSep = aAttrs.match(/\bdataSeparator="([^"]*)"/)?.[1] ?? null;
-  const escChar = aAttrs.match(/\bescapeCharacter="([^"]*)"/)?.[1] ?? null;
+  const dataSep = (/\bdataSeparator="([^"]*)"/.exec(aAttrs))?.[1] ?? null;
+  const escChar = (/\bescapeCharacter="([^"]*)"/.exec(aAttrs))?.[1] ?? null;
   if (dataSep !== null) adapter['data_separator'] = dataSep;
   if (escChar !== null) adapter['escape_character'] = escChar;
 }
@@ -458,7 +457,7 @@ function parseActiveAdapters(body: string): Record<string, unknown> {
     const aAttrs = adm[1];
     if (!aAttrs.includes('currentlyUsed="true"')) continue;
 
-    const rawAType = aAttrs.match(/\bxsi:type="([^"]*)"/)?.[1] ?? '';
+    const rawAType = (/\bxsi:type="([^"]*)"/.exec(aAttrs))?.[1] ?? '';
     const aType = rawAType.replace(/^rsds:/, '');
 
     if (aType === 'ConverterCSVFL') applyConverterAdapter(adapter, aAttrs);
@@ -479,16 +478,16 @@ export async function bwGetDatasource(
   if (format === 'raw') return body;
 
   // Root element attributes
-  const rootMatch = body.match(/<rsds:dataSource\b([\s\S]*?)>/);
+  const rootMatch = /<rsds:dataSource\b([\s\S]*?)>/.exec(body);
   const rootAttrs = rootMatch?.[1] ?? '';
-  const name = rootAttrs.match(/(?:^|\s)name="([^"]*)"/)?.[1] ?? null;
-  const sourceSystemAttr = rootAttrs.match(/\bsourceSystemName="([^"]*)"/)?.[1] ?? null;
-  const type = rootAttrs.match(/(?<![a-zA-Z:])type="([^"]*)"/)?.[1] ?? null;
-  const applicationComponent = rootAttrs.match(/\bapplicationComponent="([^"]*)"/)?.[1] ?? null;
-  const directAccess = rootAttrs.match(/\bdirectAccess="([^"]*)"/)?.[1] ?? null;
+  const name = (/(?:^|\s)name="([^"]*)"/.exec(rootAttrs))?.[1] ?? null;
+  const sourceSystemAttr = (/\bsourceSystemName="([^"]*)"/.exec(rootAttrs))?.[1] ?? null;
+  const type = (/(?<![a-zA-Z:])type="([^"]*)"/.exec(rootAttrs))?.[1] ?? null;
+  const applicationComponent = (/\bapplicationComponent="([^"]*)"/.exec(rootAttrs))?.[1] ?? null;
+  const directAccess = (/\bdirectAccess="([^"]*)"/.exec(rootAttrs))?.[1] ?? null;
 
   // delta from <deltaProperties>
-  const delta = body.match(/<deltaProperties\b[\s\S]*?\bdelta="([^"]*)"/)?.[1] ?? null;
+  const delta = (/<deltaProperties\b[\s\S]*?\bdelta="([^"]*)"/.exec(body))?.[1] ?? null;
 
   // DataSource-level description (header section, before first <segment>)
   const segStart = body.indexOf('<segment');
@@ -499,18 +498,18 @@ export async function bwGetDatasource(
   const status = (headers['object_status'] as string | undefined) ?? null;
 
   // tlogoProperties
-  const tlogoMatch = body.match(/<tlogoProperties\b([\s\S]*?)>/);
+  const tlogoMatch = /<tlogoProperties\b([\s\S]*?)>/.exec(body);
   const tlogoAttrs = tlogoMatch?.[1] ?? '';
-  const changedAt = tlogoAttrs.match(/\badtcore:changedAt="([^"]*)"/)?.[1] ?? null;
-  const changedBy = tlogoAttrs.match(/\badtcore:changedBy="([^"]*)"/)?.[1] ?? null;
-  const createdAt = tlogoAttrs.match(/\badtcore:createdAt="([^"]*)"/)?.[1] ?? null;
-  const createdBy = tlogoAttrs.match(/\badtcore:createdBy="([^"]*)"/)?.[1] ?? null;
+  const changedAt = (/\badtcore:changedAt="([^"]*)"/.exec(tlogoAttrs))?.[1] ?? null;
+  const changedBy = (/\badtcore:changedBy="([^"]*)"/.exec(tlogoAttrs))?.[1] ?? null;
+  const createdAt = (/\badtcore:createdAt="([^"]*)"/.exec(tlogoAttrs))?.[1] ?? null;
+  const createdBy = (/\badtcore:createdBy="([^"]*)"/.exec(tlogoAttrs))?.[1] ?? null;
 
   // Package from <adtcore:packageRef adtcore:name="...">
-  const pkg = body.match(/<adtcore:packageRef\b[\s\S]*?\badtcore:name="([^"]*)"/)?.[1] ?? null;
+  const pkg = (/<adtcore:packageRef\b[\s\S]*?\badtcore:name="([^"]*)"/.exec(body))?.[1] ?? null;
 
   // Segment ID="0001" — key fields and field list
-  const segMatch = body.match(/<segment\b[^>]*ID="0001"[^>]*>([\s\S]*?)<\/segment>/);
+  const segMatch = /<segment\b[^>]*ID="0001"[^>]*>([\s\S]*?)<\/segment>/.exec(body);
   const segBody = segMatch?.[1] ?? '';
 
   const fields = parseDatasourceFields(segBody);
@@ -564,7 +563,7 @@ function parseSourceSystemDescription(body: string): string | null {
   while ((dm = descRegex.exec(body)) !== null) {
     const dAttrs = dm[1];
     if (dAttrs.includes('textType="3"')) {
-      return dAttrs.match(/\blabel="([^"]*)"/)?.[1] ?? null;
+      return (/\blabel="([^"]*)"/.exec(dAttrs))?.[1] ?? null;
     }
   }
   return null;
@@ -575,39 +574,39 @@ export async function bwGetSourceSystem(client: BwClient, sourceSystem: string):
   const { body, headers } = await client.get(url, LSYS_ACCEPT);
 
   // Root element opening tag attributes (up to first closing >)
-  const rootMatch = body.match(/<lsys:sourceSystem\b([\s\S]*?)>/);
+  const rootMatch = /<lsys:sourceSystem\b([\s\S]*?)>/.exec(body);
   const rootAttrs = rootMatch?.[1] ?? '';
 
-  const name = rootAttrs.match(/(?:^|\s)name="([^"]*)"/)?.[1] ?? null;
-  const rawXsiType = rootAttrs.match(/\bxsi:type="([^"]*)"/)?.[1] ?? '';
+  const name = (/(?:^|\s)name="([^"]*)"/.exec(rootAttrs))?.[1] ?? null;
+  const rawXsiType = (/\bxsi:type="([^"]*)"/.exec(rootAttrs))?.[1] ?? '';
   const xsiType = rawXsiType.replace(/^lsys:/, '');
   // Use negative lookbehind to avoid matching xsi:type or adtcore:type
-  const type = rootAttrs.match(/(?<![a-zA-Z:])type="([^"]*)"/)?.[1] ?? null;
+  const type = (/(?<![a-zA-Z:])type="([^"]*)"/.exec(rootAttrs))?.[1] ?? null;
 
   // ODP-specific root attributes
-  const context = rootAttrs.match(/\bcontext="([^"]*)"/)?.[1] ?? null;
-  const destination = rootAttrs.match(/\bdestination="([^"]*)"/)?.[1] ?? null;
-  const destinationValid = rootAttrs.match(/\bdestinationValid="([^"]*)"/)?.[1] ?? null;
-  const treeRemote = rootAttrs.match(/\btreeRemote="([^"]*)"/)?.[1] ?? null;
-  const treeReplicatable = rootAttrs.match(/\btreeReplicatable="([^"]*)"/)?.[1] ?? null;
+  const context = (/\bcontext="([^"]*)"/.exec(rootAttrs))?.[1] ?? null;
+  const destination = (/\bdestination="([^"]*)"/.exec(rootAttrs))?.[1] ?? null;
+  const destinationValid = (/\bdestinationValid="([^"]*)"/.exec(rootAttrs))?.[1] ?? null;
+  const treeRemote = (/\btreeRemote="([^"]*)"/.exec(rootAttrs))?.[1] ?? null;
+  const treeReplicatable = (/\btreeReplicatable="([^"]*)"/.exec(rootAttrs))?.[1] ?? null;
 
   // HANA-specific root attributes
-  const hanaType = rootAttrs.match(/\bhanaType="([^"]*)"/)?.[1] ?? null;
-  const remoteSource = rootAttrs.match(/\bremoteSource="([^"]*)"/)?.[1] ?? null;
-  const database = rootAttrs.match(/\bdatabase="([^"]*)"/)?.[1] ?? null;
-  const schema = rootAttrs.match(/\bschema="([^"]*)"/)?.[1] ?? null;
-  const sdiAdapter = rootAttrs.match(/\bsdiAdapter="([^"]*)"/)?.[1] ?? null;
+  const hanaType = (/\bhanaType="([^"]*)"/.exec(rootAttrs))?.[1] ?? null;
+  const remoteSource = (/\bremoteSource="([^"]*)"/.exec(rootAttrs))?.[1] ?? null;
+  const database = (/\bdatabase="([^"]*)"/.exec(rootAttrs))?.[1] ?? null;
+  const schema = (/\bschema="([^"]*)"/.exec(rootAttrs))?.[1] ?? null;
+  const sdiAdapter = (/\bsdiAdapter="([^"]*)"/.exec(rootAttrs))?.[1] ?? null;
 
   const description = parseSourceSystemDescription(body);
 
   // tlogoProperties attributes
-  const tlogoMatch = body.match(/<tlogoProperties\b([\s\S]*?)>/);
+  const tlogoMatch = /<tlogoProperties\b([\s\S]*?)>/.exec(body);
   const tlogoAttrs = tlogoMatch?.[1] ?? '';
-  const changedAt = tlogoAttrs.match(/\badtcore:changedAt="([^"]*)"/)?.[1] ?? null;
-  const changedBy = tlogoAttrs.match(/\badtcore:changedBy="([^"]*)"/)?.[1] ?? null;
+  const changedAt = (/\badtcore:changedAt="([^"]*)"/.exec(tlogoAttrs))?.[1] ?? null;
+  const changedBy = (/\badtcore:changedBy="([^"]*)"/.exec(tlogoAttrs))?.[1] ?? null;
 
   // <objectStatus> text content
-  const objectStatus = body.match(/<objectStatus>([^<]*)<\/objectStatus>/)?.[1] ?? null;
+  const objectStatus = (/<objectStatus>([^<]*)<\/objectStatus>/.exec(body))?.[1] ?? null;
 
   // Response header (axios lowercases header names)
   const status = (headers['object_status'] as string | undefined) ?? null;
@@ -669,7 +668,7 @@ function parseValueHelp(body: string): RemoteEntity[] {
   let rm: RegExpExecArray | null;
   while ((rm = rowRe.exec(body)) !== null) {
     const rowBody = rm[1];
-    const technicalName = rowBody.match(/<technicalName>([^<]*)<\/technicalName>/)?.[1] ?? '';
+    const technicalName = (/<technicalName>([^<]*)<\/technicalName>/.exec(rowBody))?.[1] ?? '';
 
     let entityType: string | null = null;
     let pathSuffix: string | null = null;
@@ -677,8 +676,8 @@ function parseValueHelp(body: string): RemoteEntity[] {
     let am: RegExpExecArray | null;
     while ((am = attrRe.exec(rowBody)) !== null) {
       const aAttrs = am[1];
-      const aName = aAttrs.match(/\bname="([^"]*)"/)?.[1] ?? '';
-      const aValue = aAttrs.match(/\bvalue="([^"]*)"/)?.[1] ?? '';
+      const aName = (/\bname="([^"]*)"/.exec(aAttrs))?.[1] ?? '';
+      const aValue = (/\bvalue="([^"]*)"/.exec(aAttrs))?.[1] ?? '';
       if (aName === 'ENTITY_TYPE') entityType = aValue;
       else if (aName === 'PATH_SUFFIX') pathSuffix = aValue;
     }
@@ -695,14 +694,14 @@ function parseValueHelp(body: string): RemoteEntity[] {
  * front does not shift the result.
  */
 function parseClassicValueHelp(body: string): RemoteEntity[] {
-  const catalog = body.match(/<valueHelpCatalog>([\s\S]*?)<\/valueHelpCatalog>/)?.[1] ?? '';
+  const catalog = (/<valueHelpCatalog>([\s\S]*?)<\/valueHelpCatalog>/.exec(body))?.[1] ?? '';
   const columns = [...catalog.matchAll(/<columnname>([^<]*)<\/columnname>/g)].map((m) => m[1].trim());
   const idxEntity = columns.indexOf('ENTITY');
   const idxType = columns.indexOf('ENTITY_TYPE');
   const idxPath = columns.indexOf('PATH_SUFFIX');
 
   const entities: RemoteEntity[] = [];
-  const values = body.match(/<valueHelpValues>([\s\S]*?)<\/valueHelpValues>/)?.[1] ?? '';
+  const values = (/<valueHelpValues>([\s\S]*?)<\/valueHelpValues>/.exec(body))?.[1] ?? '';
   for (const rm of values.matchAll(/<row>([\s\S]*?)<\/row>/g)) {
     const cells = [...rm[1].matchAll(/<value\s*\/>|<value>([\s\S]*?)<\/value>/g)]
       .map((m) => decodeXmlEntities(m[1] ?? ''));
@@ -746,14 +745,14 @@ export async function bwListRemoteEntities(
   const { body } = await client.rawGet(url, { Accept: valuehelpAccept() });
 
   // Root <vh:valueHelp size="..." resultComplete="..."> — surface truncation info.
-  const rootAttrs = body.match(/<vh:valueHelp\b([^>]*)>/)?.[1] ?? '';
-  const sizeRaw = rootAttrs.match(/\bsize="([^"]*)"/)?.[1];
-  const resultComplete = rootAttrs.match(/\bresultComplete="([^"]*)"/)?.[1] === 'true';
+  const rootAttrs = (/<vh:valueHelp\b([^>]*)>/.exec(body))?.[1] ?? '';
+  const sizeRaw = (/\bsize="([^"]*)"/.exec(rootAttrs))?.[1];
+  const resultComplete = (/\bresultComplete="([^"]*)"/.exec(rootAttrs))?.[1] === 'true';
 
   const entities: RemoteEntity[] = classic ? parseClassicValueHelp(body) : parseValueHelp(body);
   const size = sizeRaw !== undefined
     ? parseInt(sizeRaw, 10)
-    : parseInt(body.match(/\bvalueHelpLines="\s*(\d+)/)?.[1] ?? '', 10) || null;
+    : parseInt((/\bvalueHelpLines="\s*(\d+)/.exec(body))?.[1] ?? '', 10) || null;
 
   return JSON.stringify({
     source_system: ssUpper,
@@ -811,7 +810,7 @@ export async function bwCreateDatasource(
     'Accept': RSDS_ACCEPT,
     'x-csrf-token': csrf,
   });
-  const lockHandle = lockResponse.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1] ?? '';
+  const lockHandle = (/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(lockResponse.body))?.[1] ?? '';
   if (!lockHandle) {
     throw new Error(`No <LOCK_HANDLE> in CREA lock response:\n${lockResponse.body}`);
   }
@@ -883,7 +882,7 @@ export async function bwPreviewDatasource(
   const structureUrl = `/sap/bw/modeling/rsds/${bwSeg(datasourceName)}/${sourceSystem.toUpperCase()}/m`;
   const { body: structureBody } = await client.get(structureUrl, RSDS_ACCEPT);
 
-  const segMatch = structureBody.match(/<segment\b[^>]*ID="0001"[^>]*>([\s\S]*?)<\/segment>/);
+  const segMatch = /<segment\b[^>]*ID="0001"[^>]*>([\s\S]*?)<\/segment>/.exec(structureBody);
   const segBody = segMatch?.[1] ?? '';
 
   const fieldEntries: Array<{ name: string; position: number }> = [];
@@ -892,12 +891,12 @@ export async function bwPreviewDatasource(
   while ((fm = fieldRe.exec(segBody)) !== null) {
     const fTag = fm[1];
     const fBody = fm[2];
-    const fieldName = fTag.match(/\bname="([^"]*)"/)?.[1] ?? '';
-    const fpMatch = fBody.match(/<fieldProperties\b([\s\S]*?)(?:\/>|>)/);
+    const fieldName = (/\bname="([^"]*)"/.exec(fTag))?.[1] ?? '';
+    const fpMatch = /<fieldProperties\b([\s\S]*?)(?:\/>|>)/.exec(fBody);
     const fpAttrs = fpMatch?.[1] ?? '';
-    const transferRaw = fpAttrs.match(/\btransfer="([^"]*)"/)?.[1];
+    const transferRaw = (/\btransfer="([^"]*)"/.exec(fpAttrs))?.[1];
     if (transferRaw === 'false') continue;
-    const posRaw = fpAttrs.match(/\bposition="([^"]*)"/)?.[1];
+    const posRaw = (/\bposition="([^"]*)"/.exec(fpAttrs))?.[1];
     const position = posRaw !== undefined ? parseInt(posRaw, 10) : 0;
     fieldEntries.push({ name: fieldName, position });
   }
@@ -911,7 +910,7 @@ export async function bwPreviewDatasource(
     'X-sap-adt-profiling': 'server-time',
   });
 
-  const contentMatch = previewBody.match(/<simpleParams\b[^>]*\bcontent="([^"]*)"/);
+  const contentMatch = /<simpleParams\b[^>]*\bcontent="([^"]*)"/.exec(previewBody);
   const content = contentMatch?.[1] ?? '';
   const decoded = Buffer.from(content, 'base64').toString('utf-8');
   // An empty content is the system saying "nothing to show" — a file DataSource whose file is
@@ -997,7 +996,7 @@ export async function bwChangeDatasourceDelta(
   // 1. Read current full body (this exact XML is PUT back with one attribute changed).
   const { body: current } = await client.rawGet(mUrl, { Accept: RSDS_ACCEPT });
 
-  const dpMatch = current.match(/<deltaProperties\b[^>]*\bdelta="([^"]*)"[^>]*>/);
+  const dpMatch = /<deltaProperties\b[^>]*\bdelta="([^"]*)"[^>]*>/.exec(current);
   if (!dpMatch) {
     return JSON.stringify({
       success: false,
@@ -1007,7 +1006,7 @@ export async function bwChangeDatasourceDelta(
   const currentDelta = dpMatch[1];
 
   // Validate against the admissible delta values enumerated in the adapter block.
-  const admBlock = current.match(/<admissibleAttributes>([\s\S]*?)<\/admissibleAttributes>/)?.[1] ?? '';
+  const admBlock = (/<admissibleAttributes>([\s\S]*?)<\/admissibleAttributes>/.exec(current))?.[1] ?? '';
   const allowed: string[] = [];
   const deltaRe = /<delta>([^<]*)<\/delta>/g;
   let dm: RegExpExecArray | null;
@@ -1033,7 +1032,7 @@ export async function bwChangeDatasourceDelta(
   const unlockUrl = `/sap/bw/modeling/rsds/${bwSeg(dsLower)}/${ssUpper}?action=unlock`;
   const csrf = await client.getCsrfToken();
   const lockRes = await client.rawPost(lockUrl, '', { Accept: RSDS_ACCEPT, 'x-csrf-token': csrf, ...lockSessionHeader() });
-  const lockHandle = lockRes.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1] ?? '';
+  const lockHandle = (/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(lockRes.body))?.[1] ?? '';
   if (!lockHandle) {
     return JSON.stringify({
       success: false,
@@ -1059,7 +1058,7 @@ export async function bwChangeDatasourceDelta(
     });
 
     const hasError = putRes.body.includes('messageType="Error"');
-    const title = putRes.body.match(/<atom:title>([^<]*)<\/atom:title>/)?.[1] ?? '';
+    const title = (/<atom:title>([^<]*)<\/atom:title>/.exec(putRes.body))?.[1] ?? '';
 
     const result: Record<string, unknown> = {
       success: !hasError,
@@ -1111,7 +1110,7 @@ function applyFieldTransfer(
 ): string {
   const nameEsc = escapeRegExp(f.name);
   const fpRe = new RegExp(
-    `<field name="${nameEsc}"[^>]*>[\\s\\S]*?<fieldProperties\\b([^>]*)\\/>`
+    String.raw`<field name="${nameEsc}"[^>]*>[\s\S]*?<fieldProperties\b([^>]*)\/>`
   );
   const fpMatch = modified.match(fpRe);
   if (!fpMatch) {
@@ -1127,7 +1126,7 @@ function applyFieldTransfer(
   }
   // Replace transfer only within this field's fieldProperties element.
   const replaceRe = new RegExp(
-    `(<field name="${nameEsc}"[^>]*>[\\s\\S]*?<fieldProperties\\b[^>]*\\btransfer=")[^"]*(")`
+    String.raw`(<field name="${nameEsc}"[^>]*>[\s\S]*?<fieldProperties\b[^>]*\btransfer=")[^"]*(")`
   );
   const updated = modified.replace(replaceRe, `$1${f.transfer ? 'true' : 'false'}$2`);
   changed.push({ name: f.name, transfer: f.transfer, previous });
@@ -1154,7 +1153,7 @@ function datasourceFieldsResult(
   segmentChange: SegmentChange | undefined
 ): string {
   const hasError = putBody.includes('messageType="Error"');
-  const title = putBody.match(/<atom:title>([^<]*)<\/atom:title>/)?.[1] ?? '';
+  const title = (/<atom:title>([^<]*)<\/atom:title>/.exec(putBody))?.[1] ?? '';
 
   const result: Record<string, unknown> = {
     success: !hasError,
@@ -1208,7 +1207,7 @@ export async function bwSetDatasourceFields(
   // is round-tripped back with just this one attribute value changed.
   let segmentChange: SegmentChange | undefined;
   if (args.languageField !== undefined) {
-    const prev = modified.match(/<segment\b[^>]*\blanguageField="([^"]*)"/)?.[1];
+    const prev = (/<segment\b[^>]*\blanguageField="([^"]*)"/.exec(modified))?.[1];
     if (prev === undefined) {
       skipped.push({ name: 'languageField', reason: 'no languageField attribute on segment' });
     } else {
@@ -1235,7 +1234,7 @@ export async function bwSetDatasourceFields(
   const unlockUrl = `/sap/bw/modeling/rsds/${bwSeg(dsLower)}/${ssUpper}?action=unlock`;
   const csrf = await client.getCsrfToken();
   const lockRes = await client.rawPost(lockUrl, '', { Accept: RSDS_ACCEPT, 'x-csrf-token': csrf, ...lockSessionHeader() });
-  const lockHandle = lockRes.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1] ?? '';
+  const lockHandle = (/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(lockRes.body))?.[1] ?? '';
   if (!lockHandle) {
     return JSON.stringify({
       success: false,

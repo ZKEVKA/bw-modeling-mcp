@@ -16,17 +16,17 @@ export type Row = Record<string, string>;
 
 /** Single quotes are the only character that could break out of the literal. */
 export function sqlLiteral(value: string): string {
-  return value.replace(/'/g, "''");
+  return value.replaceAll('\'', "''");
 }
 
 function decodeEntities(value: string): string {
   return value
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_, d) => String.fromCharCode(Number(d)))
-    .replace(/&amp;/g, '&');
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&apos;', "'")
+    .replaceAll(/&#(\d+);/g, (_, d) => String.fromCharCode(Number(d)))
+    .replaceAll('&amp;', '&');
 }
 
 /**
@@ -39,7 +39,7 @@ export function parseDataPreview(xml: string): Row[] {
   const blockRe = /<dataPreview:columns>([\s\S]*?)<\/dataPreview:columns>/g;
   let block: RegExpExecArray | null;
   while ((block = blockRe.exec(xml)) !== null) {
-    const name = block[1].match(/dataPreview:name="([^"]+)"/)?.[1];
+    const name = (/dataPreview:name="([^"]+)"/.exec(block[1]))?.[1];
     if (!name) continue;
     const values: string[] = [];
     const cellRe = /<dataPreview:data\s*\/>|<dataPreview:data>([\s\S]*?)<\/dataPreview:data>/g;
@@ -147,7 +147,7 @@ export const SAP_LANGUAGE: Record<string, string> = { DE: 'D', EN: 'E', FR: 'F',
 
 /** Tables store `/NAMESPACE/FIELD`; the REST API and the frontend render `$NAMESPACE$FIELD`. */
 export function toDisplayName(field: string): string {
-  const m = field.match(/^\/([^/]+)\/(.+)$/);
+  const m = /^\/([^/]+)\/(.+)$/.exec(field);
   return m ? `$${m[1]}$${m[2]}` : field;
 }
 
@@ -166,7 +166,7 @@ export function formatStamp(date: string | undefined, time?: string): string {
 /** Seconds between two RSBKREQUEST timestamps, which carry fractions after the dot. */
 export function durationSeconds(start: string | undefined, finish: string | undefined): string {
   const toSec = (v: string | undefined): number | undefined => {
-    const m = (v ?? '').trim().match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:\.(\d+))?$/);
+    const m = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:\.(\d+))?$/.exec((v ?? '').trim());
     if (!m) return undefined;
     const ms = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
     return ms / 1000 + (m[7] ? Number(`0.${m[7]}`) : 0);

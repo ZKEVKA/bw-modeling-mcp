@@ -75,7 +75,7 @@ export function parseSysProps(xml: string): Record<string, string> {
 export function parseDiscoveryCollections(xml: string): Map<string, string | undefined> {
   const collections = new Map<string, string | undefined>();
   for (const segment of xml.split(/(?=<app:collection\s)/)) {
-    const href = segment.match(/^<app:collection\b[^>]*?\shref="([^"]+)"/)?.[1];
+    const href = (/^<app:collection\b[^>]*?\shref="([^"]+)"/.exec(segment))?.[1];
     if (!href) continue;
     const key = href.split('/').pop()?.toLowerCase();
     if (!key) continue;
@@ -509,7 +509,7 @@ export function unavailabilityOf(
   toolName: string,
   profile: PlatformProfile | undefined,
 ): Unavailability | undefined {
-  if (!profile || !profile.filterEnabled) return undefined;
+  if (!profile?.filterEnabled) return undefined;
 
   const route = CLASSIC_SUBSTITUTE[toolName]?.call;
 

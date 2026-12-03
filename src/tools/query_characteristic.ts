@@ -106,7 +106,7 @@ function descriptionEl(current: string | undefined, text: string, language?: str
   if (!language) return `<Qry:description default="false"${shortAttr} value="${v}"/>`;
   const others = [...(current?.matchAll(/<Qry:languageToText\b[^>]*\/>/g) ?? [])]
     .map((m) => m[0])
-    .filter((el) => el.match(/\bkey="([^"]*)"/)?.[1]?.toUpperCase() !== language)
+    .filter((el) => (/\bkey="([^"]*)"/.exec(el))?.[1]?.toUpperCase() !== language)
     .join('');
   return `<Qry:description default="false"${shortAttr} value="${v}"><Qry:languageToText key="${language}" value="${v}"/>${others}</Qry:description>`;
 }
@@ -189,11 +189,11 @@ function findDimensions(doc: string, axis?: string, iobj?: string): DimensionBlo
   const containers = axis ? [axis] : ['rows', 'columns', 'free'];
   const found: DimensionBlock[] = [];
   for (const container of containers) {
-    const re = new RegExp(`<Qry:${container}\\b[^>]*xsi:type="Qry:Dimension"[^>]*>[\\s\\S]*?</Qry:${container}>`, 'g');
+    const re = new RegExp(String.raw`<Qry:${container}\b[^>]*xsi:type="Qry:Dimension"[^>]*>[\s\S]*?</Qry:${container}>`, 'g');
     let m: RegExpExecArray | null;
     while ((m = re.exec(body)) !== null) {
       const openTag = m[0].slice(0, m[0].indexOf('>') + 1);
-      const name = openTag.match(/\binfoObjectName="([^"]*)"/)?.[1];
+      const name = (/\binfoObjectName="([^"]*)"/.exec(openTag))?.[1];
       if (!name) continue;
       if (iobj && name.toUpperCase() !== iobj) continue;
       found.push({
@@ -221,7 +221,7 @@ function hierarchyRange(element: string): { start: number; end: number } | null 
  */
 function replaceDirectChild(element: string, tag: string, replacement: string, what: string): string {
   const hier = hierarchyRange(element);
-  const re = new RegExp(`<Qry:${escapeRegex(tag)}\\b[^>]*?(\\/>|>[\\s\\S]*?<\\/Qry:${escapeRegex(tag)}>)`, 'g');
+  const re = new RegExp(String.raw`<Qry:${escapeRegex(tag)}\b[^>]*?(\/>|>[\s\S]*?<\/Qry:${escapeRegex(tag)}>)`, 'g');
   let m: RegExpExecArray | null;
   while ((m = re.exec(element)) !== null) {
     if (hier && m.index >= hier.start && m.index < hier.end) continue;
@@ -233,7 +233,7 @@ function replaceDirectChild(element: string, tag: string, replacement: string, w
 /** The first direct child with this tag outside the hierarchy block, or undefined. */
 function findDirectChild(element: string, tag: string): string | undefined {
   const hier = hierarchyRange(element);
-  const re = new RegExp(`<Qry:${escapeRegex(tag)}\\b[^>]*?(\\/>|>[\\s\\S]*?<\\/Qry:${escapeRegex(tag)}>)`, 'g');
+  const re = new RegExp(String.raw`<Qry:${escapeRegex(tag)}\b[^>]*?(\/>|>[\s\S]*?<\/Qry:${escapeRegex(tag)}>)`, 'g');
   let m: RegExpExecArray | null;
   while ((m = re.exec(element)) !== null) {
     if (hier && m.index >= hier.start && m.index < hier.end) continue;
@@ -244,7 +244,7 @@ function findDirectChild(element: string, tag: string): string | undefined {
 
 /** Replace a child of the hierarchy block, appending it when the block does not carry one yet. */
 function setHierarchyChild(hier: string, tag: string, replacement: string): string {
-  const re = new RegExp(`<Qry:${escapeRegex(tag)}\\b[^>]*?(\\/>|>[\\s\\S]*?<\\/Qry:${escapeRegex(tag)}>)`);
+  const re = new RegExp(String.raw`<Qry:${escapeRegex(tag)}\b[^>]*?(\/>|>[\s\S]*?<\/Qry:${escapeRegex(tag)}>)`);
   const m = re.exec(hier);
   if (m) return hier.slice(0, m.index) + replacement + hier.slice(m.index + m[0].length);
   const closeIdx = hier.lastIndexOf('</Qry:hierarchy>');
@@ -257,7 +257,7 @@ function setOpenTagAttr(element: string, attr: string, value: string): string {
   if (openEnd < 0) throw new Error('Malformed element — no opening tag.');
   const openTag = element.slice(0, openEnd + 1);
   const selfClosing = openTag.endsWith('/>');
-  const re = new RegExp(`\\s${escapeRegex(attr)}="[^"]*"`);
+  const re = new RegExp(String.raw`\s${escapeRegex(attr)}="[^"]*"`);
   let newTag: string;
   if (re.test(openTag)) {
     newTag = openTag.replace(re, ` ${attr}="${value}"`);

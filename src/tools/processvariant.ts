@@ -44,8 +44,7 @@ function renderText(pv: ProcessVariant, processType: string, variantName: string
   lines.push(`Description:     ${pv.sVariantDescription || '(none)'}`);
   lines.push(`Active:          ${pv.bActive ?? false}`);
 
-  lines.push('');
-  lines.push('── Detail ──');
+  lines.push('', '── Detail ──');
   const detail = pv.oDetail;
   const detailEmpty =
     detail === undefined ||
@@ -63,8 +62,7 @@ function renderText(pv: ProcessVariant, processType: string, variantName: string
 
   const sockets = pv.aSocket ?? [];
   if (sockets.length > 0) {
-    lines.push('');
-    lines.push('── Sockets ──');
+    lines.push('', '── Sockets ──');
     for (const s of sockets) {
       lines.push(`  [${s.sSubStatus ?? ''}] ${s.sStatus ?? ''} — ${s.sDescription ?? ''}`);
     }
@@ -72,8 +70,7 @@ function renderText(pv: ProcessVariant, processType: string, variantName: string
 
   const options = (pv.aExecutionOption ?? []).filter((o) => o.name && o.name.length > 0);
   if (options.length > 0) {
-    lines.push('');
-    lines.push('── Execution Options ──');
+    lines.push('', '── Execution Options ──');
     for (const o of options) {
       lines.push(`  [${o.name}] ${o.description ?? ''}`);
     }

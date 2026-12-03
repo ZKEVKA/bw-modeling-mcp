@@ -120,7 +120,7 @@ const NAMED_CHARS: Record<number, string> = {
 export function decodeHexChar(raw: string | undefined): { char: string; raw: string } | undefined {
   const hex = (raw ?? '').trim();
   if (!hex || /^0+$/.test(hex) || !/^(?:[0-9A-Fa-f]{2}){1,2}$/.test(hex)) return undefined;
-  const code = parseInt(hex, 16);
+  const code = Number.parseInt(hex, 16);
   return { char: NAMED_CHARS[code] ?? String.fromCharCode(code), raw: hex.toUpperCase() };
 }
 
@@ -427,8 +427,7 @@ async function listByDataSource(client: BwClient, dataSource: string): Promise<s
     const text = texts.get(id);
     out.push(`  ${id}  ${head.LOGSYS.padEnd(12)} [${kinds}]${text ? `  ${text.trim()}` : ''}`);
   }
-  out.push('');
-  out.push('Read one of them with object_type="ISIP" and its id. [A] is active, [D] delivered content.');
+  out.push('', 'Read one of them with object_type="ISIP" and its id. [A] is active, [D] delivered content.');
   return out.join('\n');
 }
 
@@ -450,8 +449,7 @@ async function loadHistory(client: BwClient, id: string, limit = 10): Promise<st
 
   const out: string[] = [''];
   if (requests.length === 0) {
-    out.push('── Load History ──');
-    out.push('  no requests (never run, or the history has been deleted)');
+    out.push('── Load History ──', '  no requests (never run, or the history has been deleted)');
     return out;
   }
 
@@ -611,8 +609,7 @@ function headLines(head: Row, versions: Row[], description: string): string[] {
   const version = head.OBJVERS;
   const out: string[] = [];
   out.push(`InfoPackage: ${head.LOGDPID}`);
-  out.push('Source: metadata tables (read-only — no release publishes a REST resource for the');
-  out.push('        InfoPackage, and BW/4HANA does not have the object type at all)');
+  out.push('Source: metadata tables (read-only — no release publishes a REST resource for the', '        InfoPackage, and BW/4HANA does not have the object type at all)');
   if (description) out.push(`Description:   ${description.trim()}`);
   out.push(`DataSource:    ${head.OLTPSOURCE || '(none)'}`);
   out.push(`Source system: ${head.LOGSYS || '(none)'}`);
@@ -624,15 +621,13 @@ function headLines(head: Row, versions: Row[], description: string): string[] {
   out.push(`Last changed:  ${formatStamp(head.TIMESTAMP) || '(unknown)'} by ${head.UNAME || '(unknown)'}`);
   if (head.ISMASTERIPAK === 'X') out.push('Role:          master InfoPackage (other InfoPackages run under it)');
   if (head.MASTERIPAK?.trim()) out.push(`Master:        ${head.MASTERIPAK.trim()}`);
-  out.push('Update mode:   not readable here — the definition holds it outside the relational tables;');
-  out.push('               the mode each run used is in the load history below');
+  out.push('Update mode:   not readable here — the definition holds it outside the relational tables;', '               the mode each run used is in the load history below');
   return out;
 }
 
 function settingsSection(settings: { rows: Row[]; reduced: boolean }): string[] {
   const out: string[] = [];
-  out.push('');
-  out.push('── Settings ──');
+  out.push('', '── Settings ──');
   const settingLines = renderSettings(settings.rows);
   if (settingLines.length === 0) out.push('  (none set)');
   out.push(...settingLines);
@@ -676,8 +671,7 @@ function routinesSection(routines: RoutineSource[], sorted: Row[]): string[] {
 function deletionSection(deletion: Row[]): string[] {
   if (deletion.length === 0) return [];
   const out: string[] = [];
-  out.push('');
-  out.push('── Delete previous requests in the data target ──');
+  out.push('', '── Delete previous requests in the data target ──');
   const flags = ['ALWAYS', 'SELE', 'DEL_ROUTINE', 'DEL_IS', 'DEL_OLTPSOURCE', 'DEL_QS', 'DEL_DATE', 'DEL_LAST', 'TOTAL', 'PARTDEL'];
   for (const d of deletion) {
     const set = flags.filter((f) => !isInitial(d[f])).map((f) => `${f}=${d[f].trim()}`);
@@ -690,22 +684,18 @@ function deletionSection(deletion: Row[]): string[] {
 function accessSection(access: Row[]): string[] {
   if (access.length === 0) return [];
   const out: string[] = [];
-  out.push('');
-  out.push('── Access methods (RSLDPACCESS) ──');
+  out.push('', '── Access methods (RSLDPACCESS) ──');
   const used = access.filter((a) => a.CURRENTLY_USED === 'X').map((a) => a.ACCESSMETHOD);
   const other = access.filter((a) => a.CURRENTLY_USED !== 'X').map((a) => a.ACCESSMETHOD);
   out.push(`  in use:    ${used.length ? used.join(', ') : '(none marked)'}`);
   if (other.length) out.push(`  available: ${other.join(', ')}`);
-  out.push('  The adapter parameters (RSLDPACCESS-XML) are NOT readable this way: the DataPreview');
-  out.push('  service returns only the first 255 characters of that string column. The settings that');
-  out.push('  matter are repeated in RSLDPSEL and shown above.');
+  out.push('  The adapter parameters (RSLDPACCESS-XML) are NOT readable this way: the DataPreview', '  service returns only the first 255 characters of that string column. The settings that', '  matter are repeated in RSLDPSEL and shown above.');
   return out;
 }
 
 function schedulingSection(chains: Row[], head: Row, header: Row | undefined): string[] {
   const out: string[] = [];
-  out.push('');
-  out.push('── Scheduling ──');
+  out.push('', '── Scheduling ──');
   const inChains = [...new Map(chains.map((c) => [c.CHAIN_ID, c])).values()];
   if (inChains.length > 0) {
     for (const c of inChains) {
@@ -718,9 +708,7 @@ function schedulingSection(chains: Row[], head: Row, header: Row | undefined): s
     out.push(`  last started by chain variant ${head.LPI.trim()}${head.LPI_CHAIN?.trim() ? ` in ${head.LPI_CHAIN.trim()}` : ''}`);
   }
   if (header && header.LOCATION === '1' && (!isInitial(header.FILENAME) || header.FREMDSYS === 'X')) {
-    out.push('  NOTE: the file is read from the local workstation, so this InfoPackage can only run in');
-    out.push('  the dialog — not in the background and not as a process chain step. For scheduled loads');
-    out.push('  the file has to be on the application server (file location 0).');
+    out.push('  NOTE: the file is read from the local workstation, so this InfoPackage can only run in', '  the dialog — not in the background and not as a process chain step. For scheduled loads', '  the file has to be on the application server (file location 0).');
   }
   return out;
 }

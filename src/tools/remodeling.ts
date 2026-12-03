@@ -131,7 +131,7 @@ function freshClient(client: BwClient): BwClient {
 
 /** Escape an ABAP SQL string literal. */
 function sqlLit(value: string): string {
-  return value.replace(/'/g, "''");
+  return value.replaceAll('\'', "''");
 }
 
 /** TIMESTAMPL (`YYYYMMDDHHMMSS.ffffff`, UTC) → ISO 8601, or '' when unset. */
@@ -486,12 +486,12 @@ export async function bwListRemodelingRequests(
 
 function decodeXml(value: string): string {
   return value
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&#39;/g, "'")
-    .replace(/&amp;/g, '&');
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&apos;', "'")
+    .replaceAll('&#39;', "'")
+    .replaceAll('&amp;', '&');
 }
 
 function isoSecond(date: Date): string {
@@ -790,8 +790,7 @@ export async function bwRunRemodeling(
   }
 
   lines.push(`  Request:  ${key.requestNumber}`);
-  lines.push('');
-  lines.push(
+  lines.push('',
     'Runs asynchronously; monitor progress with bw_get_remodeling_request ' +
       '(steps CHECK → SAVE → CONVERT → ACTIVATE → CLEANUP).',
   );

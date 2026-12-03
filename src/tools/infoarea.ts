@@ -187,8 +187,8 @@ export async function bwGetInfoarea(client: BwClient, name: string): Promise<str
 
 /** The four fields of `bw_get_infoarea`, read out of the XML form of the resource. */
 function parseInfoAreaXml(xml: string, requestedName: string): string {
-  const attr = (name: string) => xml.match(new RegExp(`\\b${name}="([^"]*)"`))?.[1];
-  const element = (name: string) => xml.match(new RegExp(`<${name}>([^<]*)</${name}>`))?.[1];
+  const attr = (name: string) => (new RegExp(String.raw`\b${name}="([^"]*)"`).exec(xml))?.[1];
+  const element = (name: string) => (new RegExp(`<${name}>([^<]*)</${name}>`).exec(xml))?.[1];
 
   const infoAreaName = attr('name') ?? requestedName.toUpperCase();
   const label = decodeXmlEntities(element('longDescription') ?? '');

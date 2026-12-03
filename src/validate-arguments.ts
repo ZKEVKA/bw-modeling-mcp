@@ -59,13 +59,13 @@ function valueAt(args: unknown, path: string): unknown {
   let current = args;
   for (const part of path.split('/').slice(1)) {
     if (current === null || typeof current !== 'object') return undefined;
-    current = (current as Record<string, unknown>)[part.replace(/~1/g, '/').replace(/~0/g, '~')];
+    current = (current as Record<string, unknown>)[part.replaceAll('~1', '/').replaceAll('~0', '~')];
   }
   return current;
 }
 
 function explain(error: ErrorObject, args: unknown): string {
-  const where = error.instancePath ? error.instancePath.slice(1).replace(/\//g, '.') : '';
+  const where = error.instancePath ? error.instancePath.slice(1).replaceAll('/', '.') : '';
   const params = error.params as Record<string, unknown>;
   switch (error.keyword) {
     case 'required':

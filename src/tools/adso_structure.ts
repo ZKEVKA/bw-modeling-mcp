@@ -31,7 +31,7 @@ function insertBehindGroups(xml: string, block: string): string {
 }
 
 function escapeAttr(text: string): string {
-  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  return text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 }
 
 function escapeRegExp(text: string): string {
@@ -48,7 +48,7 @@ const INDEX_ELEMENT = /<index\b(?:[^>\/]|\/(?!>))*(?:\/>|>[\s\S]*?<\/index>)/g;
 /** The secondary indexes of an aDSO as the document holds them. */
 export function readIndexes(xml: string): Array<{ name: string; unique: boolean; fields: string[] }> {
   return [...xml.matchAll(INDEX_ELEMENT)].map((m) => ({
-    name: m[0].match(/\bname="([^"]*)"/)?.[1] ?? '',
+    name: (/\bname="([^"]*)"/.exec(m[0]))?.[1] ?? '',
     unique: /\bunique="true"/.test(m[0]),
     fields: [...m[0].matchAll(/<element>#\/\/\/([^<]+)<\/element>/g)].map((e) => e[1].trim()),
   }));
@@ -76,7 +76,7 @@ export function setIndexes(xml: string, indexes: IndexSpec[]): { xml: string; ch
     })
     .join('');
   // The indexes sit between the key and the field groups; anywhere else the save is refused.
-  const cleared = xml.replace(INDEX_ELEMENT, '');
+  const cleared = xml.replaceAll(INDEX_ELEMENT, '');
   const at = cleared.indexOf('<dimension');
   const out = at >= 0 ? cleared.slice(0, at) + block + cleared.slice(at) : insertBehindGroups(cleared, block);
   return {
@@ -95,7 +95,7 @@ export function setHashKey(xml: string, fields: string[]): { xml: string; change
   const now = [...xml.matchAll(HASH_ELEMENT)].map((m) => m[1]);
   if (now.length === wanted.length && now.every((f, i) => f === wanted[i])) return { xml, changes: [] };
   const block = wanted.map((f) => `<hashElements>#///${f}</hashElements>`).join('');
-  const out = insertBehindGroups(xml.replace(HASH_ELEMENT, ''), block);
+  const out = insertBehindGroups(xml.replaceAll(HASH_ELEMENT, ''), block);
   return { xml: out, changes: [wanted.length === 0 ? 'hash key removed' : `hash key: ${wanted.join(', ')}`] };
 }
 
@@ -112,11 +112,11 @@ const GROUP_ELEMENT = /<dimension\b(?:[^>\/]|\/(?!>))*(?:\/>|>[\s\S]*?<\/dimensi
 /** The field groups of an aDSO with the fields each holds. */
 export function readFieldGroups(xml: string): Array<{ name: string; description: string; fields: string[] }> {
   return [...xml.matchAll(GROUP_ELEMENT)].map((m) => {
-    const name = m[0].match(/\bname="([^"]*)"/)?.[1] ?? '';
+    const name = (/\bname="([^"]*)"/.exec(m[0]))?.[1] ?? '';
     const fields = [...xml.matchAll(/<element\b([^>]*)>/g)]
-      .filter((e) => new RegExp(`\\bdimension="#\\/\\/\\/${escapeRegExp(name)}§"`).test(e[1]))
-      .map((e) => e[1].match(/\bname="([^"]+)"/)?.[1] ?? '');
-    return { name, description: m[0].match(/<descriptions\b[^>]*\blabel="([^"]*)"/)?.[1] ?? '', fields };
+      .filter((e) => new RegExp(String.raw`\bdimension="#\/\/\/${escapeRegExp(name)}§"`).test(e[1]))
+      .map((e) => (/\bname="([^"]+)"/.exec(e[1]))?.[1] ?? '');
+    return { name, description: (/<descriptions\b[^>]*\blabel="([^"]*)"/.exec(m[0]))?.[1] ?? '', fields };
   });
 }
 
@@ -155,18 +155,18 @@ function addFieldGroups(xml: string, add: NonNullable<FieldGroupChanges['add']>,
 
 function renameFieldGroup(xml: string, group: NonNullable<FieldGroupChanges['rename']>[number], done: string[]): string {
   const name = groupName(group.name);
-  const element = [...xml.matchAll(GROUP_ELEMENT)].find((m) => (m[0].match(/\bname="([^"]*)"/)?.[1] ?? '').toUpperCase() === name);
+  const element = [...xml.matchAll(GROUP_ELEMENT)].find((m) => ((/\bname="([^"]*)"/.exec(m[0]))?.[1] ?? '').toUpperCase() === name);
   if (!element) throw new Error(`Field group ${name} does not exist.`);
-  const oldName = element[0].match(/\bname="([^"]*)"/)?.[1] ?? name;
+  const oldName = (/\bname="([^"]*)"/.exec(element[0]))?.[1] ?? name;
   const newName = group.new_name ? groupName(group.new_name) : oldName;
   if (newName !== oldName && groupExists(xml, newName)) throw new Error(`Field group ${newName} already exists.`);
-  const oldLabel = element[0].match(/<descriptions\b[^>]*\blabel="([^"]*)"/)?.[1];
+  const oldLabel = (/<descriptions\b[^>]*\blabel="([^"]*)"/.exec(element[0]))?.[1];
   const label = group.description === undefined ? oldLabel : escapeAttr(group.description.trim());
   const replacement = label ? `<dimension name="${newName}"><descriptions label="${label}"/></dimension>` : `<dimension name="${newName}"/>`;
   if (replacement === element[0]) return xml;
   let out = xml.replace(element[0], replacement);
   if (newName !== oldName) {
-    out = out.replace(new RegExp(`\\bdimension="#\\/\\/\\/${escapeRegExp(oldName)}§"`, 'g'), `dimension="#///${newName}§"`);
+    out = out.replace(new RegExp(String.raw`\bdimension="#\/\/\/${escapeRegExp(oldName)}§"`, 'g'), `dimension="#///${newName}§"`);
     done.push(`field group ${oldName} renamed to ${newName}`);
   }
   if (group.description !== undefined && label !== oldLabel) done.push(`field group ${newName} described`);
@@ -181,7 +181,7 @@ function removeFieldGroup(xml: string, raw: string, done: string[]): string {
     throw new Error(`Field group ${name} still holds ${group.fields.join(', ')}; move these fields to another group first.`);
   }
   let out = xml;
-  const element = [...out.matchAll(GROUP_ELEMENT)].find((m) => m[0].match(/\bname="([^"]*)"/)?.[1] === group.name);
+  const element = [...out.matchAll(GROUP_ELEMENT)].find((m) => (/\bname="([^"]*)"/.exec(m[0]))?.[1] === group.name);
   if (element) out = out.replace(element[0], '');
   done.push(`field group ${name} removed`);
   return out;
@@ -213,7 +213,7 @@ const FIELD_DATA_TYPES = [
   'CHAR', 'NUMC', 'DATS', 'TIMS', 'CUKY', 'UNIT', 'LANG', 'DEC', 'CURR', 'QUAN', 'FLTP', 'INT1', 'INT2', 'INT4', 'INT8',
   'SSTR', 'STRG', 'RSTR', 'RAW', 'D16D', 'D34D', 'D16R', 'D34R',
 ];
-const DECIMAL_TYPES = ['DEC', 'CURR', 'QUAN'];
+const DECIMAL_TYPES = new Set(['DEC', 'CURR', 'QUAN']);
 
 /**
  * Whether the system knows rules for existing data at all. A release that does counts the
@@ -225,7 +225,7 @@ export function supportsDataRules(xml: string): boolean {
 }
 
 function nextRemodelingVersion(xml: string): string {
-  return xml.match(/<adso:dataStore\b[^>]*\snextRemodelingVersion="(\d+)"/)?.[1] ?? '1';
+  return (/<adso:dataStore\b[^>]*\snextRemodelingVersion="(\d+)"/.exec(xml))?.[1] ?? '1';
 }
 
 /** Add a rule that tells BW how to fill a field from the data that exists when it activates. */
@@ -242,11 +242,11 @@ function addInitialization(xml: string, attributes: string): string {
 }
 
 function inlineAttr(inline: string, name: string): string | undefined {
-  return inline.match(new RegExp(`\\s${name}="([^"]*)"`))?.[1];
+  return (new RegExp(String.raw`\s${name}="([^"]*)"`).exec(inline))?.[1];
 }
 
 function setInlineAttr(inline: string, name: string, value: string | undefined): string {
-  const without = inline.replace(new RegExp(`\\s${name}="[^"]*"`), '');
+  const without = inline.replace(new RegExp(String.raw`\s${name}="[^"]*"`), '');
   return value === undefined ? without : without.replace(/^<inlineType\b/, `<inlineType ${name}="${value}"`);
 }
 
@@ -269,7 +269,7 @@ function changeInlineType(inline: string, change: FieldChange, done: string[]): 
       dataType = type;
     }
   }
-  const decimal = DECIMAL_TYPES.includes(dataType);
+  const decimal = DECIMAL_TYPES.has(dataType);
   const numbers: Array<['length' | 'precision' | 'scale', number | undefined]> = [
     ['length', change.length], ['precision', change.precision], ['scale', change.scale],
   ];
@@ -290,7 +290,7 @@ function changeConversionRoutine(openTag: string, change: FieldChange, done: str
   let open = openTag;
   const routine = change.conversion_routine.trim().toUpperCase();
   if (!/^[A-Z0-9_/]{0,5}$/.test(routine)) throw new Error('conversion_routine is the name of a conversion exit of up to five characters, such as "ALPHA".');
-  const now = open.match(/\sconversionRoutine="([^"]*)"/)?.[1] ?? '';
+  const now = (/\sconversionRoutine="([^"]*)"/.exec(open))?.[1] ?? '';
   if (routine !== now) {
     open = open.replace(/\sconversionRoutine="[^"]*"/, '');
     if (routine) open = open.replace(/^<element\b/, `<element conversionRoutine="${routine}"`);
@@ -336,16 +336,16 @@ function assertDataCanBeKept(xml: string, oldName: string, newName: string, chan
 export function changeField(xml: string, change: FieldChange): { xml: string; changes: string[] } {
   const wanted = change.field.trim().toUpperCase();
   const element = [...xml.matchAll(/<element\b([^>]*)>([\s\S]*?)<\/element>/g)]
-    .find((m) => (m[1].match(/\bname="([^"]+)"/)?.[1] ?? '').toUpperCase() === wanted);
+    .find((m) => ((/\bname="([^"]+)"/.exec(m[1]))?.[1] ?? '').toUpperCase() === wanted);
   if (!element) throw new Error(`Field ${wanted} is not in the aDSO.`);
   if (/\binfoObjectName="[^"]+"/.test(element[1])) {
     throw new Error(`${wanted} is based on an InfoObject and takes its name and type from there; change the InfoObject instead.`);
   }
-  const oldName = element[1].match(/\bname="([^"]+)"/)?.[1] ?? wanted;
+  const oldName = (/\bname="([^"]+)"/.exec(element[1]))?.[1] ?? wanted;
   let body = element[2];
   const done: string[] = [];
 
-  const inline = body.match(/<inlineType\b[^>]*\/>/)?.[0];
+  const inline = (/<inlineType\b[^>]*\/>/.exec(body))?.[0];
   if (!inline) throw new Error(`Field ${oldName} has no data type element to change.`);
   const newInline = changeInlineType(inline, change, done);
   if (newInline !== inline) body = body.replace(inline, newInline);
@@ -358,7 +358,7 @@ export function changeField(xml: string, change: FieldChange): { xml: string; ch
   if (newName !== oldName) {
     out = out.replace(`${open}${body}</element>`, `${open.replace(/\bname="[^"]+"/, `name="${newName}"`)}${body}</element>`);
     // Everything that points at the field by name.
-    out = out.replace(new RegExp(`#\\/\\/\\/${escapeRegExp(oldName)}(?=[<"\\s])`, 'g'), `#///${newName}`);
+    out = out.replace(new RegExp(String.raw`#\/\/\/${escapeRegExp(oldName)}(?=[<"\s])`, 'g'), `#///${newName}`);
     done.push(`renamed ${oldName} → ${newName}`);
     if (change.keep_data !== false) {
       out = addInitialization(
@@ -391,7 +391,7 @@ function applyInitialization(
   done: string[],
 ): string {
   const [field] = resolveFields(xml, [rule.field], 'Initialization');
-  const pending = [...out.matchAll(/<elementInitialization\b[^>]*\/>/g)].find((m) => new RegExp(`\\belementName="${escapeRegExp(field)}"`).test(m[0]));
+  const pending = [...out.matchAll(/<elementInitialization\b[^>]*\/>/g)].find((m) => new RegExp(String.raw`\belementName="${escapeRegExp(field)}"`).test(m[0]));
   if (rule.remove) {
     if (rule.constant !== undefined || rule.from_field !== undefined) throw new Error(`The initialization of ${field}: remove goes without constant and from_field.`);
     if (!pending) return out;
@@ -425,7 +425,7 @@ export function initializeFields(xml: string, rules: FieldInitialization[]): { x
   }
   let out = xml;
   const done: string[] = [];
-  const elements = new Map([...xml.matchAll(/<element\b([^>]*)>/g)].map((m) => [m[1].match(/\bname="([^"]+)"/)?.[1] ?? '', m[1]]));
+  const elements = new Map([...xml.matchAll(/<element\b([^>]*)>/g)].map((m) => [(/\bname="([^"]+)"/.exec(m[1]))?.[1] ?? '', m[1]]));
   const isInfoObject = (name: string) => /\binfoObjectName="[^"]+"/.test(elements.get(name) ?? '');
   for (const rule of rules) out = applyInitialization(xml, out, rule, isInfoObject, done);
   return { xml: out, changes: done };
@@ -444,7 +444,7 @@ const CRITERION_ELEMENT = /<chaConst\b(?:[^>\/]|\/(?!>))*\/>/g;
 
 /** The criteria of an aDSO: the values each field is restricted to. */
 export function readCriteria(xml: string): Array<{ field: string; operator: string; low: string; high: string }> {
-  const attr = (tag: string, name: string) => tag.match(new RegExp(`\\s${name}="([^"]*)"`))?.[1] ?? '';
+  const attr = (tag: string, name: string) => (new RegExp(String.raw`\s${name}="([^"]*)"`).exec(tag))?.[1] ?? '';
   return [...xml.matchAll(CRITERION_ELEMENT)].map((m) => ({
     field: attr(m[0], 'field').replace(/^#\/\/\//, ''),
     operator: attr(m[0], 'options'),
@@ -473,9 +473,9 @@ export function setCriteria(xml: string, criteria: Criterion[]): { xml: string; 
   });
   const now = [...xml.matchAll(CRITERION_ELEMENT)].map((m) => m[0]);
   // The server pads the stored values with blanks.
-  const key = (tag: string) => ['field', 'options', 'rangeLow', 'rangeHigh'].map((a) => (tag.match(new RegExp(`\\s${a}="([^"]*)"`))?.[1] ?? '').trim()).join('|');
+  const key = (tag: string) => ['field', 'options', 'rangeLow', 'rangeHigh'].map((a) => ((new RegExp(String.raw`\s${a}="([^"]*)"`).exec(tag))?.[1] ?? '').trim()).join('|');
   if (now.length === elements.length && now.every((tag, i) => key(tag) === key(elements[i]))) return { xml, changes: [] };
-  let out = xml.replace(CRITERION_ELEMENT, '');
+  let out = xml.replaceAll(CRITERION_ELEMENT, '');
   const block = elements.join('');
   // The criteria follow the tables and precede the rules for existing data and the push URIs.
   const anchor = ['<semanticGroup', '<referencedSemanticGroup', '<elementInitialization', '<pushURI'].map((a) => out.indexOf(a)).filter((at) => at >= 0).sort((a, b) => a - b)[0];

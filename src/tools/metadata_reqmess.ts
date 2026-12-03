@@ -56,11 +56,11 @@ export function isDtpRequest(row: Row): boolean {
 export function fillMessageText(text: string, variables: string[]): string {
   let next = 0;
   return text
-    .replace(/&&|&([1-4])|&/g, (match: string, position?: string) => {
+    .replaceAll(/&&|&([1-4])|&/g, (match: string, position?: string) => {
       if (match === '&&') return '&';
       return (position ? variables[Number(position) - 1] : variables[next++])?.trim() ?? '';
     })
-    .replace(/\s{2,}/g, ' ')
+    .replaceAll(/\s{2,}/g, ' ')
     .trim();
 }
 
@@ -194,7 +194,6 @@ export async function chainRunLoadErrors(client: BwClient, logId: string): Promi
     out.push('  No InfoPackage request of this run ended red.');
   }
   for (const r of dtps) out.push(`  ${r.RNR}  DTP ${r.LOGDPID}`);
-  out.push('  The log of a red DTP request is kept with the request in the DTP monitor and is not');
-  out.push('  readable through table access; the same holds for steps that load nothing.');
+  out.push('  The log of a red DTP request is kept with the request in the DTP monitor and is not', '  readable through table access; the same holds for steps that load nothing.');
   return out;
 }

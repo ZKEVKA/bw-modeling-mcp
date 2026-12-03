@@ -64,15 +64,15 @@ interface OpenHubInfo {
 
 function decodeXmlEntities(value: string): string {
   return value
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&');
+    .replaceAll('&quot;', '"')
+    .replaceAll('&apos;', "'")
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&amp;', '&');
 }
 
 function attr(tag: string, attrName: string): string {
-  const m = tag.match(new RegExp(`\\b${attrName}="([^"]*)"`));
+  const m = new RegExp(String.raw`\b${attrName}="([^"]*)"`).exec(tag);
   return m ? decodeXmlEntities(m[1]) : '';
 }
 
@@ -81,17 +81,17 @@ function parseOpenHubField(elAttrs: string, elBody: string, keyNames: Set<string
   const infoObjectName = attr(elAttrs, 'infoObjectName') || undefined;
   const conversionRoutine = attr(elAttrs, 'conversionRoutine') || undefined;
 
-  const labelMatch = elBody.match(/<endUserTexts\b[^>]*\blabel="([^"]*)"/);
+  const labelMatch = /<endUserTexts\b[^>]*\blabel="([^"]*)"/.exec(elBody);
   const label = labelMatch ? decodeXmlEntities(labelMatch[1]) : '';
 
-  const inlineMatch = elBody.match(/<inlineType\b([^>]*)\/?>/);
+  const inlineMatch = /<inlineType\b([^>]*)\/?>/.exec(elBody);
   const inlineAttrs = inlineMatch?.[1] ?? '';
   const typeName = attr(inlineAttrs, 'name');
   const length = attr(inlineAttrs, 'length') || undefined;
   const precision = attr(inlineAttrs, 'precision') || undefined;
   const scale = attr(inlineAttrs, 'scale') || undefined;
 
-  const cvpMatch = elBody.match(/<consumptionViewProperties\b([^>]*)/);
+  const cvpMatch = /<consumptionViewProperties\b([^>]*)/.exec(elBody);
   const cvpFieldName = cvpMatch ? (attr(cvpMatch[1], 'fieldName') || undefined) : undefined;
 
   const compoundInfoObjects: string[] = [];
@@ -121,7 +121,7 @@ function parseOpenHubField(elAttrs: string, elBody: string, keyNames: Set<string
 }
 
 function parseFileProperties(xml: string): FileProperties | undefined {
-  const fpMatch = xml.match(/<fileProperties\b([^>]*)\/?>/);
+  const fpMatch = /<fileProperties\b([^>]*)\/?>/.exec(xml);
   if (!fpMatch) return undefined;
   const fp = fpMatch[1];
   return {
@@ -143,7 +143,7 @@ function parseFileProperties(xml: string): FileProperties | undefined {
 }
 
 function parseDatabaseProperties(xml: string): DatabaseProperties | undefined {
-  const dbMatch = xml.match(/<databaseProperties\b([^>]*)\/?>/);
+  const dbMatch = /<databaseProperties\b([^>]*)\/?>/.exec(xml);
   if (!dbMatch) return undefined;
   const db = dbMatch[1];
   return {
@@ -155,7 +155,7 @@ function parseDatabaseProperties(xml: string): DatabaseProperties | undefined {
 }
 
 function parseOpenHubXml(xml: string, status: string): OpenHubInfo {
-  const rootMatch = xml.match(/<dest:destination([^>]*)>/);
+  const rootMatch = /<dest:destination([^>]*)>/.exec(xml);
   if (!rootMatch) {
     throw new Error('Unexpected XML structure: <dest:destination> root element not found. Cannot parse Open Hub Destination.');
   }
@@ -168,17 +168,17 @@ function parseOpenHubXml(xml: string, status: string): OpenHubInfo {
   const systemCodePage = [attr(rootAttrs, 'systemCodePage'), attr(rootAttrs, 'systemCodePageDescr')].filter(Boolean).join(' ');
   // A classic release sends no object_status header; the status then comes from the body.
   if (status === 'unknown') {
-    status = xml.match(/<objectStatus>([^<]*)<\/objectStatus>/)?.[1] ?? status;
+    status = (/<objectStatus>([^<]*)<\/objectStatus>/.exec(xml))?.[1] ?? status;
   }
   const sendNotificationRFC = attr(rootAttrs, 'sendNotificationRFC') === 'true';
   const sendNotificationRFCDest = attr(rootAttrs, 'sendNotificationRFCDest');
   const dtpExternalProgram = attr(rootAttrs, 'dtpExternalProgram') === 'true';
 
-  const descMatch = xml.match(/<endUserTexts\b[^>]*\blabel="([^"]*)"/);
+  const descMatch = /<endUserTexts\b[^>]*\blabel="([^"]*)"/.exec(xml);
   const description = descMatch ? decodeXmlEntities(descMatch[1]) : '';
 
-  const tlogoPkg = xml.match(/<adtcore:packageRef\b[^>]*\bname="([^"]*)"/)?.[1] ?? '';
-  const infoArea = stripInfoAreaSentinel(xml.match(/<infoArea[^>]*>([^<]+)<\/infoArea>/)?.[1]?.trim() ?? '');
+  const tlogoPkg = (/<adtcore:packageRef\b[^>]*\bname="([^"]*)"/.exec(xml))?.[1] ?? '';
+  const infoArea = stripInfoAreaSentinel((/<infoArea[^>]*>([^<]+)<\/infoArea>/.exec(xml))?.[1]?.trim() ?? '');
 
   const keyNames = new Set<string>();
   const keyRegex = /<keyElement>[^<]*#\/\/\/([^<]+)<\/keyElement>/g;
@@ -411,12 +411,12 @@ function externalOutputLength(inlineTypeTag: string): number {
 }
 
 function setTagAttr(tag: string, name: string, value: string): string {
-  const re = new RegExp(`\\s${name}="[^"]*"`);
+  const re = new RegExp(String.raw`\s${name}="[^"]*"`);
   return re.test(tag) ? tag.replace(re, ` ${name}="${value}"`) : tag.replace(/(\s*\/?>)$/, ` ${name}="${value}"$1`);
 }
 
 function setElementAttr(xml: string, element: string, name: string, value: string, destName: string): string {
-  const re = new RegExp(`<${element}\\b[^>]*>`);
+  const re = new RegExp(String.raw`<${element}\b[^>]*>`);
   const m = xml.match(re);
   if (!m) throw new Error(`Open Hub Destination ${destName} has no <${element}> element; this option applies to the other destination type.`);
   return xml.replace(re, () => setTagAttr(m[0], name, value));
@@ -424,7 +424,7 @@ function setElementAttr(xml: string, element: string, name: string, value: strin
 
 function elementBlock(xml: string, fieldName: string): RegExpMatchArray | null {
   const esc = fieldName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return xml.match(new RegExp(`<element\\b[^>]*\\bname="${esc}"[^>]*>[\\s\\S]*?</element>`));
+  return new RegExp(String.raw`<element\b[^>]*\bname="${esc}"[^>]*>[\s\S]*?</element>`).exec(xml);
 }
 
 const MAX_FIELD_NAME_LENGTH = 16;
@@ -447,7 +447,7 @@ function renameField(xml: string, from: string, to: string, destName: string): s
   const block = elementBlock(xml, from);
   if (!block) throw new Error(`field ${from} is not a field of Open Hub Destination ${destName}.`);
   if (elementBlock(xml, to)) throw new Error(`Open Hub Destination ${destName} already has a field ${to}.`);
-  const openTag = block[0].match(/<element\b[^>]*>/)![0];
+  const openTag = /<element\b[^>]*>/.exec(block[0])![0];
   const renamed = block[0].replace(openTag, () => setTagAttr(openTag, 'name', to));
   return xml
     .replace(block[0], () => renamed)
@@ -486,15 +486,15 @@ interface DestEdit {
 }
 
 function rootTag(xml: string): string {
-  return xml.match(/<dest:destination\b[^>]*>/)?.[0] ?? '';
+  return (/<dest:destination\b[^>]*>/.exec(xml))?.[0] ?? '';
 }
 
 function databaseTag(xml: string): string {
-  return xml.match(/<databaseProperties\b[^>]*>/)?.[0] ?? '';
+  return (/<databaseProperties\b[^>]*>/.exec(xml))?.[0] ?? '';
 }
 
 function filePropertiesTag(xml: string): string {
-  return xml.match(/<fileProperties\b[^>]*>/)?.[0] ?? '';
+  return (/<fileProperties\b[^>]*>/.exec(xml))?.[0] ?? '';
 }
 
 function applyDescription(e: DestEdit, o: OpenHubUpdateOptions): void {
@@ -522,7 +522,7 @@ function applyTechnicalKey(e: DestEdit, o: OpenHubUpdateOptions, writeMode: stri
   if (!o.useTechnicalKey) return;
   // The editor clears the semantic key and turns overwrite into delete-and-insert.
   if (/<keyElement>/.test(e.xml)) {
-    e.xml = e.xml.replace(/<keyElement>[^<]*<\/keyElement>/g, '');
+    e.xml = e.xml.replaceAll(/<keyElement>[^<]*<\/keyElement>/g, '');
     e.applied.push('semantic key removed (technical key)');
   }
   if (writeMode === 'OVERWRITE' && o.writeMode === undefined) {
@@ -563,7 +563,7 @@ function applyKeyFields(e: DestEdit, o: OpenHubUpdateOptions, technicalKey: bool
       throw new Error(`key field ${f} is not a field of Open Hub Destination ${e.name}. bw_get_open_hub lists the field names, including any $BIC$ prefix.`);
     }
   }
-  e.xml = e.xml.replace(/<keyElement>[^<]*<\/keyElement>/g, '');
+  e.xml = e.xml.replaceAll(/<keyElement>[^<]*<\/keyElement>/g, '');
   const keyXml = names.map((f) => `<keyElement>#///${f}</keyElement>`).join('');
   e.xml = e.xml.replace(/<tlogoProperties\b/, `${keyXml}<tlogoProperties`);
   e.applied.push(`key fields ${names.join(', ') || '(none)'}`);
@@ -705,10 +705,10 @@ function setExternalFormat(e: DestEdit, raw: string, on: boolean): void {
   const block = elementBlock(e.xml, raw);
   if (!block) throw new Error(`field ${raw} is not a field of Open Hub Destination ${e.name}.`);
   let el = block[0];
-  const openTag = el.match(/<element\b[^>]*>/)![0];
+  const openTag = /<element\b[^>]*>/.exec(el)![0];
   let newTag = setTagAttr(openTag, 'externalFormat', String(on));
   if (on) {
-    const inlineTag = el.match(/<inlineType\b[^>]*>/)?.[0] ?? '';
+    const inlineTag = (/<inlineType\b[^>]*>/.exec(el))?.[0] ?? '';
     newTag = setTagAttr(newTag, 'outputLength', String(externalOutputLength(inlineTag)));
     newTag = setTagAttr(newTag, 'outputDataType', /name="(STRG|SSTR|RSTR)"/.test(inlineTag) ? 'STRG' : 'CHAR');
   } else {
@@ -782,7 +782,7 @@ export async function bwUpdateOpenHub(client: BwClient, openHubName: string, o: 
     if (applied.length === 0) {
       return JSON.stringify({ success: true, open_hub_name: name, message: 'Nothing to change.' });
     }
-    xml = xml.replace(/<consumptionViewProperties\b[^>]*\/>/g, '');
+    xml = xml.replaceAll(/<consumptionViewProperties\b[^>]*\/>/g, '');
     xml = xml.replace(/<contentState>[^<]*<\/contentState>/, '<contentState>REV</contentState>');
     await client.put('dest', name, lockHandle, xml, timestamp, o.transport);
   } finally {
@@ -851,9 +851,9 @@ const FILE_TYPE_LITERALS: Record<OpenHubFileType, { literal: string; extension: 
 
 function escapeXmlAttr(value: string): string {
   return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/"/g, '&quot;');
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('"', '&quot;');
 }
 
 function validateTableCreateOptions(o: OpenHubCreateOptions): void {

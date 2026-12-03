@@ -38,17 +38,17 @@ const NODE = /<viewNode\b(?:[^>/]|\/(?!>))*(?:\/>|>[\s\S]*?<\/viewNode>)/g;
 const ELEMENT = /<element\b(?:[^>/]|\/(?!>))*(?:\/>|>[\s\S]*?<\/element>)/g;
 const INPUT = /<input\b[^>]*>[\s\S]*?<\/input>/g;
 
-const attrOf = (tag: string, name: string): string => tag.match(new RegExp(`\\b${name}="([^"]*)"`))?.[1] ?? '';
+const attrOf = (tag: string, name: string): string => (new RegExp(String.raw`\b${name}="([^"]*)"`).exec(tag))?.[1] ?? '';
 const escapeRegex = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const openTag = (xml: string): string => xml.match(/^<[^>]*>/)?.[0] ?? '';
+const openTag = (xml: string): string => (/^<[^>]*>/.exec(xml))?.[0] ?? '';
 
 /** Rename the node references inside inputs, so that `<viewNode>` only ever means a node. */
 export function maskNodeRefs(xml: string): string {
-  return xml.replace(REF, (_all, attrs: string, ref: string) => `<nodeRef${attrs}>${ref}</nodeRef>`);
+  return xml.replaceAll(REF, (_all, attrs: string, ref: string) => `<nodeRef${attrs}>${ref}</nodeRef>`);
 }
 
 export function unmaskNodeRefs(xml: string): string {
-  return xml.replace(MASKED_REF, (_all, attrs: string, ref: string) => `<viewNode${attrs}>${ref}</viewNode>`);
+  return xml.replaceAll(MASKED_REF, (_all, attrs: string, ref: string) => `<viewNode${attrs}>${ref}</viewNode>`);
 }
 
 /** The nodes of a document whose node references are masked. */
@@ -61,13 +61,13 @@ export function viewNodes(maskedXml: string): ViewNodeInfo[] {
 }
 
 export function defaultNodeName(xml: string): string {
-  const root = xml.match(/<Composite:compositeView\b[^>]*>/)?.[0] ?? '';
-  return attrOf(root, 'defaultNode').replace(/^#\/+/, '') || attrOf(xml.match(/<viewNode\b[^>]*\bname="[^"]*"[^>]*>/)?.[0] ?? '', 'name');
+  const root = (/<Composite:compositeView\b[^>]*>/.exec(xml))?.[0] ?? '';
+  return attrOf(root, 'defaultNode').replace(/^#\/+/, '') || attrOf((/<viewNode\b[^>]*\bname="[^"]*"[^>]*>/.exec(xml))?.[0] ?? '', 'name');
 }
 
 /** The node an input stands for, if it is a node input (masked document). */
 export function nodeOfInput(inputBlock: string): string | undefined {
-  return inputBlock.match(/<nodeRef\b[^>]*>#\/+([^<]*)<\/nodeRef>/)?.[1];
+  return (/<nodeRef\b[^>]*>#\/+([^<]*)<\/nodeRef>/.exec(inputBlock))?.[1];
 }
 
 export function elementNames(nodeXml: string): string[] {
@@ -187,18 +187,18 @@ export function followFieldChanges(
   const dropped: Array<{ source: string; target: string }> = [];
   let newInput = input;
   for (const [oldName, newName] of renamed) {
-    newInput = newInput.replace(new RegExp(`(<mapping\\b[^>]*\\bsourceName=")${escapeRegex(oldName)}"`, 'g'), (_all, lead: string) => `${lead}${newName}"`);
+    newInput = newInput.replace(new RegExp(String.raw`(<mapping\b[^>]*\bsourceName=")${escapeRegex(oldName)}"`, 'g'), (_all, lead: string) => `${lead}${newName}"`);
   }
-  const gone = removed.filter((name) => !renamed.some(([oldName]) => oldName === name));
-  newInput = newInput.replace(/[ \t]*<mapping\b[^>]*\/>\n?/g, (mapping) => {
+  const gone = new Set(removed.filter((name) => !renamed.some(([oldName]) => oldName === name)));
+  newInput = newInput.replaceAll(/[ \t]*<mapping\b[^>]*\/>\n?/g, (mapping) => {
     const source = attrOf(mapping, 'sourceName');
-    if (!source || !gone.includes(source)) return mapping;
+    if (!source || !gone.has(source)) return mapping;
     dropped.push({ source, target: attrOf(mapping, 'targetName') });
     return '';
   });
   let out = parentXml.replace(input, () => newInput);
   if (renamed.length) {
-    out = out.replace(/<join\b([^>]*)>([\s\S]*?)<\/join>/g, (join, head: string, body: string) => {
+    out = out.replaceAll(/<join\b([^>]*)>([\s\S]*?)<\/join>/g, (join, head: string, body: string) => {
       let newBody = body;
       for (const [side, tag] of [['leftInput', 'leftElementName'], ['rightInput', 'rightElementName']]) {
         if (attrOf(head, side).replace(/^.*\//, '') !== alias) continue;
@@ -281,7 +281,7 @@ export interface InsertedNode {
 export function insertNodeAboveInput(xml: string, alias: string, kind: NodeKind): InsertedNode {
   const masked = maskNodeRefs(xml);
   const nodes = viewNodes(masked);
-  const inputRe = new RegExp(`<input\\b[^>]*\\balias="${escapeRegex(alias)}"[^>]*>[\\s\\S]*?<\\/input>`);
+  const inputRe = new RegExp(String.raw`<input\b[^>]*\balias="${escapeRegex(alias)}"[^>]*>[\s\S]*?<\/input>`);
   const parent = nodes.find((n) => inputRe.test(n.xml));
   const input = parent?.xml.match(inputRe)?.[0];
   if (!parent || !input) throw new Error(`Input ${alias} not found. No changes made.`);
@@ -300,14 +300,14 @@ export function insertNodeAboveInput(xml: string, alias: string, kind: NodeKind)
     fields.map((f) => mappingXml(f, f)).join('') + constants.join('') + '</input>';
 
   let newParent = parent.xml.replace(input, () => nodeInput);
-  newParent = newParent.replace(/<join\b([^>]*)>([\s\S]*?)<\/join>|<join\b([^>]*)\/>/g, (join, head: string | undefined, body: string | undefined, bare: string | undefined) => {
+  newParent = newParent.replaceAll(/<join\b([^>]*)>([\s\S]*?)<\/join>|<join\b([^>]*)\/>/g, (join, head: string | undefined, body: string | undefined, bare: string | undefined) => {
     let newHead = head ?? bare ?? '';
     let newBody = body ?? '';
     let touched = false;
     for (const [side, tag] of [['leftInput', 'leftElementName'], ['rightInput', 'rightElementName']]) {
       if (attrOf(newHead, side).replace(/^.*\//, '') !== alias) continue;
       touched = true;
-      newHead = newHead.replace(new RegExp(`(\\b${side}="[^"]*/)${escapeRegex(alias)}"`), (_all, lead: string) => `${lead}${name}"`);
+      newHead = newHead.replace(new RegExp(String.raw`(\b${side}="[^"]*/)${escapeRegex(alias)}"`), (_all, lead: string) => `${lead}${name}"`);
       newBody = newBody.replace(new RegExp(`<${tag}>([^<]*)</${tag}>`, 'g'), (_all, key: string) => {
         const target = fed.find((m) => m.source === key)?.target;
         if (!target) throw new Error(`Join key ${key} of input ${alias} is not mapped, so the new node cannot hand it on.`);

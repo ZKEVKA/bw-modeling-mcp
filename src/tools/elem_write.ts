@@ -76,8 +76,8 @@ function parseCheckResult(body: string, what: string): string[] {
   let entryMatch: RegExpExecArray | null;
   while ((entryMatch = entryRegex.exec(body)) !== null) {
     const entry = entryMatch[1];
-    const messageType = entry.match(/messageType="([^"]*)"/)?.[1] ?? '';
-    const title = entry.match(/<atom:title>([\s\S]*?)<\/atom:title>/)?.[1]?.trim() ?? '';
+    const messageType = (/messageType="([^"]*)"/.exec(entry))?.[1] ?? '';
+    const title = (/<atom:title>([\s\S]*?)<\/atom:title>/.exec(entry))?.[1]?.trim() ?? '';
     if (messageType === 'Error') errorTitles.push(title || '(no title)');
     else if (title) messages.push(title);
   }
@@ -157,7 +157,7 @@ async function withElementDocument(
     'x-csrf-token': await client.getCsrfToken(),
     ...lockSessionHeader(),
   });
-  const lockHandle = lockResponse.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1];
+  const lockHandle = (/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(lockResponse.body))?.[1];
   if (!lockHandle) {
     throw new Error(`No <LOCK_HANDLE> in lock response for ${resource}/${nameLower}:\n${lockResponse.body}`);
   }
@@ -217,7 +217,7 @@ async function resolveComponentKind(client: BwClient, technicalName: string): Pr
   const { queryTable } = await import('./metadata_tables.js');
   const rows = await queryTable(
     client,
-    `select subdeftp from rszeltdir where objvers = 'A' and mapname = '${technicalName.toUpperCase().replace(/'/g, "''")}'`,
+    `select subdeftp from rszeltdir where objvers = 'A' and mapname = '${technicalName.toUpperCase().replaceAll('\'', "''")}'`,
     5
   );
   const kind = String(rows[0]?.['SUBDEFTP'] ?? '').toUpperCase();
@@ -245,9 +245,9 @@ async function fetchSubComponentBlock(client: BwClient, technicalName: string): 
     `/sap/bw/modeling/${kind}/${bwSeg(technicalName.toLowerCase())}/a`,
     kind === 'ckf' ? ckfAccept() : rkfAccept()
   );
-  const main = body.match(/<Qry:mainComponent[\s\S]*<\/Qry:mainComponent>/)?.[0];
+  const main = (/<Qry:mainComponent[\s\S]*<\/Qry:mainComponent>/.exec(body))?.[0];
   if (!main) throw new Error(`Could not read the definition of component '${technicalName.toUpperCase()}'.`);
-  const uid = main.match(/\bid="([^"]+)"/)?.[1];
+  const uid = (/\bid="([^"]+)"/.exec(main))?.[1];
   if (!uid) throw new Error(`Component '${technicalName.toUpperCase()}' has no id.`);
   const xml = main
     .replace(/^<Qry:mainComponent/, '<Qry:subComponents')
@@ -315,9 +315,9 @@ async function resolveVariableOperand(
   let uid = uidCache.get(cacheKey);
   if (!uid) {
     const { body } = await client.get(`/sap/bw/modeling/variable/${bwSeg(key.toLowerCase())}/a`, variableAccept());
-    const openTag = body.match(/<Qry:mainComponent\b[^>]*>/)?.[0] ?? '';
-    assertFormulaVariable(key, openTag.match(/\binfoObject="([^"]+)"/)?.[1]);
-    uid = openTag.match(/\bid="([^"]+)"/)?.[1];
+    const openTag = (/<Qry:mainComponent\b[^>]*>/.exec(body))?.[0] ?? '';
+    assertFormulaVariable(key, (/\binfoObject="([^"]+)"/.exec(openTag))?.[1]);
+    uid = (/\bid="([^"]+)"/.exec(openTag))?.[1];
     if (!uid) throw new Error(`Variable '${key}' has no id.`);
     uidCache.set(cacheKey, uid);
   }
@@ -482,7 +482,7 @@ async function createCkfSkeleton(client: BwClient, r: ComponentSkeletonRequest):
       'x-csrf-token': await client.getCsrfToken(),
       ...lockSessionHeader(),
     });
-    if (transportResult.body.match(/<RESULT>([^<]*)<\/RESULT>/)?.[1] === 'E') {
+    if ((/<RESULT>([^<]*)<\/RESULT>/.exec(transportResult.body))?.[1] === 'E') {
       throw new Error(`transportchecks failed for package '${pkg}':\n${transportResult.body}`);
     }
 
@@ -584,7 +584,7 @@ export async function bwCreateCkf(client: BwClient, args: CreateCkfArgs): Promis
     'x-csrf-token': await client.getCsrfToken(),
     ...lockSessionHeader(),
   });
-  const lockHandleA = lockA.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1];
+  const lockHandleA = (/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(lockA.body))?.[1];
   if (!lockHandleA) throw new Error(`No <LOCK_HANDLE> in CREA lock response:\n${lockA.body}`);
 
   await createCkfSkeleton(client, {
@@ -650,7 +650,7 @@ function fillCkfSkeletonMember(
   // Replace the skeleton member wholesale: it carries no formula yet, and every
   // attribute the server filled in (id, drillStateExec, flatPosition) is preserved
   // by keeping its opening tag.
-  const openMatch = doc.match(/<Qry:member\b[^>]*>/);
+  const openMatch = /<Qry:member\b[^>]*>/.exec(doc);
   if (!openMatch) throw new Error('Created CKF has no <Qry:member> element to fill.');
   const memberStart = doc.indexOf(openMatch[0]);
   const memberEnd = doc.indexOf('</Qry:member>', memberStart);
@@ -880,7 +880,7 @@ export async function bwUpdateCkf(client: BwClient, args: UpdateCkfArgs): Promis
     args.transport_request?.toUpperCase()
   );
 
-  const elemUid = document.match(/<Qry:mainComponent\b[^>]*?\bid="([^"]+)"/)?.[1];
+  const elemUid = (/<Qry:mainComponent\b[^>]*?\bid="([^"]+)"/.exec(document))?.[1];
   const recorded = args.transport_request && elemUid ? await recordedIn(client, elemUid) : undefined;
 
   return JSON.stringify(
@@ -950,7 +950,7 @@ function setCkfDescription(doc: string, description: string, applied: string[]):
   const head = doc.slice(0, mainStart);
   const tail = doc
     .slice(mainStart)
-    .replace(/<Qry:description\b[^>]*?\/>/g, `<Qry:description default="false" value="${descEsc}"/>`)
+    .replaceAll(/<Qry:description\b[^>]*?\/>/g, `<Qry:description default="false" value="${descEsc}"/>`)
     .replace(/(<Qry:entityProperties\b[^>]*?adtCore:description=")[^"]*"/, `$1${descEsc}"`);
   applied.push(`description set to "${description}"`);
   return head + tail;
@@ -1155,7 +1155,7 @@ export function replaceMemberGroups(
   newGroups: string,
   firstGroupIdx = splitMemberGroups(memberXml).firstGroupIdx
 ): string {
-  const stripped = memberXml.replace(/<Qry:groups\b[^>]*?(\/>|>[\s\S]*?<\/Qry:groups>)/g, '');
+  const stripped = memberXml.replaceAll(/<Qry:groups\b[^>]*?(\/>|>[\s\S]*?<\/Qry:groups>)/g, '');
   const at = firstGroupIdx === -1 ? stripped.lastIndexOf('</Qry:member>') : firstGroupIdx;
   return stripped.slice(0, at) + newGroups + stripped.slice(at);
 }
@@ -1195,7 +1195,7 @@ export async function bwUpdateRkf(client: BwClient, args: UpdateRkfArgs): Promis
     args.transport_request?.toUpperCase()
   );
 
-  const elemUid = document.match(/<Qry:mainComponent\b[^>]*?\bid="([^"]+)"/)?.[1];
+  const elemUid = (/<Qry:mainComponent\b[^>]*?\bid="([^"]+)"/.exec(document))?.[1];
   const recorded = args.transport_request && elemUid ? await recordedIn(client, elemUid) : undefined;
 
   return JSON.stringify(
@@ -1237,7 +1237,7 @@ async function buildRkfRestrictionGroups(
   restrictions: RkfRestriction[]
 ): Promise<string> {
   const { body } = await client.get(path, rkfAccept());
-  const provider = body.match(/<Qry:mainComponent\b[^>]*?\bproviderName="([^"]*)"/)?.[1];
+  const provider = (/<Qry:mainComponent\b[^>]*?\bproviderName="([^"]*)"/.exec(body))?.[1];
   if (!provider) throw new Error(`Could not determine the InfoProvider of RKF '${nameUpper}'.`);
   const parts: string[] = [];
   for (const r of restrictions) {
@@ -1268,7 +1268,7 @@ function applyRkfChanges(doc: string, args: UpdateRkfArgs, groupsXml: string | u
   if (args.description !== undefined) {
     const descEsc = escapeXml(args.description);
     main = main
-      .replace(/<Qry:description\b[^>]*?\/>/g, `<Qry:description default="false" value="${descEsc}"/>`)
+      .replaceAll(/<Qry:description\b[^>]*?\/>/g, `<Qry:description default="false" value="${descEsc}"/>`)
       .replace(/(<Qry:entityProperties\b[^>]*?adtCore:description=")[^"]*"/, `$1${descEsc}"`);
     applied.push(`description set to "${args.description}"`);
   }
@@ -1282,7 +1282,7 @@ function applyRkfChanges(doc: string, args: UpdateRkfArgs, groupsXml: string | u
 
 /** Swap the base key figure group and/or the restriction groups of the RKF's member. */
 function replaceRkfMemberGroups(main: string, args: UpdateRkfArgs, groupsXml: string | undefined, applied: string[]): string {
-  const memberMatch = main.match(/<Qry:member\b[^>]*?>[\s\S]*?<\/Qry:member>/);
+  const memberMatch = /<Qry:member\b[^>]*?>[\s\S]*?<\/Qry:member>/.exec(main);
   if (!memberMatch) throw new Error('Document has no <Qry:member> in the main component.');
   const memberXml = memberMatch[0];
   const { keyFigureGroup, others, firstGroupIdx } = splitMemberGroups(memberXml);
@@ -1637,7 +1637,7 @@ export async function bwCreateStructure(client: BwClient, args: CreateStructureA
     'x-csrf-token': await client.getCsrfToken(),
     ...lockSessionHeader(),
   });
-  const lockHandleA = lockA.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1];
+  const lockHandleA = (/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(lockA.body))?.[1];
   if (!lockHandleA) throw new Error(`No <LOCK_HANDLE> in CREA lock response:\n${lockA.body}`);
 
   await createStructureSkeleton(client, {
@@ -1722,7 +1722,7 @@ async function createStructureSkeleton(client: BwClient, r: ComponentSkeletonReq
       'x-csrf-token': await client.getCsrfToken(),
       ...lockSessionHeader(),
     });
-    if (transportResult.body.match(/<RESULT>([^<]*)<\/RESULT>/)?.[1] === 'E') {
+    if ((/<RESULT>([^<]*)<\/RESULT>/.exec(transportResult.body))?.[1] === 'E') {
       throw new Error(`transportchecks failed for package '${pkg}':\n${transportResult.body}`);
     }
 
@@ -1886,7 +1886,7 @@ export async function bwUpdateStructure(client: BwClient, args: UpdateStructureA
   }
   verifyStoredMoves(nameUpper, finalDocument, stored, state);
 
-  const elemUid = document.match(/<Qry:mainComponent\b[^>]*?\bid="([^"]+)"/)?.[1];
+  const elemUid = (/<Qry:mainComponent\b[^>]*?\bid="([^"]+)"/.exec(document))?.[1];
   const recorded = args.transport_request && elemUid ? await recordedIn(client, elemUid) : undefined;
 
   return JSON.stringify(
@@ -2158,9 +2158,9 @@ export function applyVariableChanges(
   if (mainStart === -1) throw new Error('Document has no <Qry:mainComponent>.');
   const head = doc.slice(0, mainStart);
   let main = doc.slice(mainStart);
-  const mainOpen = main.match(/^<Qry:mainComponent\b[^>]*>/)?.[0] ?? '';
+  const mainOpen = (/^<Qry:mainComponent\b[^>]*>/.exec(main))?.[0] ?? '';
   const isFormula = /\binfoObject="1FORMULA"/.test(mainOpen);
-  const dimension = mainOpen.match(/\bdimIndicator="([^"]*)"/)?.[1] ?? '';
+  const dimension = (/\bdimIndicator="([^"]*)"/.exec(mainOpen))?.[1] ?? '';
 
   checkVariableKindFields(isFormula, args);
   if (/<Qry:type>Text<\/Qry:type>/.test(main)) checkTextVariableChange(main, args);
@@ -2225,7 +2225,7 @@ function checkVariableKindFields(isFormula: boolean, args: UpdateVariableArgs): 
 }
 
 function checkTextVariableChange(main: string, args: UpdateVariableArgs): void {
-  const current = main.match(/<Qry:procType>([^<]*)<\/Qry:procType>/)?.[1] ?? '';
+  const current = (/<Qry:procType>([^<]*)<\/Qry:procType>/.exec(main))?.[1] ?? '';
   const target = args.processing_type ?? current;
   // A replacement path sits on the characteristic it shows, the others on 1TEXT, and the
   // reference characteristic cannot be changed on an existing variable.
@@ -2248,14 +2248,14 @@ function checkTextVariableChange(main: string, args: UpdateVariableArgs): void {
 
 function setVariableUnitCurrency(main: string, args: UpdateVariableArgs, dimension: string, applied: string[]): string {
   let out = main;
-  const currentKey = (tag: string) => out.match(new RegExp(`<Qry:${tag}\\b[^>]*\\bkey="([^"]*)"`))?.[1];
+  const currentKey = (tag: string) => (new RegExp(String.raw`<Qry:${tag}\b[^>]*\bkey="([^"]*)"`).exec(out))?.[1];
   const currency = args.currency !== undefined ? args.currency : currentKey('currency');
   const unit = args.unit !== undefined ? args.unit : currentKey('unit');
   checkUnitCurrency(dimension, currency || undefined, unit || undefined);
   for (const [tag, value] of [['currency', args.currency], ['unit', args.unit]] as const) {
     if (value === undefined) continue;
     const el = value ? `<Qry:${tag} key="${escapeXml(value.toUpperCase())}"/>` : `<Qry:${tag}/>`;
-    const re = new RegExp(`<Qry:${tag}\\b[^>]*?(\\/>|>[\\s\\S]*?<\\/Qry:${tag}>)`);
+    const re = new RegExp(String.raw`<Qry:${tag}\b[^>]*?(\/>|>[\s\S]*?<\/Qry:${tag}>)`);
     if (!re.test(out)) throw new Error(`Document has no <Qry:${tag}> element.`);
     out = out.replace(re, el);
     applied.push(`${tag} set to ${value ? value.toUpperCase() : '(none)'}`);
@@ -2367,7 +2367,7 @@ export async function bwUpdateVariable(client: BwClient, args: UpdateVariableArg
     args.transport_request?.toUpperCase()
   );
 
-  const elemUid = document.match(/<Qry:mainComponent\b[^>]*?\bid="([^"]+)"/)?.[1];
+  const elemUid = (/<Qry:mainComponent\b[^>]*?\bid="([^"]+)"/.exec(document))?.[1];
   const recorded = args.transport_request && elemUid ? await recordedIn(client, elemUid) : undefined;
 
   return JSON.stringify(

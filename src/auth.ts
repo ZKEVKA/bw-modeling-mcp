@@ -137,7 +137,7 @@ export function clientSecretBasic(req: Request, res: Response, next: NextFunctio
     const colon = decoded.indexOf(':');
     if (colon < 1) throw new Error('no client id');
     // Both parts travel form-urlencoded inside the header.
-    const formDecode = (s: string): string => decodeURIComponent(s.replace(/\+/g, ' '));
+    const formDecode = (s: string): string => decodeURIComponent(s.replaceAll('+', ' '));
     clientId = formDecode(decoded.slice(0, colon));
     clientSecret = formDecode(decoded.slice(colon + 1));
   } catch {
@@ -254,7 +254,7 @@ export function setupOAuth(app: Express, options: OAuthOptions, log: Logger): Re
   app.use('/authorize', express.urlencoded({ extended: false }));
   app.use('/authorize', (req, _res, next) => {
     if (req.method === 'POST' && req.query.client_id && !req.body?.client_id) {
-      req.body = { ...req.query, ...(req.body || {}) };
+      req.body = { ...req.query, ...req.body };
     }
     const params = (req.method === 'POST' ? req.body : req.query) as Record<string, unknown> | undefined;
     if (typeof params?.client_id === 'string' && typeof params?.redirect_uri === 'string') {

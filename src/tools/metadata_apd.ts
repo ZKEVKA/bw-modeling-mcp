@@ -117,8 +117,8 @@ function parseAttributes(raw: string): Record<string, string> {
  * process chains, where the document order says nothing about what runs after what.
  */
 export function parseApdXml(xml: string): { nodes: ApdNode[]; edges: ApdEdge[]; header: Record<string, string> } {
-  const headerRaw = xml.match(/<ANALYSIS_PROCESS\b([^>]*)>/)?.[1] ?? '';
-  const nodesBlock = xml.match(/<NODES>([\s\S]*?)<\/NODES>/)?.[1] ?? '';
+  const headerRaw = (/<ANALYSIS_PROCESS\b([^>]*)>/.exec(xml))?.[1] ?? '';
+  const nodesBlock = (/<NODES>([\s\S]*?)<\/NODES>/.exec(xml))?.[1] ?? '';
 
   const nodes: ApdNode[] = [];
   // Self-closing and paired elements in one pass; the body of a paired one carries the
@@ -138,7 +138,7 @@ export function parseApdXml(xml: string): { nodes: ApdNode[]; edges: ApdEdge[]; 
   }
 
   const edges: ApdEdge[] = [];
-  const mappings = xml.match(/<MAPPINGS>([\s\S]*?)<\/MAPPINGS>/)?.[1] ?? '';
+  const mappings = (/<MAPPINGS>([\s\S]*?)<\/MAPPINGS>/.exec(xml))?.[1] ?? '';
   // The field rules of an edge sit in the body of its <MAPPING>, so the element has to be
   // read with its body, not just its opening tag.
   for (const e of mappings.matchAll(/<MAPPING\b([^>]*?)(?:\/>|>([\s\S]*?)<\/MAPPING>)/g)) {
@@ -378,7 +378,7 @@ async function processTexts(client: BwClient, processes: string[]): Promise<Map<
  * any release, so this is how they are found by name.
  */
 async function listAnalysisProcesses(client: BwClient, pattern: string): Promise<string> {
-  const like = sqlLiteral(pattern.trim().toUpperCase()).replace(/\*/g, '%');
+  const like = sqlLiteral(pattern.trim().toUpperCase()).replaceAll('*', '%');
   const rows = await queryTable(
     client,
     `SELECT process, objvers, tstpnm, timestmp FROM rsant_process WHERE process LIKE '${like}'`,
@@ -448,8 +448,7 @@ export async function readAnalysisProcess(client: BwClient, processName: string)
 
   const out: string[] = [];
   out.push(`Analysis Process: ${head.PROCESS}`);
-  out.push('Source: metadata tables (read-only — no release publishes a REST resource for the');
-  out.push('        analysis process, and BW/4HANA does not have the object type at all)');
+  out.push('Source: metadata tables (read-only — no release publishes a REST resource for the', '        analysis process, and BW/4HANA does not have the object type at all)');
   if (description) out.push(`Description:  ${description.trim()}`);
   out.push(`Application:  ${head.APPL || '(none)'}`);
   out.push(`Version:      ${version} — ${VERSION_LABEL[version] ?? 'unknown version'}`);
@@ -460,8 +459,7 @@ export async function readAnalysisProcess(client: BwClient, processName: string)
 
   const xml = xmlRow?.XML ?? '';
   if (!xml.trim()) {
-    out.push('');
-    out.push('The definition (RSANT_PROCESS.XML) is empty for this version — nothing to render.');
+    out.push('', 'The definition (RSANT_PROCESS.XML) is empty for this version — nothing to render.');
     return out.join('\n');
   }
 

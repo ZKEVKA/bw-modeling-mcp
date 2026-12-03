@@ -22,10 +22,10 @@ import { linkedComponentsNote } from './query_check.js';
 /** Escape a string for use in an XML attribute value or text node. */
 export function escapeXml(s: string): string {
   return s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
 }
 
 /**
@@ -37,10 +37,10 @@ export function escapeXml(s: string): string {
  */
 export function unescapeXml(s: string): string {
   return s
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&amp;/g, '&');
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&amp;', '&');
 }
 
 /** Escape a string for literal use inside a RegExp. */
@@ -72,8 +72,8 @@ export function parseCheckResult(body: string): string[] {
   let entryMatch: RegExpExecArray | null;
   while ((entryMatch = entryRegex.exec(body)) !== null) {
     const entry = entryMatch[1];
-    const messageType = entry.match(/messageType="([^"]*)"/)?.[1] ?? '';
-    const title = entry.match(/<atom:title>([\s\S]*?)<\/atom:title>/)?.[1]?.trim() ?? '';
+    const messageType = (/messageType="([^"]*)"/.exec(entry))?.[1] ?? '';
+    const title = (/<atom:title>([\s\S]*?)<\/atom:title>/.exec(entry))?.[1]?.trim() ?? '';
     if (messageType === 'Error') {
       errorTitles.push(title || '(no title)');
     } else if (title) {
@@ -100,7 +100,7 @@ export function parseCheckResult(body: string): string[] {
  * XML element messages"), so without this no follow-up call could repair such a query.
  */
 export function stripCheckMarkers(xml: string): string {
-  return xml.replace(/\s*<(?:[A-Za-z]+:)?messages\b[^>]*?(?:\/>|>[\s\S]*?<\/(?:[A-Za-z]+:)?messages>)/g, '');
+  return xml.replaceAll(/\s*<(?:[A-Za-z]+:)?messages\b[^>]*?(?:\/>|>[\s\S]*?<\/(?:[A-Za-z]+:)?messages>)/g, '');
 }
 
 /**
@@ -200,13 +200,13 @@ export function matchDimensionElement(
   iobj: string
 ): { container: string; id: string | undefined; start: number; end: number } | null {
   const re = new RegExp(
-    `<Qry:(rows|columns|free)\\b[^>]*xsi:type="Qry:Dimension"[^>]*infoObjectName="${escapeRegex(iobj)}"[^>]*>[\\s\\S]*?</Qry:\\1>`
+    String.raw`<Qry:(rows|columns|free)\b[^>]*xsi:type="Qry:Dimension"[^>]*infoObjectName="${escapeRegex(iobj)}"[^>]*>[\s\S]*?</Qry:\1>`
   );
   const m = re.exec(doc);
   if (!m) return null;
   const element = m[0];
-  const openTag = element.match(/^<Qry:(?:rows|columns|free)\b[^>]*>/)?.[0] ?? '';
-  const id = openTag.match(/\bid="([^"]+)"/)?.[1];
+  const openTag = (/^<Qry:(?:rows|columns|free)\b[^>]*>/.exec(element))?.[0] ?? '';
+  const id = (/\bid="([^"]+)"/.exec(openTag))?.[1];
   return { container: m[1], id, start: m.index, end: m.index + element.length };
 }
 
@@ -223,7 +223,7 @@ function findSelectionElement(
   let m: RegExpExecArray | null;
   while ((m = re.exec(doc)) !== null) {
     const full = m[0];
-    const openTag = full.match(/^<Qry:selections\b[^>]*?(?:\/?>)/)?.[0] ?? full;
+    const openTag = (/^<Qry:selections\b[^>]*?(?:\/?>)/.exec(full))?.[0] ?? full;
     if (predicate(openTag)) {
       return { full, start: m.index, end: m.index + full.length };
     }
@@ -233,8 +233,8 @@ function findSelectionElement(
 
 /** Remove every Qry:selections element whose opening tag satisfies the predicate. */
 function removeSelectionsMatching(doc: string, predicate: (openTag: string) => boolean): string {
-  return doc.replace(/<Qry:selections\b[^>]*?(\/>|>[\s\S]*?<\/Qry:selections>)/g, (full) => {
-    const openTag = full.match(/^<Qry:selections\b[^>]*?(?:\/?>)/)?.[0] ?? full;
+  return doc.replaceAll(/<Qry:selections\b[^>]*?(\/>|>[\s\S]*?<\/Qry:selections>)/g, (full) => {
+    const openTag = (/^<Qry:selections\b[^>]*?(?:\/?>)/.exec(full))?.[0] ?? full;
     return predicate(openTag) ? '' : full;
   });
 }
@@ -286,7 +286,7 @@ export function locateMainComponentRegion(doc: string, what: string): { start: n
 function mainComponentProviderName(doc: string): string {
   const region = locateMainComponentRegion(doc, 'provider name lookup');
   const openTag = doc.slice(region.start, doc.indexOf('>', region.start) + 1);
-  return openTag.match(/\bproviderName="([^"]+)"/)?.[1] ?? '';
+  return (/\bproviderName="([^"]+)"/.exec(openTag))?.[1] ?? '';
 }
 
 /** Add firstCustomDimension to the mainComponent opening tag (no-op if present). */
@@ -345,11 +345,11 @@ export function findKeyFigureStructure(
   let fallbackEvidence = 0;
   while ((m = re.exec(sub)) !== null) {
     const full = m[0];
-    const openTag = full.match(/^<Qry:(?:rows|columns)\b[^>]*?(?:\/?>)/)?.[0] ?? full;
+    const openTag = (/^<Qry:(?:rows|columns)\b[^>]*?(?:\/?>)/.exec(full))?.[0] ?? full;
     if (!openTag.includes('xsi:type="Qry:CustomDimension"')) continue;
     const hit = {
       container: m[1],
-      id: openTag.match(/\bid="([^"]+)"/)?.[1],
+      id: (/\bid="([^"]+)"/.exec(openTag))?.[1],
       element: full,
       start: region.start + m.index,
       end: region.start + m.index + full.length,
@@ -380,11 +380,11 @@ export function findCharacteristicStructure(doc: string): StructureHit | null {
   let m: RegExpExecArray | null;
   while ((m = re.exec(sub)) !== null) {
     const full = m[0];
-    const openTag = full.match(/^<Qry:(?:rows|columns)\b[^>]*?(?:\/?>)/)?.[0] ?? full;
+    const openTag = (/^<Qry:(?:rows|columns)\b[^>]*?(?:\/?>)/.exec(full))?.[0] ?? full;
     if (!openTag.includes('xsi:type="Qry:CustomDimension"')) continue;
     const start = region.start + m.index;
     if (keyFigures && keyFigures.start === start) continue;
-    return { container: m[1], id: openTag.match(/\bid="([^"]+)"/)?.[1], element: full, start, end: start + full.length };
+    return { container: m[1], id: (/\bid="([^"]+)"/.exec(openTag))?.[1], element: full, start, end: start + full.length };
   }
   return null;
 }
@@ -404,7 +404,7 @@ function findContainerByStructureId(doc: string, id: string): boolean {
   const re = /<Qry:(rows|columns)\b[^>]*?(\/>|>[\s\S]*?<\/Qry:\1>)/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(sub)) !== null) {
-    const openTag = m[0].match(/^<Qry:(?:rows|columns)\b[^>]*?(?:\/?>)/)?.[0] ?? m[0];
+    const openTag = (/^<Qry:(?:rows|columns)\b[^>]*?(?:\/?>)/.exec(m[0]))?.[0] ?? m[0];
     if (openTag.includes(`id="${id}"`)) return true;
   }
   return false;
@@ -425,11 +425,11 @@ function findReusableStructureContainer(
   let m: RegExpExecArray | null;
   while ((m = re.exec(sub)) !== null) {
     const full = m[0];
-    const openTag = full.match(/^<Qry:(?:rows|columns)\b[^>]*?(?:\/?>)/)?.[0] ?? full;
+    const openTag = (/^<Qry:(?:rows|columns)\b[^>]*?(?:\/?>)/.exec(full))?.[0] ?? full;
     if (openTag.includes('reusable="true"') && openTag.includes(`technicalName="${techNameUpper}"`)) {
       return {
         container: m[1],
-        id: openTag.match(/\bid="([^"]+)"/)?.[1],
+        id: (/\bid="([^"]+)"/.exec(openTag))?.[1],
         element: full,
         start: region.start + m.index,
         end: region.start + m.index + full.length,
@@ -445,7 +445,7 @@ function clearFirstCustomDimension(doc: string, id: string): string {
   if (start < 0) return doc;
   const openEnd = doc.indexOf('>', start);
   const openTag = doc.slice(start, openEnd + 1);
-  if (!openTag.match(new RegExp(`\\bfirstCustomDimension="${escapeRegex(id)}"`))) return doc;
+  if (!(new RegExp(String.raw`\bfirstCustomDimension="${escapeRegex(id)}"`).exec(openTag))) return doc;
   const newOpen = openTag.replace(/\s*firstCustomDimension="[^"]*"/, '');
   return doc.slice(0, start) + newOpen + doc.slice(openEnd + 1);
 }
@@ -455,9 +455,9 @@ export function findSubComponentIdByTechnicalName(doc: string, techNameUpper: st
   const re = /<Qry:subComponents\b[^>]*?(\/>|>[\s\S]*?<\/Qry:subComponents>)/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(doc)) !== null) {
-    const openTag = m[0].match(/^<Qry:subComponents\b[^>]*?(?:\/?>)/)?.[0] ?? m[0];
+    const openTag = (/^<Qry:subComponents\b[^>]*?(?:\/?>)/.exec(m[0]))?.[0] ?? m[0];
     if (openTag.includes(`technicalName="${techNameUpper}"`)) {
-      return openTag.match(/\bid="([^"]+)"/)?.[1];
+      return (/\bid="([^"]+)"/.exec(openTag))?.[1];
     }
   }
   return undefined;
@@ -465,9 +465,9 @@ export function findSubComponentIdByTechnicalName(doc: string, techNameUpper: st
 
 /** Extract the CINLink defaultHint value from a member element, if any. */
 function cinLinkValue(member: string): string | undefined {
-  const dh = member.match(/<Qry:defaultHint>[\s\S]*?<\/Qry:defaultHint>/)?.[0];
-  if (!dh || !dh.includes('<Qry:type>CINLink</Qry:type>')) return undefined;
-  return dh.match(/<Qry:value>([^<]+)<\/Qry:value>/)?.[1];
+  const dh = (/<Qry:defaultHint>[\s\S]*?<\/Qry:defaultHint>/.exec(member))?.[0];
+  if (!dh?.includes('<Qry:type>CINLink</Qry:type>')) return undefined;
+  return (/<Qry:value>([^<]+)<\/Qry:value>/.exec(dh))?.[1];
 }
 
 /**
@@ -483,7 +483,7 @@ function findMemberReferencingComponent(doc: string, componentId: string): strin
   let m: RegExpExecArray | null;
   while ((m = memberRe.exec(sub)) !== null) {
     if (m[0].includes(needle)) {
-      return m[0].match(/^<Qry:members\b[^>]*?\bid="([^"]+)"/)?.[1] ?? '(unknown)';
+      return (/^<Qry:members\b[^>]*?\bid="([^"]+)"/.exec(m[0]))?.[1] ?? '(unknown)';
     }
   }
   return undefined;
@@ -502,7 +502,7 @@ const DESCRIPTION_RE = /<Qry:description\b([^>]*?)(\/>|>([\s\S]*?)<\/Qry:descrip
 export function textVariableTokens(doc: string): string[] {
   const names = new Set<string>();
   for (const m of doc.matchAll(DESCRIPTION_RE)) {
-    const value = m[1].match(/\bvalue="([^"]*)"/)?.[1] ?? '';
+    const value = (/\bvalue="([^"]*)"/.exec(m[1]))?.[1] ?? '';
     for (const t of value.matchAll(/&amp;([A-Za-z0-9_/]+)&amp;/g)) names.add(t[1].toUpperCase());
   }
   return [...names];
@@ -514,8 +514,8 @@ export function textVariableTokens(doc: string): string[] {
  * alone the query saves as consistent and shows the literal &NAME& at runtime.
  */
 export function bindDescriptionVariables(doc: string, uids: Map<string, string>): string {
-  return doc.replace(DESCRIPTION_RE, (whole, attrs: string, _end: string, body: string | undefined) => {
-    const value = attrs.match(/\bvalue="([^"]*)"/)?.[1] ?? '';
+  return doc.replaceAll(DESCRIPTION_RE, (whole, attrs: string, _end: string, body: string | undefined) => {
+    const value = (/\bvalue="([^"]*)"/.exec(attrs))?.[1] ?? '';
     const inner = body ?? '';
     const missing = [...value.matchAll(/&amp;([A-Za-z0-9_/]+)&amp;/g)]
       .map((t) => uids.get(t[1].toUpperCase()))
@@ -543,7 +543,7 @@ export async function bindTextVariables(client: BwClient, doc: string): Promise<
     if (!/<Qry:type>Text<\/Qry:type>/.test(resolved.subComponentXml)) continue;
     uids.set(name, resolved.componentId);
     for (const sc of [{ id: resolved.componentId, xml: resolved.subComponentXml }, ...resolved.extraSubComponents]) {
-      if (!new RegExp(`<Qry:subComponents\\b[^>]*\\bid="${escapeRegex(sc.id)}"`).test(out)) {
+      if (!new RegExp(String.raw`<Qry:subComponents\b[^>]*\bid="${escapeRegex(sc.id)}"`).test(out)) {
         out = out.replace('<Qry:mainComponent', `${sc.xml}<Qry:mainComponent`);
       }
     }
@@ -555,8 +555,8 @@ export async function bindTextVariables(client: BwClient, doc: string): Promise<
 export function masterLanguageOf(doc: string, objectName: string): string | undefined {
   const want = objectName.toUpperCase();
   for (const m of doc.matchAll(/<Qry:entityProperties\b[^>]*>/g)) {
-    if (m[0].match(/\badtCore:name="([^"]*)"/i)?.[1]?.toUpperCase() !== want) continue;
-    return m[0].match(/\badtCore:masterLanguage="([^"]+)"/i)?.[1]?.toUpperCase();
+    if ((/\badtCore:name="([^"]*)"/i.exec(m[0]))?.[1]?.toUpperCase() !== want) continue;
+    return (/\badtCore:masterLanguage="([^"]+)"/i.exec(m[0]))?.[1]?.toUpperCase();
   }
   return undefined;
 }
@@ -583,9 +583,9 @@ export function descriptionSlots(doc: string): DescriptionSlot[] {
     while (next < owners.length && owners[next].index! < m.index!) next++;
     const owner = owners[next - 1];
     slots.push({
-      owner: owner?.[0].match(/\btechnicalName="([^"]+)"/)?.[1] ?? owner?.[1] ?? '(document)',
+      owner: (/\btechnicalName="([^"]+)"/.exec(owner?.[0]))?.[1] ?? owner?.[1] ?? '(document)',
       own: /\bdefault="false"/.test(m[1]),
-      empty: (m[1].match(/\bvalue="([^"]*)"/)?.[1] ?? '') === '',
+      empty: ((/\bvalue="([^"]*)"/.exec(m[1]))?.[1] ?? '') === '',
       component: !owner || /^<Qry:(mainComponent|subComponents)\b/.test(owner[0]),
     });
   }
@@ -764,7 +764,7 @@ export async function withQueryDocument(
     'x-csrf-token': csrf,
     ...lockSessionHeader(),
   });
-  const lockMatch = lockResponse.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/);
+  const lockMatch = /<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(lockResponse.body);
   if (!lockMatch) {
     throw new Error(`No <LOCK_HANDLE> in lock response:\n${lockResponse.body}`);
   }
@@ -962,7 +962,7 @@ function assertStructureMembersUnreferenced(doc: string, struct: { start: number
   let im: RegExpExecArray | null;
   while ((im = idRe.exec(struct.element)) !== null) memberIds.add(im[1]);
   const rest = doc.slice(0, struct.start) + doc.slice(struct.end);
-  const referencedBy = [...memberIds].filter((id) => new RegExp(`\\bmember="${escapeRegex(id)}"`).test(rest));
+  const referencedBy = [...memberIds].filter((id) => new RegExp(String.raw`\bmember="${escapeRegex(id)}"`).test(rest));
   if (referencedBy.length > 0) {
     throw new Error(
       `Cannot remove structure '${nameUpper}': its members are referenced by remaining formula ` +
@@ -981,7 +981,7 @@ function structureComponentRefs(element: string): Set<string> {
   for (const cm of element.matchAll(/\bcomponent="([^"]+)"/g)) refIds.add(cm[1]);
   for (const dh of element.matchAll(/<Qry:defaultHint>[\s\S]*?<\/Qry:defaultHint>/g)) {
     if (dh[0].includes('<Qry:type>CINLink</Qry:type>')) {
-      const v = dh[0].match(/<Qry:value>([^<]+)<\/Qry:value>/)?.[1];
+      const v = (/<Qry:value>([^<]+)<\/Qry:value>/.exec(dh[0]))?.[1];
       if (v) refIds.add(v);
     }
   }
@@ -1008,7 +1008,7 @@ function applyLayoutRemoveStructure(doc: string, op: LayoutOperation, summary: s
   // Drop now-unreferenced subComponents.
   for (const id of refIds) {
     const stillUsed =
-      new RegExp(`\\bcomponent="${escapeRegex(id)}"`).test(doc) ||
+      new RegExp(String.raw`\bcomponent="${escapeRegex(id)}"`).test(doc) ||
       doc.includes(`<Qry:value>${id}</Qry:value>`);
     if (!stillUsed) doc = removeSubComponentById(doc, id);
   }
@@ -1194,7 +1194,7 @@ export function buildFilterSelection(vid: string, iobj: string, tokens: string):
  * localDimension (or before the closing tag if none is present).
  */
 export function setTokensInSelection(selection: string, newTokens: string): string {
-  const stripped = selection.replace(/<Qry:tokens\b[^>]*?(\/>|>[\s\S]*?<\/Qry:tokens>)/g, '');
+  const stripped = selection.replaceAll(/<Qry:tokens\b[^>]*?(\/>|>[\s\S]*?<\/Qry:tokens>)/g, '');
   const locIdx = stripped.indexOf('<Qry:localDimension');
   if (locIdx >= 0) {
     return stripped.slice(0, locIdx) + newTokens + '\n  ' + stripped.slice(locIdx);
@@ -1225,7 +1225,7 @@ function upsertFilterSelection(doc: string, iobj: string, tokens: string): strin
 
 /** True if a Qry:subComponents element with the given id already exists. */
 export function hasSubComponentId(doc: string, id: string): boolean {
-  return new RegExp(`<Qry:subComponents\\b[^>]*\\bid="${escapeRegex(id)}"`).test(doc);
+  return new RegExp(String.raw`<Qry:subComponents\b[^>]*\bid="${escapeRegex(id)}"`).test(doc);
 }
 
 /** Insert a subComponents element immediately before Qry:mainComponent. */
@@ -1235,8 +1235,8 @@ export function insertSubComponent(doc: string, xml: string): string {
 
 /** Remove the Qry:subComponents element with the given id (both forms). */
 export function removeSubComponentById(doc: string, id: string): string {
-  return doc.replace(/<Qry:subComponents\b[^>]*?(\/>|>[\s\S]*?<\/Qry:subComponents>)/g, (full) => {
-    const openTag = full.match(/^<Qry:subComponents\b[^>]*?(?:\/?>)/)?.[0] ?? full;
+  return doc.replaceAll(/<Qry:subComponents\b[^>]*?(\/>|>[\s\S]*?<\/Qry:subComponents>)/g, (full) => {
+    const openTag = (/^<Qry:subComponents\b[^>]*?(?:\/?>)/.exec(full))?.[0] ?? full;
     return openTag.includes(`id="${id}"`) ? '' : full;
   });
 }
@@ -1272,10 +1272,10 @@ export async function resolveVariable(client: BwClient, variableName: string): P
   const varResult = await client.get(`/sap/bw/modeling/variable/${bwSeg(nameLower)}/a`, variableAccept());
   const body = varResult.body;
 
-  const mainMatch = body.match(/<Qry:mainComponent\b[^>]*?(\/>|>[\s\S]*?<\/Qry:mainComponent>)/);
-  const rootTag = body.match(/<([\w:]+)[\s>]/)?.[1] ?? '(unknown root)';
+  const mainMatch = /<Qry:mainComponent\b[^>]*?(\/>|>[\s\S]*?<\/Qry:mainComponent>)/.exec(body);
+  const rootTag = (/<([\w:]+)[\s>]/.exec(body))?.[1] ?? '(unknown root)';
   const mainElement = mainMatch?.[0] ?? '';
-  const openTag = mainElement.match(/^<Qry:mainComponent\b[^>]*?(?:\/?>)/)?.[0] ?? '';
+  const openTag = (/^<Qry:mainComponent\b[^>]*?(?:\/?>)/.exec(mainElement))?.[0] ?? '';
   if (!mainMatch || !openTag.includes('xsi:type="Qry:Variable"')) {
     throw new Error(
       `GET /sap/bw/modeling/variable/${nameLower}/a did not return a mainComponent with ` +
@@ -1284,8 +1284,8 @@ export async function resolveVariable(client: BwClient, variableName: string): P
     );
   }
 
-  const mainId = openTag.match(/\bid="([^"]+)"/)?.[1];
-  const characteristic = openTag.match(/\binfoObject="([^"]+)"/)?.[1];
+  const mainId = (/\bid="([^"]+)"/.exec(openTag))?.[1];
+  const characteristic = (/\binfoObject="([^"]+)"/.exec(openTag))?.[1];
   if (!characteristic) {
     throw new Error(`Variable '${nameUpper}' definition carries no infoObject attribute — cannot determine the filter characteristic.`);
   }
@@ -1311,8 +1311,8 @@ export async function resolveVariable(client: BwClient, variableName: string): P
   let m: RegExpExecArray | null;
   while ((m = scRe.exec(body)) !== null) {
     const full = m[0];
-    const scOpen = full.match(/^<Qry:subComponents\b[^>]*?(?:\/?>)/)?.[0] ?? full;
-    const id = scOpen.match(/\bid="([^"]+)"/)?.[1];
+    const scOpen = (/^<Qry:subComponents\b[^>]*?(?:\/?>)/.exec(full))?.[0] ?? full;
+    const id = (/\bid="([^"]+)"/.exec(scOpen))?.[1];
     if (id) extraSubComponents.push({ id, xml: full });
   }
 
@@ -1392,7 +1392,7 @@ function applyFilterRemove(doc: string, op: FilterOperation, summary: string[]):
   // This scan stays document-wide on purpose: member groups elsewhere can
   // also reference a variable by id.
   for (const varId of varIds) {
-    if (!new RegExp(`\\bvariable="${escapeRegex(varId)}"`).test(doc)) {
+    if (!new RegExp(String.raw`\bvariable="${escapeRegex(varId)}"`).test(doc)) {
       doc = removeSubComponentById(doc, varId);
     }
   }
@@ -1574,12 +1574,12 @@ function calculationEl(memberXml: string, calc: MemberCalculation | false): stri
   }
 
   const own = memberXml.slice(0, memberOwnContentEnd(memberXml));
-  const current = own.match(/<Qry:calculation\b[^>]*?(\/>|>[\s\S]*?<\/Qry:calculation>)/)?.[0] ?? '';
-  const explicit = current !== '' && !/\bdefault="true"/.test(current.match(/^<Qry:calculation\b[^>]*>/)![0]);
-  const attr = (name: string) => (explicit ? current.match(new RegExp(`\\b${name}="([^"]*)"`))?.[1] : undefined);
+  const current = (/<Qry:calculation\b[^>]*?(\/>|>[\s\S]*?<\/Qry:calculation>)/.exec(own))?.[0] ?? '';
+  const explicit = current !== '' && !/\bdefault="true"/.test(/^<Qry:calculation\b[^>]*>/.exec(current)![0]);
+  const attr = (name: string) => (explicit ? (new RegExp(String.raw`\b${name}="([^"]*)"`).exec(current))?.[1] : undefined);
   const child = (name: string) =>
-    explicit ? current.match(new RegExp(`<Qry:${name}>([^<]*)</Qry:${name}>`))?.[1] === 'true' : undefined;
-  const aggrDirection = explicit ? current.match(/<Qry:aggrDirection>[^<]*<\/Qry:aggrDirection>/)?.[0] ?? '' : '';
+    explicit ? (new RegExp(`<Qry:${name}>([^<]*)</Qry:${name}>`).exec(current))?.[1] === 'true' : undefined;
+  const aggrDirection = explicit ? (/<Qry:aggrDirection>[^<]*<\/Qry:aggrDirection>/.exec(current))?.[0] ?? '' : '';
 
   const singleValuesAs = calc.single_values_as ?? attr('singleValuesAs') ?? 'blank';
   const resultAs = calc.result_as ?? attr('resultAs') ?? 'blank';
@@ -1777,12 +1777,12 @@ export function setMemberRestrictionGroup(memberXml: string, iobj: string, group
   const ownEnd = memberOwnContentEnd(memberXml);
   let own = memberXml.slice(0, ownEnd);
   const rest = memberXml.slice(ownEnd);
-  own = own.replace(GROUPS_RE, (full) => {
-    const openTag = full.match(/^<Qry:groups\b[^>]*?\/?>/)?.[0] ?? full;
+  own = own.replaceAll(GROUPS_RE, (full) => {
+    const openTag = (/^<Qry:groups\b[^>]*?\/?>/.exec(full))?.[0] ?? full;
     return openTag.includes(`infoObject="${iobj}"`) ? '' : full;
   });
   // Drop the blank line a removed group leaves behind.
-  own = own.replace(/\n[ \t]*\n/g, '\n');
+  own = own.replaceAll(/\n[ \t]*\n/g, '\n');
   if (!groupXml) return own + rest;
   let lastGroupEnd = -1;
   for (const m of own.matchAll(GROUPS_RE)) lastGroupEnd = m.index! + m[0].length;
@@ -1837,7 +1837,7 @@ export function parseQueryHierarchy(xml: string): QueryHierarchyIndex | undefine
 
 /** One <node> of the hierarchy answer; undefined for the rest node and for a node without a name. */
 function parseHierarchyNode(attrs: string): QueryHierarchyNode | undefined {
-  const attr = (n: string) => unescapeXml(attrs.match(new RegExp(`\\b${n}="([^"]*)"`))?.[1] ?? '');
+  const attr = (n: string) => unescapeXml((new RegExp(String.raw`\b${n}="([^"]*)"`).exec(attrs))?.[1] ?? '');
   const iobj = attr('iobj');
   if (iobj.startsWith('1HIER_REST')) return undefined;
   const node: QueryHierarchyNode = { name: attr('ext'), internal: attr('int'), text: attr('txt'), textNode: iobj === TEXT_NODE };
@@ -1894,11 +1894,11 @@ export function switchHierarchyInXml(
   const groups = [...xml.matchAll(GROUPS_RE)].map((g) => ({
     start: g.index!,
     end: g.index! + g[0].length,
-    cha: g[0].match(/^<Qry:groups\b[^>]*?\binfoObject="([^"]+)"/)?.[1],
+    cha: (/^<Qry:groups\b[^>]*?\binfoObject="([^"]+)"/.exec(g[0]))?.[1],
   }));
   let count = 0;
-  const out = xml.replace(/<Qry:tokens\b[^>]*?(\/>|>[\s\S]*?<\/Qry:tokens>)/g, (full, _end, offset: number) => {
-    const openTag = full.match(/^<Qry:tokens\b[^>]*?\/?>/)?.[0] ?? full;
+  const out = xml.replaceAll(/<Qry:tokens\b[^>]*?(\/>|>[\s\S]*?<\/Qry:tokens>)/g, (full, _end, offset: number) => {
+    const openTag = (/^<Qry:tokens\b[^>]*?\/?>/.exec(full))?.[0] ?? full;
     if (!openTag.includes('selectionType="nodes"') || !openTag.includes(`hierarchyName="${fromEsc}"`)) return full;
     count++;
     const newOpen = openTag.replace(`hierarchyName="${fromEsc}"`, `hierarchyName="${toEsc}"`);
@@ -1907,9 +1907,9 @@ export function switchHierarchyInXml(
     body = body.replace(/<Qry:name>[\s\S]*?<\/Qry:name>/, (name) =>
       name.replace(/<Qry:value>[^<]*<\/Qry:value>/, `<Qry:value>${toEsc}</Qry:value>`)
     );
-    const fromValue = body.match(/<Qry:fromValue\b[^>]*>[\s\S]*?<\/Qry:fromValue>/)?.[0];
+    const fromValue = (/<Qry:fromValue\b[^>]*>[\s\S]*?<\/Qry:fromValue>/.exec(body))?.[0];
     if (!fromValue) return newOpen + body;
-    const node = unescapeXml(fromValue.match(/<Qry:value>([^<]*)<\/Qry:value>/)?.[1] ?? '');
+    const node = unescapeXml((/<Qry:value>([^<]*)<\/Qry:value>/.exec(fromValue))?.[1] ?? '');
     const renamed = node ? nodeMap[node] : undefined;
     const targetName = renamed ?? node;
     const cha = groups.find((g) => offset >= g.start && offset < g.end)?.cha;
@@ -1979,7 +1979,7 @@ async function checkHierarchyNodes(
 
   const { body } = await client.get(`/sap/bw/modeling/query/${bwSeg(queryName.toLowerCase())}/a`, queryAccept());
   const doc = stripCheckMarkers(body);
-  const provider = doc.match(/<Qry:mainComponent\b[^>]*?\bproviderName="([^"]+)"/)?.[1] ?? '';
+  const provider = (/<Qry:mainComponent\b[^>]*?\bproviderName="([^"]+)"/.exec(doc))?.[1] ?? '';
 
   const cache = new Map<string, QueryHierarchyIndex | null>();
   const nodesOf = (cha: string, hierarchy: string) => cachedQueryHierarchy(client, provider, cache, cha, hierarchy);
@@ -2107,7 +2107,7 @@ async function checkSwitchTargets(
   if (scope === undefined) return;
   const from = escapeXml(op.from_hierarchy!.toUpperCase());
   for (const g of scope.matchAll(GROUPS_RE)) {
-    const cha = g[0].match(/^<Qry:groups\b[^>]*?\binfoObject="([^"]+)"/)?.[1];
+    const cha = (/^<Qry:groups\b[^>]*?\binfoObject="([^"]+)"/.exec(g[0]))?.[1];
     if (!cha || !g[0].includes(`hierarchyName="${from}"`)) continue;
     const nodes = await nodesOf(cha, op.to_hierarchy!);
     if (!nodes) continue;
@@ -2118,9 +2118,9 @@ async function checkSwitchTargets(
 }
 
 function checkSwitchToken(token: string, from: string, nodes: QueryHierarchyIndex, op: KeyFigureOperation, cha: string): void {
-  const openTag = token.match(/^<Qry:tokens\b[^>]*?\/?>/)?.[0] ?? '';
+  const openTag = (/^<Qry:tokens\b[^>]*?\/?>/.exec(token))?.[0] ?? '';
   if (!openTag.includes(`hierarchyName="${from}"`) || !openTag.includes('xsi:type="Qry:SelectionRange"')) return;
-  const node = unescapeXml(token.match(/<Qry:fromValue\b[^>]*>[\s\S]*?<Qry:value>([^<]*)<\/Qry:value>/)?.[1] ?? '');
+  const node = unescapeXml((/<Qry:fromValue\b[^>]*>[\s\S]*?<Qry:value>([^<]*)<\/Qry:value>/.exec(token))?.[1] ?? '');
   if (!node) return;
   // Existence only: where the target has the name as text node and as value, the switch
   // keeps the kind the node has now.
@@ -2300,7 +2300,7 @@ function memberOwnContentEnd(memberXml: string): number {
  */
 export function setMemberChildElement(memberXml: string, tag: string, newXml: string): string {
   const own = memberXml.slice(0, memberOwnContentEnd(memberXml));
-  const re = new RegExp(`<Qry:${tag}\\b[^>]*?(\\/>|>[\\s\\S]*?<\\/Qry:${tag}>)`);
+  const re = new RegExp(String.raw`<Qry:${tag}\b[^>]*?(\/>|>[\s\S]*?<\/Qry:${tag}>)`);
   const existing = re.exec(own);
   if (existing) {
     return memberXml.slice(0, existing.index) + newXml + memberXml.slice(existing.index + existing[0].length);
@@ -2348,7 +2348,7 @@ function resolveMemberReference(doc: string, ref: string, context: string): stri
  */
 export function planningEl(memberXml: string, props: MemberProperties, doc: string): string {
   const own = memberXml.slice(0, memberOwnContentEnd(memberXml));
-  const current = own.match(/<Qry:planning\b[^>]*?(\/>|>[\s\S]*?<\/Qry:planning>)/)?.[0] ?? '';
+  const current = (/<Qry:planning\b[^>]*?(\/>|>[\s\S]*?<\/Qry:planning>)/.exec(own))?.[0] ?? '';
   const inputModeXml = inputModeEl(current, props);
   const disaggXml = disaggregationEl(current, props, doc);
   return `<Qry:planning>${inputModeXml}${disaggXml}</Qry:planning>`;
@@ -2357,7 +2357,7 @@ export function planningEl(memberXml: string, props: MemberProperties, doc: stri
 /** The inputMode element of planningEl: the requested setting, else the current one. */
 function inputModeEl(current: string, props: MemberProperties): string {
   if (props.input_mode === undefined) {
-    return current.match(/<Qry:inputMode\b[^>]*\/>/)?.[0] ?? '<Qry:inputMode default="true"/>';
+    return (/<Qry:inputMode\b[^>]*\/>/.exec(current))?.[0] ?? '<Qry:inputMode default="true"/>';
   }
   if (props.input_mode === false) return '<Qry:inputMode default="true"/>';
   if (INPUT_MODES.includes(props.input_mode)) {
@@ -2372,7 +2372,7 @@ function disaggregationEl(current: string, props: MemberProperties, doc: string)
     if (props.disaggregation_reference !== undefined) {
       throw new Error('disaggregation_reference requires disaggregation to be set as well.');
     }
-    return current.match(/<Qry:disaggregation\b[^>]*\/>/)?.[0] ?? '<Qry:disaggregation default="true"/>';
+    return (/<Qry:disaggregation\b[^>]*\/>/.exec(current))?.[0] ?? '<Qry:disaggregation default="true"/>';
   }
   if (props.disaggregation === false) return '<Qry:disaggregation default="true"/>';
   if (!DISAGGREGATIONS.includes(props.disaggregation)) {
@@ -2397,7 +2397,7 @@ function setMemberAttribute(memberXml: string, name: string, value: string): str
   const openTagEnd = memberXml.indexOf('>');
   if (openTagEnd < 0) return memberXml;
   const openTag = memberXml.slice(0, openTagEnd);
-  const attrRe = new RegExp(`\\s${escapeRegex(name)}="[^"]*"`);
+  const attrRe = new RegExp(String.raw`\s${escapeRegex(name)}="[^"]*"`);
   const updated = attrRe.test(openTag)
     ? openTag.replace(attrRe, ` ${name}="${value}"`)
     : `${openTag} ${name}="${value}"`;
@@ -2549,8 +2549,8 @@ function findDirectMemberElements(
 function memberIdentity(full: string): { id: string; description: string } {
   const own = full.slice(0, memberOwnContentEnd(full));
   return {
-    id: full.match(/^<Qry:(?:members|childMembers|childFormulas)\b[^>]*?\bid="([^"]+)"/)?.[1] ?? '',
-    description: unescapeXml(own.match(/<Qry:description\b[^>]*\bvalue="([^"]*)"/)?.[1] ?? ''),
+    id: (/^<Qry:(?:members|childMembers|childFormulas)\b[^>]*?\bid="([^"]+)"/.exec(full))?.[1] ?? '',
+    description: unescapeXml((/<Qry:description\b[^>]*\bvalue="([^"]*)"/.exec(own))?.[1] ?? ''),
   };
 }
 
@@ -2840,8 +2840,8 @@ function membersReferencingComponent(doc: string, componentId: string): { id: st
     const full = mm[0];
     if (full.includes(needle)) {
       refs.push({
-        id: full.match(/^<Qry:members\b[^>]*?\bid="([^"]+)"/)?.[1] ?? '',
-        description: full.match(/<Qry:description\b[^>]*\bvalue="([^"]*)"/)?.[1] ?? '',
+        id: (/^<Qry:members\b[^>]*?\bid="([^"]+)"/.exec(full))?.[1] ?? '',
+        description: (/<Qry:description\b[^>]*\bvalue="([^"]*)"/.exec(full))?.[1] ?? '',
       });
     }
   }
@@ -2932,12 +2932,12 @@ function memberOperandToken(memberId: string, tag: string): string {
  * target. Inverse formulas precede the child members in document order.
  */
 function withInverseFormula(memberXml: string, inverseXml: string, targetId: string): string {
-  const tag = memberXml.match(/^<Qry:(members|childMembers|childFormulas)\b/)?.[1] ?? 'members';
+  const tag = (/^<Qry:(members|childMembers|childFormulas)\b/.exec(memberXml))?.[1] ?? 'members';
   const closeTag = `</Qry:${tag}>`;
   const innerStart = memberXml.indexOf('>') + 1;
   const inner = memberXml.slice(innerStart, memberXml.length - closeTag.length);
   const existing = findDirectMemberElements(inner).find(
-    (c) => c.tag === 'childFormulas' && new RegExp(`\\bmember="${escapeRegex(targetId)}"`).test(c.full)
+    (c) => c.tag === 'childFormulas' && new RegExp(String.raw`\bmember="${escapeRegex(targetId)}"`).test(c.full)
   );
   if (existing) {
     return (
@@ -3073,7 +3073,7 @@ export function insertCharacteristicMember(doc: string, memberXml: string, posit
 function layoutElements(doc: string, container: string): { start: number; end: number }[] {
   const region = locateMainComponentRegion(doc, 'layout lookup');
   const sub = doc.slice(region.start, region.end);
-  const re = new RegExp(`<Qry:${container}\\b[^>]*?(\\/>|>[\\s\\S]*?<\\/Qry:${container}>)`, 'g');
+  const re = new RegExp(String.raw`<Qry:${container}\b[^>]*?(\/>|>[\s\S]*?<\/Qry:${container}>)`, 'g');
   return [...sub.matchAll(re)].map((m) => ({ start: region.start + m.index!, end: region.start + m.index! + m[0].length }));
 }
 
@@ -3150,10 +3150,10 @@ async function resolveComponent(
 
   const { body } = await client.get(`/sap/bw/modeling/${kind}/${bwSeg(nameLower)}/a`, accept);
 
-  const mainMatch = body.match(/<Qry:mainComponent\b[^>]*?(\/>|>[\s\S]*?<\/Qry:mainComponent>)/);
-  const rootTag = body.match(/<([\w:]+)[\s>]/)?.[1] ?? '(unknown root)';
+  const mainMatch = /<Qry:mainComponent\b[^>]*?(\/>|>[\s\S]*?<\/Qry:mainComponent>)/.exec(body);
+  const rootTag = (/<([\w:]+)[\s>]/.exec(body))?.[1] ?? '(unknown root)';
   const mainElement = mainMatch?.[0] ?? '';
-  const openTag = mainElement.match(/^<Qry:mainComponent\b[^>]*?(?:\/?>)/)?.[0] ?? '';
+  const openTag = (/^<Qry:mainComponent\b[^>]*?(?:\/?>)/.exec(mainElement))?.[0] ?? '';
   if (!mainMatch || !openTag.includes(`xsi:type="${expectedType}"`)) {
     throw new Error(
       `GET /sap/bw/modeling/${kind}/${nameLower}/a did not return a mainComponent with ` +
@@ -3161,12 +3161,12 @@ async function resolveComponent(
     );
   }
 
-  const componentId = openTag.match(/\bid="([^"]+)"/)?.[1];
+  const componentId = (/\bid="([^"]+)"/.exec(openTag))?.[1];
   if (!componentId) {
     throw new Error(`Could not determine the component id for ${kind.toUpperCase()} '${nameUpper}'.`);
   }
   // The attribute value is still escaped; the member builder escapes it again.
-  const rawDescription = mainElement.match(/<Qry:description\b[^>]*\bvalue="([^"]*)"/)?.[1];
+  const rawDescription = (/<Qry:description\b[^>]*\bvalue="([^"]*)"/.exec(mainElement))?.[1];
   const description = rawDescription !== undefined ? unescapeXml(rawDescription) : nameUpper;
 
   const subComponentXml = mainElement
@@ -3178,8 +3178,8 @@ async function resolveComponent(
   let m: RegExpExecArray | null;
   while ((m = scRe.exec(body)) !== null) {
     const full = m[0];
-    const scOpen = full.match(/^<Qry:subComponents\b[^>]*?(?:\/?>)/)?.[0] ?? full;
-    const id = scOpen.match(/\bid="([^"]+)"/)?.[1];
+    const scOpen = (/^<Qry:subComponents\b[^>]*?(?:\/?>)/.exec(full))?.[0] ?? full;
+    const id = (/\bid="([^"]+)"/.exec(scOpen))?.[1];
     if (id) extraSubComponents.push({ id, xml: full });
   }
 
@@ -3213,10 +3213,10 @@ async function resolveStructure(
 
   const { body } = await client.get(`/sap/bw/modeling/structure/${bwSeg(nameLower)}/a`, structureAccept());
 
-  const mainMatch = body.match(/<Qry:mainComponent\b[^>]*?(\/>|>[\s\S]*?<\/Qry:mainComponent>)/);
-  const rootTag = body.match(/<([\w:]+)[\s>]/)?.[1] ?? '(unknown root)';
+  const mainMatch = /<Qry:mainComponent\b[^>]*?(\/>|>[\s\S]*?<\/Qry:mainComponent>)/.exec(body);
+  const rootTag = (/<([\w:]+)[\s>]/.exec(body))?.[1] ?? '(unknown root)';
   const mainElement = mainMatch?.[0] ?? '';
-  const openTag = mainElement.match(/^<Qry:mainComponent\b[^>]*?(?:\/?>)/)?.[0] ?? '';
+  const openTag = (/^<Qry:mainComponent\b[^>]*?(?:\/?>)/.exec(mainElement))?.[0] ?? '';
   if (!mainMatch || !openTag.includes('xsi:type="Qry:CustomDimension"')) {
     throw new Error(
       `GET /sap/bw/modeling/structure/${nameLower}/a did not return a mainComponent with ` +
@@ -3224,11 +3224,11 @@ async function resolveStructure(
     );
   }
 
-  const structureId = openTag.match(/\bid="([^"]+)"/)?.[1];
+  const structureId = (/\bid="([^"]+)"/.exec(openTag))?.[1];
   if (!structureId) {
     throw new Error(`Could not determine the structure id for '${nameUpper}'.`);
   }
-  const infoObjectName = openTag.match(/\binfoObjectName="([^"]+)"/)?.[1] ?? '';
+  const infoObjectName = (/\binfoObjectName="([^"]+)"/.exec(openTag))?.[1] ?? '';
 
   // Rename mainComponent -> the target container element, keeping every attribute
   // and child (the structure's full identity and member tree) verbatim.
@@ -3241,8 +3241,8 @@ async function resolveStructure(
   let m: RegExpExecArray | null;
   while ((m = scRe.exec(body)) !== null) {
     const full = m[0];
-    const scOpen = full.match(/^<Qry:subComponents\b[^>]*?(?:\/?>)/)?.[0] ?? full;
-    const id = scOpen.match(/\bid="([^"]+)"/)?.[1];
+    const scOpen = (/^<Qry:subComponents\b[^>]*?(?:\/?>)/.exec(full))?.[0] ?? full;
+    const id = (/\bid="([^"]+)"/.exec(scOpen))?.[1];
     if (id) extraSubComponents.push({ id, xml: full });
   }
 
@@ -3601,7 +3601,7 @@ function applyRemoveMember(doc: string, op: KeyFigureOperation, ctx: KeyFigureCo
   if (cin) refIds.add(cin);
   for (const id of refIds) {
     const stillUsed =
-      new RegExp(`\\bcomponent="${escapeRegex(id)}"`).test(doc) ||
+      new RegExp(String.raw`\bcomponent="${escapeRegex(id)}"`).test(doc) ||
       doc.includes(`<Qry:value>${id}</Qry:value>`);
     if (!stillUsed) doc = removeSubComponentById(doc, id);
   }
@@ -3821,7 +3821,7 @@ function setQueryPlanningAttrs(doc: string, attrs: Record<string, string>): stri
   if (!m) throw new Error('The query document has no query-level planning element (planning settings).');
   let element = m[0];
   for (const [name, value] of Object.entries(attrs)) {
-    const attrRe = new RegExp(`\\s${escapeRegex(name)}="[^"]*"`);
+    const attrRe = new RegExp(String.raw`\s${escapeRegex(name)}="[^"]*"`);
     const replacement = ` ${name}="${value}"`;
     element = attrRe.test(element) ? element.replace(attrRe, replacement) : element.replace(/\/>$/, `${replacement}/>`);
   }
@@ -3843,13 +3843,13 @@ export function reorderQueryVariables(doc: string, order: string[]): string {
   const re = /<Qry:subComponents\b[^>]*?(\/>|>[\s\S]*?<\/Qry:subComponents>)/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(doc)) !== null) {
-    const openTag = m[0].match(/^<Qry:subComponents\b[^>]*?(?:\/?>)/)?.[0] ?? m[0];
+    const openTag = (/^<Qry:subComponents\b[^>]*?(?:\/?>)/.exec(m[0]))?.[0] ?? m[0];
     if (!/xsi:type="Qry:Variable"/.test(openTag)) continue;
     slots.push({
       start: m.index,
       end: m.index + m[0].length,
       full: m[0],
-      name: (openTag.match(/\btechnicalName="([^"]+)"/)?.[1] ?? '').toUpperCase(),
+      name: ((/\btechnicalName="([^"]+)"/.exec(openTag))?.[1] ?? '').toUpperCase(),
     });
   }
   const missing = wanted.filter((n) => !slots.some((s) => s.name === n));
@@ -3884,13 +3884,13 @@ function setSettingElementAttrs(
 ): string {
   const region = locateMainComponentRegion(doc, context);
   const sub = doc.slice(region.start, region.end);
-  const m = new RegExp(`<Qry:${tag}\\b[^>]*?/>`).exec(sub);
+  const m = new RegExp(String.raw`<Qry:${tag}\b[^>]*?/>`).exec(sub);
   if (!m) {
     throw new Error(`Setting element <Qry:${tag}/> is missing from the query document (${context}).`);
   }
   let element = m[0];
   for (const [name, value] of Object.entries(attrs)) {
-    const attrRe = new RegExp(`\\s${escapeRegex(name)}="[^"]*"`);
+    const attrRe = new RegExp(String.raw`\s${escapeRegex(name)}="[^"]*"`);
     const replacement = ` ${name}="${value}"`;
     element = attrRe.test(element) ? element.replace(attrRe, replacement) : element.replace(/\/>$/, `${replacement}/>`);
   }
@@ -3904,7 +3904,7 @@ function setMainComponentAttr(doc: string, name: string, value: string): string 
   if (start < 0) throw new Error(`Could not locate '<Qry:mainComponent' in the query document (settings).`);
   const openEnd = doc.indexOf('>', start);
   let openTag = doc.slice(start, openEnd + 1);
-  const attrRe = new RegExp(`\\s${escapeRegex(name)}="[^"]*"`);
+  const attrRe = new RegExp(String.raw`\s${escapeRegex(name)}="[^"]*"`);
   const replacement = ` ${name}="${value}"`;
   openTag = attrRe.test(openTag)
     ? openTag.replace(attrRe, replacement)

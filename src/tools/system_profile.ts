@@ -74,7 +74,7 @@ async function probeDataPreview(client: BwClient): Promise<Check> {
         'X-CSRF-Token': token,
       },
     );
-    const rows = body.match(/<dataPreview:totalRows>(\d+)</)?.[1];
+    const rows = (/<dataPreview:totalRows>(\d+)</.exec(body))?.[1];
     return { ok: true, detail: rows ? `reachable (${rows} rows visible in a probe query)` : 'reachable' };
   } catch (e) {
     const msg = String((e as Error).message).split('\n')[0];
@@ -170,9 +170,9 @@ export async function bwSystemProfile(client: BwClient, toolNames: readonly stri
 function systemSection(out: string[], profile: PlatformProfile, props: Record<string, string>, sysXml: string): void {
   const mode = props['bw.b4hanamode'] ?? '';
   const isBw4 = profile.platform === 'bw4';
-  const changeable = sysXml.match(/bwChangeable="([^"]*)"/)?.[1] ?? '?';
-  const basisChangeable = sysXml.match(/basisChangeable="([^"]*)"/)?.[1] ?? '?';
-  const db = sysXml.match(/<dbInfo:name>([^<]+)</)?.[1] ?? '?';
+  const changeable = (/bwChangeable="([^"]*)"/.exec(sysXml))?.[1] ?? '?';
+  const basisChangeable = (/basisChangeable="([^"]*)"/.exec(sysXml))?.[1] ?? '?';
+  const db = (/<dbInfo:name>([^<]+)</.exec(sysXml))?.[1] ?? '?';
 
   out.push('── System ──');
   out.push(`Platform:        ${isBw4 ? 'SAP BW/4HANA' : 'classic SAP BW (7.5 or lower)'}  [bw.b4hanamode = ${mode || 'n/a'}]`);
@@ -204,8 +204,7 @@ async function preconditionsSection(
   collections: Map<string, string | undefined>,
   profile: PlatformProfile,
 ): Promise<{ negotiation: Check; reporting: Check }> {
-  out.push('');
-  out.push('── Preconditions ──');
+  out.push('', '── Preconditions ──');
   const probeAccept = collections.get('adso') ?? 'application/vnd.sap.bw.modeling.adso-v1_0_0+xml';
   const negotiation = await probeContentNegotiation(client, probeAccept);
   out.push(`Header handling:  ${negotiation.ok ? 'OK' : 'BROKEN'} — ${negotiation.detail}`);
@@ -275,32 +274,16 @@ function classicWritesSection(out: string[], toolNames: readonly string[]): void
 }
 
 function meaningSection(out: string[], reporting: Check, negotiation: Check, isBw4: boolean): void {
-  out.push('');
-  out.push('── What this means ──');
+  out.push('', '── What this means ──');
   if (!reporting.ok && !reporting.unclear) {
-    out.push('Query definitions can be read, but bw_query_data cannot return anything on this');
-    out.push('system: the modeling API publishes its reporting resource here without implementing');
-    out.push('it. That is a statement about the REST resource, not about BICS — a classic release');
-    out.push('has the framework, and InA clients such as Analysis for Office reach it by their own');
-    out.push('route. Characteristic values (bw_get_filter_values) come from the value help and are');
-    out.push('unaffected.');
+    out.push('Query definitions can be read, but bw_query_data cannot return anything on this', 'system: the modeling API publishes its reporting resource here without implementing', 'it. That is a statement about the REST resource, not about BICS — a classic release', 'has the framework, and InA clients such as Analysis for Office reach it by their own', 'route. Characteristic values (bw_get_filter_values) come from the value help and are', 'unaffected.');
   }
   if (isBw4) {
     out.push('Full tool coverage: reading, creating and modifying BW objects, plus runtime and monitoring.');
   } else {
-    out.push('Classic BW: modeling reads work for the endpoints listed above.');
-    out.push('Objects without a published endpoint (typically transformations, DTPs, process chains)');
-    out.push('cannot be read or written through the REST API on this system — SAP never shipped those');
-    out.push('resources here. The BW/4HANA manage API (requests, monitoring, push) does not exist either.');
-    out.push('Read those objects with bw_read_metadata_tables (TRFN, DTPA, ADSO, RSPC, ODSO, CUBE, MPRO,');
-    out.push('plus PLSE, PLSQ, PLCR and PLDS for the planning objects, RSPCLOG for chain runs, ANPR for');
-    out.push('analysis processes and ISIP for InfoPackages) — which is also where the load');
-    out.push('history of a provider comes from on this platform. Every tool listed above as hidden');
-    out.push('names its substitute in the same place.');
+    out.push('Classic BW: modeling reads work for the endpoints listed above.', 'Objects without a published endpoint (typically transformations, DTPs, process chains)', 'cannot be read or written through the REST API on this system — SAP never shipped those', 'resources here. The BW/4HANA manage API (requests, monitoring, push) does not exist either.', 'Read those objects with bw_read_metadata_tables (TRFN, DTPA, ADSO, RSPC, ODSO, CUBE, MPRO,', 'plus PLSE, PLSQ, PLCR and PLDS for the planning objects, RSPCLOG for chain runs, ANPR for', 'analysis processes and ISIP for InfoPackages) — which is also where the load', 'history of a provider comes from on this platform. Every tool listed above as hidden', 'names its substitute in the same place.');
     if (!negotiation.ok) {
-      out.push('');
-      out.push('ACTION: header handling is broken — nearly every call will fail with HTTP 406.');
-      out.push('Apply the post-exit enhancement described in bw75/BW75-SUPPORT.md first.');
+      out.push('', 'ACTION: header handling is broken — nearly every call will fail with HTTP 406.', 'Apply the post-exit enhancement described in bw75/BW75-SUPPORT.md first.');
     }
   }
 }

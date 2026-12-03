@@ -201,15 +201,15 @@ export function characteristicReference(name: string, xml: string, args: CreateI
     );
   }
   const props = parseInfoObjectProps(xml);
-  const root = xml.match(/<\w+:infoObject\b[^>]*>/)?.[0] ?? '';
-  const textTag = xml.match(/<textProperties(\s[^>]*)?>/)?.[0];
+  const root = (/<\w+:infoObject\b[^>]*>/.exec(xml))?.[0] ?? '';
+  const textTag = (/<textProperties(\s[^>]*)?>/.exec(xml))?.[0];
   const ref: CharacteristicReference = {
     name: facts.name,
     dataType: props.dataType.toUpperCase(),
     length: Number(props.length),
     conversionRoutine: props.conversionRoutine,
     lowerCase: /\blowerCase="true"/.test(root),
-    withMasterData: /\bwithMasterData="true"/.test(xml.match(/<masterDataProperties(\s[^>]*)?>/)?.[0] ?? ''),
+    withMasterData: /\bwithMasterData="true"/.test((/<masterDataProperties(\s[^>]*)?>/.exec(xml))?.[0] ?? ''),
     withTexts: /\bwithTexts="true"/.test(textTag ?? ''),
     textTag,
   };
@@ -282,7 +282,7 @@ const createdMessage = (nameUpper: string, lockHandle: string): string =>
 
 function unitOrXxlHeader(c: CreateContext, xsiType: string, attributes: string, typeElements: string): string {
   const language = process.env.BW_LANGUAGE ?? 'DE';
-  const text = c.desc.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const text = c.desc.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
   return `<?xml version="1.0" encoding="UTF-8"?>` +
     `<InfoObject:infoObject xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" ` +
     `xmlns:InfoObject="http://www.sap.com/bw/modeling/BwIobj.ecore" xmlns:adtcore="http://www.sap.com/adt/core" ` +
@@ -306,7 +306,7 @@ function xxlCreateXml(c: CreateContext, result: Record<string, unknown>): string
   if (!['STRG', 'SSTR', 'RSTR'].includes(dataType)) {
     throw new Error(`An XXL InfoObject has the data type STRG, SSTR or RSTR, not ${dataType}.`);
   }
-  const mime = c.args.mime_type ? ` mimeType="${c.args.mime_type.replace(/"/g, '&quot;')}"` : '';
+  const mime = c.args.mime_type ? ` mimeType="${c.args.mime_type.replaceAll('"', '&quot;')}"` : '';
   result['dataType'] = dataType;
   return unitOrXxlHeader(c, 'XXLInfoObject', ` objectSpecificDataType="${dataType}"${mime}`,
     `<infoObjectType>XXL</infoObjectType><dataElement/><dataType>${dataType}</dataType>`) +
@@ -587,7 +587,7 @@ async function compoundParentElement(freshClient: BwClient, parent: string): Pro
   const parentGet = await freshClient.get(`/sap/bw/modeling/iobj/${bwSeg(parentLower)}/a`, MEDIA_TYPES['iobj']);
   const parentXml = parentGet.body;
   const parentProps = parseInfoObjectProps(parentXml);
-  const parentLongDescMatch = parentXml.match(/<longDescription>([^<]+)<\/longDescription>/);
+  const parentLongDescMatch = /<longDescription>([^<]+)<\/longDescription>/.exec(parentXml);
   const parentDescription = parentLongDescMatch?.[1] ?? parentProps.label;
   return `<compoundParent` +
     ` description="${parentDescription}"` +
@@ -731,10 +731,10 @@ export interface InfoObjectProps {
  * Used by bw_update_adso and bw_update_transformation.
  */
 export function parseInfoObjectProps(xml: string): InfoObjectProps {
-  const convMatch = xml.match(/conversionRoutine="([^"]+)"/);
-  const shortDescMatch = xml.match(/<shortDescription>([^<]+)<\/shortDescription>/);
-  const dataTypeMatch = xml.match(/<dataType>([^<]+)<\/dataType>/);
-  const lengthMatch = xml.match(/<length>([^<]+)<\/length>/);
+  const convMatch = /conversionRoutine="([^"]+)"/.exec(xml);
+  const shortDescMatch = /<shortDescription>([^<]+)<\/shortDescription>/.exec(xml);
+  const dataTypeMatch = /<dataType>([^<]+)<\/dataType>/.exec(xml);
+  const lengthMatch = /<length>([^<]+)<\/length>/.exec(xml);
 
   return {
     conversionRoutine: convMatch?.[1] ?? '',
@@ -762,20 +762,20 @@ export interface InfoObjectFacts {
 }
 
 export function parseInfoObjectFacts(name: string, xml: string): InfoObjectFacts {
-  const root = xml.match(/<\w+:infoObject\b[^>]*>/)?.[0] ?? '';
+  const root = (/<\w+:infoObject\b[^>]*>/.exec(xml))?.[0] ?? '';
   // An attribute carries the compounding parents of its own InfoObject; only the ones
   // outside the attribute elements belong to this InfoObject.
-  const own = xml.replace(/<attributeN\b[^>]*[^/]>[\s\S]*?<\/attributeN>/g, '');
+  const own = xml.replaceAll(/<attributeN\b[^>]*[^/]>[\s\S]*?<\/attributeN>/g, '');
   const compoundParents = [...own.matchAll(/<compoundParent\b[^>]*\bname="([^"]+)"/g)].map((m) => m[1].toUpperCase());
   return {
     name: name.toUpperCase(),
-    objectType: xml.match(/<infoObjectType>([^<]+)<\/infoObjectType>/)?.[1] ?? 'CHA',
+    objectType: (/<infoObjectType>([^<]+)<\/infoObjectType>/.exec(xml))?.[1] ?? 'CHA',
     compoundParents,
     compounded: compoundParents.length > 0,
     attributeOnly: /\battributeOnly="true"/.test(root),
     highCardinality: /<highCardinality>true<\/highCardinality>/.test(xml),
-    unitInfoObject: xml.match(/<unitCurrencyInfoObjectRef\b[^>]*\bname="([^"]+)"/)?.[1]?.toUpperCase(),
-    referencedInfoObject: xml.match(/<referencedInfoObject\b[^>]*\bname="([^"]+)"/)?.[1]?.toUpperCase(),
+    unitInfoObject: (/<unitCurrencyInfoObjectRef\b[^>]*\bname="([^"]+)"/.exec(xml))?.[1]?.toUpperCase(),
+    referencedInfoObject: (/<referencedInfoObject\b[^>]*\bname="([^"]+)"/.exec(xml))?.[1]?.toUpperCase(),
     xml,
   };
 }
@@ -838,14 +838,14 @@ export interface UpdateInfoObjectArgs extends KeyFigureProperties, Characteristi
  * The logon language comes from the served document (adtcore:language), else BW_LANGUAGE.
  */
 export function patchDescriptionInLogonLanguage(xml: string, description: string): string {
-  const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const esc = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
   const desc = esc(description);
   const shortText = esc(description.slice(0, 20));
   const ISO_TO_SAP: Record<string, string> = {
     DE: 'D', EN: 'E', FR: 'F', IT: 'I', ES: 'S', NL: 'N', PT: 'P',
     RU: 'R', JA: 'J', KO: 'K', ZH: '1', PL: 'L', CS: 'C',
   };
-  const iso = (xml.match(/\badtcore:language="([^"]+)"/)?.[1] ?? process.env.BW_LANGUAGE ?? 'DE').toUpperCase();
+  const iso = ((/\badtcore:language="([^"]+)"/.exec(xml))?.[1] ?? process.env.BW_LANGUAGE ?? 'DE').toUpperCase();
   const lang = ISO_TO_SAP[iso] ?? iso;
 
   // Top-level descriptions and adtcore:description reflect the logon language.
@@ -853,7 +853,7 @@ export function patchDescriptionInLogonLanguage(xml: string, description: string
   xml = xml.replace(/<shortDescription>[^<]*<\/shortDescription>/, `<shortDescription>${shortText}</shortDescription>`);
   xml = xml.replace(/\badtcore:description="[^"]*"/, `adtcore:description="${desc}"`);
 
-  const entry = new RegExp(`<texts\\b(?=[^>]*\\blanguage="${lang}")[^>]*/>`);
+  const entry = new RegExp(String.raw`<texts\b(?=[^>]*\blanguage="${lang}")[^>]*/>`);
   const newEntry = `<texts language="${lang}" shortText="${shortText}" longText="${desc}"/>`;
   if (entry.test(xml)) {
     xml = xml.replace(entry, newEntry);
@@ -872,19 +872,19 @@ export function patchDescriptionInLogonLanguage(xml: string, description: string
 
 /** Value of an attribute on the opening tag of the first element of that name. */
 function openTagAttr(xml: string, element: string, attr: string): string | undefined {
-  const open = xml.match(new RegExp(`<${element}\\b[^>]*>`))?.[0];
-  return open?.match(new RegExp(`\\b${attr}="([^"]*)"`))?.[1];
+  const open = (new RegExp(String.raw`<${element}\b[^>]*>`).exec(xml))?.[0];
+  return open?.match(new RegExp(String.raw`\b${attr}="([^"]*)"`))?.[1];
 }
 
 /** Set attributes on the opening tag of the first element of that name; the rest of it stays. */
 export function patchOpenTag(xml: string, element: string, attrs: Record<string, string | undefined>): string {
-  const re = new RegExp(`<${element}\\b[^>]*>`);
+  const re = new RegExp(String.raw`<${element}\b[^>]*>`);
   const open = xml.match(re)?.[0];
   if (!open) return xml;
   let patched = open;
   for (const [attr, value] of Object.entries(attrs)) {
     if (value === undefined) continue;
-    const existing = new RegExp(`\\b${attr}="[^"]*"`);
+    const existing = new RegExp(String.raw`\b${attr}="[^"]*"`);
     patched = existing.test(patched)
       ? patched.replace(existing, `${attr}="${value}"`)
       : patched.replace(/\s*(\/?>)$/, ` ${attr}="${value}"$1`);
@@ -930,11 +930,11 @@ function applyTextProperties(xml: string, args: UpdateInfoObjectArgs, notes: str
   const extraLong = extraLongText(args, flag('longTextXLAvailable'), lengths.longTextAvailable, notes);
   const anyLength = lengths.shortTextAvailable || lengths.mediumTextAvailable || lengths.longTextAvailable;
   if (!withTexts && [args.short_text, args.medium_text, args.long_text, args.extra_long_text,
-    args.texts_language_dependent, args.texts_time_dependent].some((v) => v === true)) {
+    args.texts_language_dependent, args.texts_time_dependent].includes(true)) {
     throw new Error('The text settings need texts: pass with_texts true as well.');
   }
   if (withTexts && !anyLength) {
-    if ([args.short_text, args.medium_text, args.long_text].some((v) => v === false) && args.with_texts !== true) {
+    if ([args.short_text, args.medium_text, args.long_text].includes(false) && args.with_texts !== true) {
       throw new Error('A characteristic with texts needs at least one text length (short_text, medium_text or long_text).');
     }
     lengths.shortTextAvailable = true;
@@ -1012,10 +1012,10 @@ interface ActivationOutcome {
 async function activateInfoObject(nameLower: string, lockHandle: string): Promise<ActivationOutcome> {
   const feed = await createClientFromEnv().activate('iobj', nameLower, lockHandle);
   const decode = (s: string) =>
-    s.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+    s.replaceAll('&quot;', '"').replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&apos;', "'").replaceAll('&amp;', '&');
   const entries = [...feed.matchAll(/<atom:entry>([\s\S]*?)<\/atom:entry>/g)].map((m) => ({
     error: /messageType=["']Error["']/.test(m[1]),
-    text: decode(m[1].match(/<atom:title>([^<]*)<\/atom:title>/)?.[1] ?? ''),
+    text: decode((/<atom:title>([^<]*)<\/atom:title>/.exec(m[1]))?.[1] ?? ''),
   }));
   const failed = entries.some((e) => e.error) || /messageType=["']Error["']/.test(feed);
   return {
@@ -1049,7 +1049,7 @@ const CHARACTERISTIC_ONLY_ARGS: ReadonlyArray<keyof UpdateInfoObjectArgs> = [
 const appliesTo = (names: readonly string[]): string => `${names.join(', ')} appl${names.length === 1 ? 'ies' : 'y'}`;
 
 const escapeAttribute = (text: string): string =>
-  text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 
 /** What every step of an update needs, and what it collects for the result. */
 interface UpdateContext {
@@ -1141,8 +1141,8 @@ function existingAttributesOf(xml: string): ExistingAttributes {
   const elements = new Map<string, string>();
   const parents = new Map<string, string[]>();
   for (const m of xml.matchAll(ATTRIBUTE_ELEMENT)) {
-    const open = m[0].match(/^<attributeN\b[^>]*>/)?.[0] ?? m[0];
-    const name = open.match(/\bname="([^"]+)"/)?.[1] ?? '';
+    const open = (/^<attributeN\b[^>]*>/.exec(m[0]))?.[0] ?? m[0];
+    const name = (/\bname="([^"]+)"/.exec(open))?.[1] ?? '';
     elements.set(name, open.endsWith('/>') ? open : open.replace(/>$/, '/>'));
     parents.set(name, [...m[0].matchAll(/<compoundParent\b[^>]*\bname="([^"]+)"/g)].map((p) => p[1].toUpperCase()));
   }
@@ -1275,7 +1275,7 @@ function attributeDetail(attr: AttributeDef): Array<[string, string | undefined]
 /** Set an attribute on an attribute element; undefined leaves it as it is. */
 function setAttributeValue(element: string, key: string, value: string | boolean | undefined): string {
   if (value === undefined) return element;
-  const existing = new RegExp(`\\b${key}="[^"]*"`);
+  const existing = new RegExp(String.raw`\b${key}="[^"]*"`);
   return existing.test(element)
     ? element.replace(existing, `${key}="${value}"`)
     : element.replace(/^<attributeN\b/, `<attributeN ${key}="${value}"`);
@@ -1306,8 +1306,8 @@ function newAttributeElement(
   attr: AttributeDef, f: InfoObjectFacts, useOriginalText: boolean | undefined, detail: Array<[string, string | undefined]>
 ): string {
   const propsOfAttr = parseInfoObjectProps(f.xml);
-  const esc = (s: string) => s.replace(/"/g, '&quot;');
-  const description = f.xml.match(/<longDescription>([^<]+)<\/longDescription>/)?.[1] ?? propsOfAttr.label;
+  const esc = (s: string) => s.replaceAll('"', '&quot;');
+  const description = (/<longDescription>([^<]+)<\/longDescription>/.exec(f.xml))?.[1] ?? propsOfAttr.label;
   const lengthAttr = /<length>[^<]+<\/length>/.test(f.xml) ? ` length="${propsOfAttr.length}"` : '';
   return `<attributeN` +
     ` description="${esc(description)}"` +
@@ -1350,8 +1350,8 @@ async function attributeElement(attr: AttributeDef, existing: string | undefined
  */
 function dropMappingsOfRemovedAttributes(xml: string, attributes: AttributeDef[]): string {
   const kept = new Set(attributes.map((a) => a.name));
-  return xml.replace(/\s*<hanaAttributeMapping type="02">([\s\S]*?)<\/hanaAttributeMapping>/g, (block, body: string) => {
-    const name = body.match(/<sourceField\b[^>]*\bname="([^"]+)"/)?.[1];
+  return xml.replaceAll(/\s*<hanaAttributeMapping type="02">([\s\S]*?)<\/hanaAttributeMapping>/g, (block, body: string) => {
+    const name = (/<sourceField\b[^>]*\bname="([^"]+)"/.exec(body))?.[1];
     return name && kept.has(name) ? block : '';
   });
 }
@@ -1386,7 +1386,7 @@ async function replaceAttributeList(
   }
 
   // Step 5: Remove all existing attribute elements
-  xml = xml.replace(new RegExp(`\\s*${ATTRIBUTE_ELEMENT.source}`, 'g'), '');
+  xml = xml.replace(new RegExp(String.raw`\s*${ATTRIBUTE_ELEMENT.source}`, 'g'), '');
 
   xml = dropMappingsOfRemovedAttributes(xml, c.attributes);
 
@@ -1415,7 +1415,7 @@ function applyGeneralCharacteristicChanges(c: UpdateContext, xml: string): strin
 
 async function checkedCompoundParentElement(freshClient: BwClient, parent: string): Promise<string> {
   const got = await freshClient.get(`/sap/bw/modeling/iobj/${bwSeg(parent.toLowerCase())}/a`, MEDIA_TYPES['iobj']);
-  const type = got.body.match(/<infoObjectType>([^<]+)<\/infoObjectType>/)?.[1] ?? '';
+  const type = (/<infoObjectType>([^<]+)<\/infoObjectType>/.exec(got.body))?.[1] ?? '';
   if (type !== 'CHA' && type !== 'TIM' && type !== 'UNI') {
     throw new Error(`${parent} cannot be a compounding parent: it is a ${type || 'unknown'} InfoObject, not a characteristic.`);
   }
@@ -1423,7 +1423,7 @@ async function checkedCompoundParentElement(freshClient: BwClient, parent: strin
     throw new Error(`${parent} cannot be a compounding parent: the InfoObject is defined as attribute only.`);
   }
   const props = parseInfoObjectProps(got.body);
-  const text = (got.body.match(/<longDescription>([^<]+)<\/longDescription>/)?.[1] ?? props.label).replace(/"/g, '&quot;');
+  const text = ((/<longDescription>([^<]+)<\/longDescription>/.exec(got.body))?.[1] ?? props.label).replaceAll('"', '&quot;');
   return `<compoundParent description="${text}" infoObjectType="${type}" name="${parent}" ` +
     `ref="../../${bwEscapeName(parent.toLowerCase())}/a/model.iobj#//" dataType="${props.dataType}" length="${props.length}">` +
     `<referencedCharacteristic xsi:type="iobj:ReferencedInfoObject" description=""/></compoundParent>`;
@@ -1440,7 +1440,7 @@ async function applyCompounding(c: UpdateContext, xml: string, compound: string[
   const attributeRanges = [...xml.matchAll(new RegExp(ATTRIBUTE_ELEMENT.source, 'g'))].map((m) => [m.index ?? 0, (m.index ?? 0) + m[0].length]);
   const own = [...xml.matchAll(/<compoundParent\b(?:[^>\/]|\/(?!>))*(?:\/>|>[\s\S]*?<\/compoundParent>)/g)]
     .filter((m) => !attributeRanges.some(([from, to]) => (m.index ?? 0) >= from && (m.index ?? 0) < to));
-  const now = own.map((m) => m[0].match(/\bname="([^"]+)"/)?.[1]?.toUpperCase() ?? '');
+  const now = own.map((m) => (/\bname="([^"]+)"/.exec(m[0]))?.[1]?.toUpperCase() ?? '');
   if (now.length === parents.length && now.every((p, i) => p === parents[i])) return xml;
   const elements: string[] = [];
   for (const parent of parents) {
@@ -1473,7 +1473,7 @@ async function activateUpdated(c: UpdateContext): Promise<ActivationOutcome> {
 async function noteStoredOutputLength(c: UpdateContext): Promise<void> {
   if (c.args.output_length === undefined) return;
   const active = await createClientFromEnv().get(`/sap/bw/modeling/iobj/${bwSeg(c.nameLower)}/a`, MEDIA_TYPES['iobj']);
-  const stored = active.body.match(/<iobj:infoObject\b[^>]*\soutputLength="(\d+)"/)?.[1];
+  const stored = (/<iobj:infoObject\b[^>]*\soutputLength="(\d+)"/.exec(active.body))?.[1];
   if (stored !== undefined && stored !== String(c.args.output_length)) {
     c.notes.push(`BW set the output length to ${stored}, not ${c.args.output_length}: it derives it from the data type and the length.`);
   }

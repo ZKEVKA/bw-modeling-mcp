@@ -35,7 +35,7 @@ interface CompositeInput {
 }
 
 function attr(source: string, key: string): string {
-  return source.match(new RegExp(`\\b${key.replace(':', '\\:')}="([^"]*)"`))?.[1] ?? '';
+  return (new RegExp(String.raw`\b${key.replace(':', '\\:')}="([^"]*)"`).exec(source))?.[1] ?? '';
 }
 
 /** Literal replace of the first occurrence — String.replace would expand `$` patterns. */
@@ -68,8 +68,8 @@ function parseInputs(xml: string): CompositeInput[] {
   let m: RegExpExecArray | null;
   while ((m = re.exec(xml)) !== null) {
     const block = m[0];
-    const openTag = block.match(/<input\b[^>]*>/)?.[0] ?? '';
-    const entity = block.match(/<entity>([^<]*)<\/entity>/)?.[1] ?? '';
+    const openTag = (/<input\b[^>]*>/.exec(block))?.[0] ?? '';
+    const entity = (/<entity>([^<]*)<\/entity>/.exec(block))?.[1] ?? '';
     const providerName = bwUnescapeName(
       attr(openTag, 'name') || (entity.split('/').pop()?.replace(/\.composite#\/\/$/, '') ?? ''));
     inputs.push({ block, alias: attr(openTag, 'alias'), providerName: providerName.toUpperCase() });
@@ -79,10 +79,10 @@ function parseInputs(xml: string): CompositeInput[] {
 
 /** Extract the `<element>` block of one field from a part provider or CP model. */
 function findElement(xml: string, fieldName: string): string | null {
-  const re = new RegExp(`<element\\b[^>]*\\bname="${fieldName}"[^>]*>[\\s\\S]*?<\\/element>`, 'g');
+  const re = new RegExp(String.raw`<element\b[^>]*\bname="${fieldName}"[^>]*>[\s\S]*?<\/element>`, 'g');
   const match = re.exec(xml);
   if (match) return match[0];
-  const selfClosing = new RegExp(`<element\\b[^>]*\\bname="${fieldName}"[^>]*\\/>`).exec(xml);
+  const selfClosing = new RegExp(String.raw`<element\b[^>]*\bname="${fieldName}"[^>]*\/>`).exec(xml);
   return selfClosing ? selfClosing[0] : null;
 }
 
@@ -108,14 +108,14 @@ function buildCompositeElement(
   nameUsage: NameUsage | undefined,
   group: string
 ): string {
-  const openTag = providerElement.match(/<element\b[^>]*?>/)?.[0] ?? '';
+  const openTag = (/<element\b[^>]*?>/.exec(providerElement))?.[0] ?? '';
   const isKeyFigure = isKeyFigureElement(providerElement);
 
   const aggregationBehavior = attr(openTag, 'aggregationBehavior');
   const conversionRoutine = attr(openTag, 'conversionRoutine');
   const outputLengthRaw = attr(openTag, 'outputLength');
   const outputLength = outputLengthRaw.replace(/^0+(?=\d)/, '');
-  const label = providerElement.match(/<endUserTexts\b[^>]*\blabel="([^"]*)"/)?.[1] ?? '';
+  const label = (/<endUserTexts\b[^>]*\blabel="([^"]*)"/.exec(providerElement))?.[1] ?? '';
 
   const inlineOpen = compositeInlineType(providerElement);
   const inlineAttrs = ['name', 'length', 'precision', 'scale', 'semanticType']
@@ -173,7 +173,7 @@ function removeCompositeElement(xml: string, fieldName: string): string {
   const { head, tail } = splitAtFirstInput(xml);
   const element = findElement(head, fieldName);
   const strippedHead = element ? replaceOnce(head, element, '') : head;
-  const mappingRe = new RegExp(`<mapping\\b[^>]*\\btargetName="${fieldName}"[^>]*\\/>`, 'g');
+  const mappingRe = new RegExp(String.raw`<mapping\b[^>]*\btargetName="${fieldName}"[^>]*\/>`, 'g');
   return strippedHead + tail.replace(mappingRe, '');
 }
 
@@ -190,8 +190,8 @@ type ProviderHit = { input: CompositeInput; element: string };
 /** A compounded field needs its compounding parent as a field of the CompositeProvider. */
 function assertNoCompoundedChildren(head: string, field: string, fieldNames: string[]): void {
   const children = [...head.matchAll(/<element\b[^>]*>[\s\S]*?<\/element>/g)]
-    .filter((e) => new RegExp(`<compoundInfoObject>#\\/\\/\\/[^<]*\\/${field}<\\/compoundInfoObject>`).test(e[0]))
-    .map((e) => attr(e[0].match(/<element\b[^>]*>/)?.[0] ?? '', 'name'))
+    .filter((e) => new RegExp(String.raw`<compoundInfoObject>#\/\/\/[^<]*\/${field}<\/compoundInfoObject>`).test(e[0]))
+    .map((e) => attr((/<element\b[^>]*>/.exec(e[0]))?.[0] ?? '', 'name'))
     .filter((name) => name && !fieldNames.includes(name));
   if (children.length > 0) {
     throw new Error(

@@ -47,11 +47,11 @@ const OPERAND = /<temporalOperand\b(?:[^>/]|\/(?!>))*(?:\/>|>[\s\S]*?<\/temporal
 const GLOBAL_ELEMENT = /<globalTemporalElement\b(?:[^>/]|\/(?!>))*(?:\/>|>[\s\S]*?<\/globalTemporalElement>)/g;
 const INPUT_ELEMENT = /<(temporalElement|technicalElement)\b(?:[^>/]|\/(?!>))*(?:\/>|>[\s\S]*?<\/\1>)/g;
 /** Operands and fields of derived validity, which this module carries over but does not write. */
-const DERIVED_OPERANDS = ['TI', 'TX', 'SA'];
-const DERIVED_FIELDS = ['TF', 'TT', 'TX'];
+const DERIVED_OPERANDS = new Set(['TI', 'TX', 'SA']);
+const DERIVED_FIELDS = new Set(['TF', 'TT', 'TX']);
 
 function attr(tag: string, name: string): string {
-  return tag.match(new RegExp(`\\b${name}="([^"]*)"`))?.[1] ?? '';
+  return (new RegExp(String.raw`\b${name}="([^"]*)"`).exec(tag))?.[1] ?? '';
 }
 
 function escapeRegex(value: string): string {
@@ -88,7 +88,7 @@ export function readTemporalChoices(xml: string, nodeName: string): Map<string, 
     if (attr(m[0], 'type') === 'CQ') choice.showTimeDependent = true;
   }
   for (const m of xml.matchAll(OPERAND)) {
-    const tag = m[0].match(/^<temporalOperand\b[^>]*>/)?.[0] ?? '';
+    const tag = (/^<temporalOperand\b[^>]*>/.exec(m[0]))?.[0] ?? '';
     const alias = aliasOfRef(attr(tag, 'input'), nodeName);
     if (!alias) continue;
     const type = attr(tag, 'type');
@@ -102,7 +102,7 @@ export function readTemporalChoices(xml: string, nodeName: string): Map<string, 
 }
 
 function setRootTemporalJoin(xml: string, on: boolean): string {
-  const root = xml.match(/<Composite:compositeView\b[^>]*>/)?.[0];
+  const root = (/<Composite:compositeView\b[^>]*>/.exec(xml))?.[0];
   if (!root) throw new Error('Not a CompositeProvider document.');
   const value = `temporalJoin="${on}"`;
   const next = /\btemporalJoin="[^"]*"/.test(root)
@@ -133,16 +133,16 @@ function fieldObject(type: string, name: string, field: string, opts: { input?: 
 }
 
 function inputBlock(xml: string, alias: string): string | undefined {
-  return xml.match(new RegExp(`<input\\b[^>]*\\balias="${escapeRegex(alias)}"[^>]*>[\\s\\S]*?<\\/input>`))?.[0];
+  return (new RegExp(String.raw`<input\b[^>]*\balias="${escapeRegex(alias)}"[^>]*>[\s\S]*?<\/input>`).exec(xml))?.[0];
 }
 
 /** The date elements a time-dependent characteristic input carries, and the switch that shows them. */
 function setInputDateElements(xml: string, alias: string, shown: boolean | undefined): string {
   const block = inputBlock(xml, alias);
   if (!block) return xml;
-  let next = block.replace(INPUT_ELEMENT, '');
+  let next = block.replaceAll(INPUT_ELEMENT, '');
   if (shown !== undefined) {
-    const open = next.match(/^<input\b[^>]*>/)![0];
+    const open = /^<input\b[^>]*>/.exec(next)![0];
     const flag = `hiddenTemporalFields="${!shown}"`;
     next = next.replace(open, () =>
       /\bhiddenTemporalFields="/.test(open) ? open.replace(/\bhiddenTemporalFields="[^"]*"/, flag) : open.replace(/>$/, ` ${flag}>`));
@@ -158,7 +158,7 @@ function setInputDateElements(xml: string, alias: string, shown: boolean | undef
 
 /** Take every part of a temporal join out of the document. */
 export function stripTemporalJoin(xml: string, aliases: string[]): string {
-  let out = xml.replace(FIELD_OBJECT, '').replace(JOIN_PROVIDER, '').replace(OPERAND, '').replace(GLOBAL_ELEMENT, '');
+  let out = xml.replaceAll(FIELD_OBJECT, '').replaceAll(JOIN_PROVIDER, '').replaceAll(OPERAND, '').replaceAll(GLOBAL_ELEMENT, '');
   for (const alias of aliases) out = setInputDateElements(out, alias, undefined);
   return setRootTemporalJoin(out, false);
 }
@@ -177,11 +177,11 @@ interface TemporalParts {
 function keptDerivedParts(xml: string, nodeName: string, present: Set<string>): { keptOperands: string[]; keptFields: string[] } {
   const keptOperands = [...xml.matchAll(OPERAND)].map((m) => m[0]).filter((op) => {
     const alias = aliasOfRef(attr(op, 'input'), nodeName);
-    return alias !== undefined && present.has(alias) && DERIVED_OPERANDS.includes(attr(op, 'type'));
+    return alias !== undefined && present.has(alias) && DERIVED_OPERANDS.has(attr(op, 'type'));
   });
   const keptFields = [...xml.matchAll(FIELD_OBJECT)].map((m) => m[0]).filter((fo) => {
     const alias = aliasOfRef(attr(fo, 'input'), nodeName);
-    return alias !== undefined && present.has(alias) && DERIVED_FIELDS.includes(attr(fo, 'type'));
+    return alias !== undefined && present.has(alias) && DERIVED_FIELDS.has(attr(fo, 'type'));
   });
   return { keptOperands, keptFields };
 }
@@ -281,7 +281,7 @@ export function writeTemporalJoin(
   let out = parts.out;
   if (parts.timeDependentInputs === 0) {
     for (const input of inputs) out = setInputDateElements(out, input.alias, undefined);
-    out = out.replace(/hiddenTemporalFields="true"/g, 'hiddenTemporalFields="false"');
+    out = out.replaceAll('hiddenTemporalFields="true"', 'hiddenTemporalFields="false"');
     return { xml: out, enabled: false, providers: [] };
   }
 
@@ -309,9 +309,9 @@ export function inputDateElements(block: string): string {
  */
 export function settleInputDateElements(xml: string): string {
   if (!/<(?:temporalElement|technicalElement)\b/.test(xml)) return xml;
-  return xml.replace(/<input\b[^>]*>[\s\S]*?<\/input>/g, (block) => {
+  return xml.replaceAll(/<input\b[^>]*>[\s\S]*?<\/input>/g, (block) => {
     const elements = inputDateElements(block);
     if (!elements) return block;
-    return block.replace(INPUT_ELEMENT, '').replace(/\s*<\/input>$/, () => `${elements}</input>`);
+    return block.replaceAll(INPUT_ELEMENT, '').replace(/\s*<\/input>$/, () => `${elements}</input>`);
   });
 }

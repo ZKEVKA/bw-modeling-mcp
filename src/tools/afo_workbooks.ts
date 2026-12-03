@@ -59,7 +59,7 @@ function checked(sql: string): string {
 
 /** `*` is the wildcard; `_` and `%` are taken literally, as they are in a technical name. */
 export function likePattern(pattern: string): string {
-  return sqlLiteral(pattern.trim().toUpperCase()).replace(/[#_%]/g, '#$&').replace(/\*/g, '%');
+  return sqlLiteral(pattern.trim().toUpperCase()).replaceAll(/[#_%]/g, '#$&').replaceAll('*', '%');
 }
 
 export function workbooksStatement(name?: string): string {
@@ -292,10 +292,10 @@ export function filterWorkbooks(list: Workbook[], f: WorkbookFilter): Workbook[]
 /** RSAOOBJ-TIMESTMP is a UTC stamp YYYYMMDDhhmmss; a bare date covers its whole day. */
 export function boundStamp(value: string, field: string, end: boolean): string {
   const v = value.trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(v)) return v.replace(/-/g, '') + (end ? '235959' : '000000');
+  if (/^\d{4}-\d{2}-\d{2}$/.test(v)) return v.replaceAll('-', '') + (end ? '235959' : '000000');
   const d = new Date(v);
   if (Number.isNaN(d.getTime())) throw new Error(`${field} is not a valid date or timestamp: "${value}".`);
-  return d.toISOString().replace(/[-:T]/g, '').slice(0, 14);
+  return d.toISOString().replaceAll(/[-:T]/g, '').slice(0, 14);
 }
 
 function describe(u: UsedObject): string {
@@ -429,7 +429,7 @@ export interface FetchedWorkbook {
 export function parseOpenResponse(xml: string): FetchedWorkbook | undefined {
   const root = rfcField(xml, 'E_S_AO_ROOT_OBJ');
   const auth = rfcField(xml, 'E_S_AUTH_PROFILE');
-  const content = rfcField(root, 'CONTENT').replace(/\s+/g, '');
+  const content = rfcField(root, 'CONTENT').replaceAll(/\s+/g, '');
   const name = rfcField(root, 'TECHNAME');
   if (!name || !content) return undefined;
   return {

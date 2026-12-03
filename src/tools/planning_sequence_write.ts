@@ -24,7 +24,7 @@ export interface SequenceStepInput {
   filter: string;
 }
 
-const esc = (v: string) => v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const esc = (v: string) => v.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 
 /** One step as the modeling tools write it in the PUT. */
 export function stepXml(step: SequenceStepInput, filterId: string): string {
@@ -41,7 +41,7 @@ export function stepXml(step: SequenceStepInput, filterId: string): string {
 
 /** The sequence as read, with its steps and optionally its description replaced. */
 export function sequenceBody(read: string, steps: string[], description?: string): string {
-  let xml = read.replace(/<step\b[^>]*?(?:\/>|>[\s\S]*?<\/step>)/g, '');
+  let xml = read.replaceAll(/<step\b[^>]*?(?:\/>|>[\s\S]*?<\/step>)/g, '');
   if (description !== undefined) {
     xml = xml.replace(/(<description\b[^>]*?\blabel=")[^"]*(")/, `$1${esc(description)}$2`);
   }
@@ -58,7 +58,7 @@ async function filterIds(client: BwClient, steps: SequenceStepInput[]): Promise<
     if (!name) throw new Error('Every step needs a filter.');
     if (ids.has(name)) continue;
     const res = await client.rawGet(`/sap/bw/modeling/filter/${bwSeg(name.toLowerCase())}/a`, { Accept: FILTER_ACCEPT });
-    const id = res.body.match(/<Qry:mainComponent\b[^>]*?\bid="([^"]+)"/)?.[1];
+    const id = (/<Qry:mainComponent\b[^>]*?\bid="([^"]+)"/.exec(res.body))?.[1];
     if (!id) throw new Error(`Filter ${name} has no component id.`);
     ids.set(name, id);
   }
@@ -69,8 +69,8 @@ function feed(body: string): { ok: boolean; messages: string[] } {
   const messages: string[] = [];
   let ok = true;
   for (const e of body.matchAll(/<atom:entry>([\s\S]*?)<\/atom:entry>/g)) {
-    const type = e[1].match(/messageType="([^"]*)"/)?.[1] ?? '';
-    const title = e[1].match(/<atom:title>([\s\S]*?)<\/atom:title>/)?.[1]?.trim() ?? '';
+    const type = (/messageType="([^"]*)"/.exec(e[1]))?.[1] ?? '';
+    const title = (/<atom:title>([\s\S]*?)<\/atom:title>/.exec(e[1]))?.[1]?.trim() ?? '';
     if (type === 'Error') ok = false;
     if (title) messages.push(type ? `${type}: ${title}` : title);
   }
@@ -84,7 +84,7 @@ async function lock(client: BwClient, path: string, create: boolean) {
     ...(create ? { activity_context: 'CREA' } : {}),
     ...lockSessionHeader(),
   });
-  const handle = res.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1];
+  const handle = (/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(res.body))?.[1];
   if (!handle) throw new Error(`No <LOCK_HANDLE> in lock response:\n${res.body}`);
   return { handle, timestamp: res.headers['timestamp'] };
 }
@@ -111,8 +111,8 @@ async function writeSequence(
   } else {
     // Only the description changes: the steps go back in the form the PUT expects.
     stepsXml = [...read.body.matchAll(/<step\b([^>]*?)\/>/g)].map((m) => {
-      const a = (n: string) => m[1].match(new RegExp(`\\b${n}="([^"]*)"`))?.[1] ?? '';
-      const bare = (ref: string) => ref.slice(0, ref.indexOf('.') >= 0 ? ref.indexOf('.') : undefined);
+      const a = (n: string) => (new RegExp(String.raw`\b${n}="([^"]*)"`).exec(m[1]))?.[1] ?? '';
+      const bare = (ref: string) => ref.slice(0, ref.includes('.') ? ref.indexOf('.') : undefined);
       const input: SequenceStepInput = {
         type: a('type') === '1' ? 'input_template' : 'planning_function',
         aggregation_level: bare(a('alvl')),
@@ -162,7 +162,7 @@ export async function bwCreatePlanningSequence(client: BwClient, args: CreatePla
   let infoArea = args.info_area?.trim().toUpperCase();
   if (!infoArea) {
     const alvl = await client.rawGet(`/sap/bw/modeling/alvl/${bwSeg(args.steps[0].aggregation_level.toLowerCase())}/a`, { Accept: MEDIA_TYPES['alvl'] });
-    infoArea = alvl.body.match(/<infoArea>([^<]+)<\/infoArea>/)?.[1]?.trim();
+    infoArea = (/<infoArea>([^<]+)<\/infoArea>/.exec(alvl.body))?.[1]?.trim();
     if (!infoArea) throw new Error('Could not read the InfoArea of the first aggregation level; pass info_area.');
   }
   const language = process.env.BW_LANGUAGE ?? 'DE';

@@ -6,10 +6,10 @@ const TRCS_MEDIA = 'application/vnd.sap.bw.modeling.trcs-v1_0_0+xml';
 // ── Document model ────────────────────────────────────────────────────────────
 
 const escapeXmlAttr = (s: string): string =>
-  s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 
 const decodeXml = (s: string): string =>
-  s.replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  s.replaceAll('&quot;', '"').replaceAll('&apos;', "'").replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
 
 interface TrcsDoc {
   head: string;
@@ -32,7 +32,7 @@ function splitDoc(xml: string): TrcsDoc {
     head,
     elements: fields.match(elementRe) ?? [],
     keys: [...fields.matchAll(keyRe)].map((m) => m[1]),
-    rest: fields.replace(elementRe, '').replace(keyRe, '').trim(),
+    rest: fields.replaceAll(elementRe, '').replaceAll(keyRe, '').trim(),
     tail: xml.slice(tailAt),
   };
 }
@@ -41,14 +41,14 @@ function joinDoc(doc: TrcsDoc): string {
   return doc.head + doc.elements.join('') + doc.keys.map((k) => `<keyElement>#///${k}</keyElement>`).join('') + doc.rest + doc.tail;
 }
 
-const openTagOf = (el: string): string => el.match(/^<element\b[^>]*>/)?.[0] ?? '';
-const attrOf = (tag: string, name: string): string | undefined => tag.match(new RegExp(`\\s${name}="([^"]*)"`))?.[1];
-const inlineTagOf = (el: string): string => el.match(/<inlineType\b[^>]*>/)?.[0] ?? '';
+const openTagOf = (el: string): string => (/^<element\b[^>]*>/.exec(el))?.[0] ?? '';
+const attrOf = (tag: string, name: string): string | undefined => (new RegExp(String.raw`\s${name}="([^"]*)"`).exec(tag))?.[1];
+const inlineTagOf = (el: string): string => (/<inlineType\b[^>]*>/.exec(el))?.[0] ?? '';
 const compoundParentsOf = (el: string): string[] =>
   [...el.matchAll(/<compoundInfoObject>#\/\/\/([^<]+)<\/compoundInfoObject>/g)].map((m) => m[1]);
 
 function withAttr(tag: string, name: string, value: string): string {
-  const stripped = tag.replace(new RegExp(`\\s${name}="[^"]*"`), '');
+  const stripped = tag.replace(new RegExp(String.raw`\s${name}="[^"]*"`), '');
   return stripped.replace(/\s*(\/?>)$/, ` ${name}="${escapeXmlAttr(value)}"$1`);
 }
 
@@ -76,16 +76,16 @@ function factsOfElement(el: string): ElementFacts {
   return {
     name: attrOf(open, 'name') ?? '',
     infoObject: attrOf(open, 'infoObjectName') || undefined,
-    objectType: attrOf(el.match(/<consumptionViewProperties\b[^>]*>/)?.[0] ?? '', 'objectType'),
+    objectType: attrOf((/<consumptionViewProperties\b[^>]*>/.exec(el))?.[0] ?? '', 'objectType'),
     dataType: attrOf(inline, 'name') ?? '',
     length: num(attrOf(inline, 'length')),
     precision: num(attrOf(inline, 'precision')),
     scale: num(attrOf(inline, 'scale')),
-    label: decodeXml(el.match(/<endUserTexts label="([^"]*)"/)?.[1] ?? el.match(/<descriptions label="([^"]*)"/)?.[1] ?? ''),
+    label: decodeXml((/<endUserTexts label="([^"]*)"/.exec(el))?.[1] ?? (/<descriptions label="([^"]*)"/.exec(el))?.[1] ?? ''),
     conversionRoutine: attrOf(open, 'conversionRoutine') || undefined,
-    unitField: el.match(/<unitCurrencyElement>#\/\/\/([^<]+)<\/unitCurrencyElement>/)?.[1],
-    fixedUnit: el.match(/<fixedUnit>([^<]+)<\/fixedUnit>/)?.[1],
-    fixedCurrency: el.match(/<fixedCurrency>([^<]+)<\/fixedCurrency>/)?.[1],
+    unitField: (/<unitCurrencyElement>#\/\/\/([^<]+)<\/unitCurrencyElement>/.exec(el))?.[1],
+    fixedUnit: (/<fixedUnit>([^<]+)<\/fixedUnit>/.exec(el))?.[1],
+    fixedCurrency: (/<fixedCurrency>([^<]+)<\/fixedCurrency>/.exec(el))?.[1],
     aggregation: attrOf(open, 'aggregationBehavior') || undefined,
   };
 }
@@ -105,9 +105,9 @@ export async function bwGetInfosource(client: BwClient, name: string): Promise<s
 
 export function formatInfosource(xml: string, name: string): string {
   const doc = splitDoc(xml);
-  const root = doc.head.match(/<trcs:infoSource\b[^>]*>/)?.[0] ?? '';
+  const root = (/<trcs:infoSource\b[^>]*>/.exec(doc.head))?.[0] ?? '';
 
-  const tlogoPart = (xml.match(/<tlogoProperties([^>]*)>/) ?? [])[1] ?? '';
+  const tlogoPart = ((/<tlogoProperties([^>]*)>/.exec(xml)) ?? [])[1] ?? '';
   const keys = new Set(doc.keys.map((k) => k.toUpperCase()));
   const ownerType = attrOf(root, 'tlogoOwnedBy');
   const ownerName = attrOf(root, 'objnmOwnedBy');
@@ -135,11 +135,11 @@ export function formatInfosource(xml: string, name: string): string {
 
   return JSON.stringify({
     name: attrOf(root, 'name') ?? name.toUpperCase(),
-    label: decodeXml(doc.head.match(/<endUserTexts label="([^"]*)"/)?.[1] ?? ''),
-    description: decodeXml((tlogoPart.match(/adtcore:description="([^"]*)"/) ?? [])[1] ?? ''),
-    info_area: stripInfoAreaSentinel((xml.match(/<infoArea>([^<]*)<\/infoArea>/) ?? [])[1] ?? ''),
+    label: decodeXml((/<endUserTexts label="([^"]*)"/.exec(doc.head))?.[1] ?? ''),
+    description: decodeXml(((/adtcore:description="([^"]*)"/.exec(tlogoPart)) ?? [])[1] ?? ''),
+    info_area: stripInfoAreaSentinel(((/<infoArea>([^<]*)<\/infoArea>/.exec(xml)) ?? [])[1] ?? ''),
     // adtcore:version names the version that was read, not the state of the object.
-    object_status: xml.match(/<objectStatus>([^<]*)<\/objectStatus>/)?.[1] ?? (tlogoPart.match(/adtcore:version="([^"]*)"/) ?? [])[1] ?? '',
+    object_status: (/<objectStatus>([^<]*)<\/objectStatus>/.exec(xml))?.[1] ?? ((/adtcore:version="([^"]*)"/.exec(tlogoPart)) ?? [])[1] ?? '',
     aggregation: attrOf(root, 'aggregation') === 'true',
     datastore_like: attrOf(root, 'odsoLike') === 'true',
     ...(ownerType || ownerName ? { owned_by: { object_type: ownerType ?? '', object_name: ownerName ?? '' } } : {}),
@@ -350,7 +350,7 @@ const fieldOfInfoObject = (ed: InfosourceEdit, iobj: string): string | undefined
   ed.doc.elements.map(factsOfElement).find((f) => f.name === iobj || f.infoObject === iobj)?.name;
 
 const rootAttr = (ed: InfosourceEdit, name: string): string | undefined =>
-  attrOf(ed.doc.head.match(/<trcs:infoSource\b[^>]*>/)?.[0] ?? '', name);
+  attrOf((/<trcs:infoSource\b[^>]*>/.exec(ed.doc.head))?.[0] ?? '', name);
 
 function setRootAttr(ed: InfosourceEdit, name: string, value: string): void {
   ed.doc.head = ed.doc.head.replace(/<trcs:infoSource\b[^>]*>/, (tag) => withAttr(tag, name, value));
@@ -379,7 +379,7 @@ async function addInfoObject(ed: InfosourceEdit, iobj: string, asKey: boolean, r
   const present = fieldOfInfoObject(ed, iobj);
   if (present) return present;
   const facts = await ed.readInfoObject(iobj);
-  if (/\binventoryType="(?!0")[^"]+"/.test(facts.xml.match(/<\w+:infoObject\b[^>]*>/)?.[0] ?? '')) {
+  if (/\binventoryType="(?!0")[^"]+"/.test((/<\w+:infoObject\b[^>]*>/.exec(facts.xml))?.[0] ?? '')) {
     throw new Error(`InfoObject ${iobj} is a non-cumulative key figure; an InfoSource does not take it.`);
   }
   ed.objectTypes.set(iobj, facts.objectType);
@@ -635,7 +635,7 @@ export async function applyInfosourceUpdate(
     else if (f.aggregation && f.aggregation !== 'NONE') ed.objectTypes.set(f.name, 'KYF');
   }
   // The read carries server-computed properties the write must not send back.
-  doc.elements = doc.elements.map((el) => el.replace(/<consumptionViewProperties\b[^>]*\/>/g, ''));
+  doc.elements = doc.elements.map((el) => el.replaceAll(/<consumptionViewProperties\b[^>]*\/>/g, ''));
 
   applySwitches(ed, o);
   removeFields(ed, o);

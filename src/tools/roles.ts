@@ -17,19 +17,19 @@ interface RoleNode {
 
 function xmlDecode(s: string): string {
   return s
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'");
+    .replaceAll('&amp;', '&')
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&apos;', "'");
 }
 
 function xmlEscape(s: string): string {
   return s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
 }
 
 function parseAttrs(attrStr: string): Record<string, string> {
@@ -205,8 +205,7 @@ function buildAddRoleBody(queryName: string, node: RoleNode): string {
   for (const child of node.children) {
     lines.push(...buildFolderChildXml(child, '    '));
   }
-  lines.push(`  </node>`);
-  lines.push(`</tree>`);
+  lines.push(`  </node>`, `</tree>`);
   return lines.join('\n');
 }
 
@@ -231,10 +230,10 @@ function buildDeleteBody(queryName: string, node: RoleNode): string {
 
 function parsePutResponse(xml: string): string {
   // The response is an atom:feed; the entry-level title/summary carry the actual message.
-  const entryMatch = xml.match(/<atom:entry\b[^>]*>([\s\S]*?)<\/atom:entry>/);
+  const entryMatch = /<atom:entry\b[^>]*>([\s\S]*?)<\/atom:entry>/.exec(xml);
   const entryXml = entryMatch?.[1] ?? xml;
-  const summary = entryXml.match(/<atom:summary[^>]*>([^<]*)<\/atom:summary>/)?.[1] ?? '';
-  const title = entryXml.match(/<atom:title[^>]*>([^<]*)<\/atom:title>/)?.[1] ?? xml;
+  const summary = (/<atom:summary[^>]*>([^<]*)<\/atom:summary>/.exec(entryXml))?.[1] ?? '';
+  const title = (/<atom:title[^>]*>([^<]*)<\/atom:title>/.exec(entryXml))?.[1] ?? xml;
   if (summary.includes('Fehler')) {
     throw new Error(title);
   }
@@ -248,7 +247,7 @@ async function fetchRolesTree(client: BwClient): Promise<RoleNode[]> {
     '/sap/bw/modeling/comp/roles?level=10&requestchk=true&readleaves=false',
     { Accept: 'application/xml', 'X-sap-adt-sessiontype': 'stateless' }
   );
-  const treeMatch = body.match(/<tree\b[^>]*>([\s\S]*)<\/tree>/);
+  const treeMatch = /<tree\b[^>]*>([\s\S]*)<\/tree>/.exec(body);
   if (!treeMatch) return [];
   return parseNodes(treeMatch[1]);
 }
@@ -269,7 +268,7 @@ async function fetchQueryAssignments(client: BwClient, queryName: string): Promi
     { Accept: 'application/xml', 'X-sap-adt-sessiontype': 'stateless' }
   );
 
-  const treeAttrStr = body.match(/<tree\b([^>]*?)(?:\/>|>)/)?.[1] ?? '';
+  const treeAttrStr = (/<tree\b([^>]*?)(?:\/>|>)/.exec(body))?.[1] ?? '';
   const treeAttrs = parseAttrs(treeAttrStr);
   const refName = treeAttrs['refName'] ?? queryName;
   const queryTxt = treeAttrs['txt'] ?? '';
@@ -279,7 +278,7 @@ async function fetchQueryAssignments(client: BwClient, queryName: string): Promi
     return { refName, queryTxt, assignments: [] };
   }
 
-  const treeMatch = body.match(/<tree\b[^>]*>([\s\S]*)<\/tree>/);
+  const treeMatch = /<tree\b[^>]*>([\s\S]*)<\/tree>/.exec(body);
   if (!treeMatch) return { refName, queryTxt, assignments: [] };
 
   const roleNodes = parseNodes(treeMatch[1]);
@@ -409,7 +408,7 @@ export async function bwGetRoles(
     { Accept: 'application/xml', 'X-sap-adt-sessiontype': 'stateless' }
   );
 
-  const treeMatch = body.match(/<tree\b[^>]*>([\s\S]*)<\/tree>/);
+  const treeMatch = /<tree\b[^>]*>([\s\S]*)<\/tree>/.exec(body);
   if (!treeMatch) return 'No role tree found.';
 
   const topNodes = parseNodes(treeMatch[1]);
@@ -571,7 +570,7 @@ async function removeAssignmentBody(
 
   if (!parentRoleName) throw new Error('parent_role_name is required when target_type is "folder".');
   const a = assignments.find(x => x.roleName === parentRoleName && x.folder?.txt === targetName);
-  if (!a || !a.folder) throw new Error(`Query "${qName}" is not published in folder "${targetName}" of role "${parentRoleName}".`);
+  if (!a?.folder) throw new Error(`Query "${qName}" is not published in folder "${targetName}" of role "${parentRoleName}".`);
   return buildDeleteBody(qName, {
     nodeid: a.folder.nodeid,
     role: a.folder.role,
@@ -593,7 +592,7 @@ export async function bwGetRoleQueries(
     { Accept: 'application/xml', 'X-sap-adt-sessiontype': 'stateless' }
   );
 
-  const treeMatch = body.match(/<tree\b[^>]*>([\s\S]*)<\/tree>/);
+  const treeMatch = /<tree\b[^>]*>([\s\S]*)<\/tree>/.exec(body);
   if (!treeMatch) return 'No role tree found.';
 
   const rolesWithLeaves = parseRolesWithLeaves(treeMatch[1]);

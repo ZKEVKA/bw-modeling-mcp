@@ -522,7 +522,7 @@ export async function bwGetStructure(client: BwClient, componentName: string): P
 
 /** The default value a variable document carries in defaultValues, as BW shows it. */
 export function formulaDefaultText(body: string): string | undefined {
-  const block = body.match(/<Qry:defaultValues>([\s\S]*?)<\/Qry:defaultValues>/)?.[1];
+  const block = (/<Qry:defaultValues>([\s\S]*?)<\/Qry:defaultValues>/.exec(body))?.[1];
   return block?.match(/<Qry:fromValue\b[^>]*>[\s\S]*?<Qry:value>([^<]*)<\/Qry:value>/)?.[1];
 }
 

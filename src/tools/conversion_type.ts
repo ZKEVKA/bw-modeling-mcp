@@ -116,7 +116,7 @@ export interface ConversionTypeInput {
 }
 
 function esc(value: string): string {
-  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 }
 
 function oneOf<T extends string>(value: string, allowed: readonly T[], field: string): T {
@@ -140,7 +140,7 @@ function sideAttrs(side: SideInput | undefined, role: 'source' | 'target', kind:
 }
 
 function normalizeDate(date: string): string {
-  const digits = date.replace(/\D/g, '');
+  const digits = date.replaceAll(/\D/g, '');
   if (digits.length !== 8) throw new Error(`time.date "${date}" is not a date (YYYY-MM-DD or YYYYMMDD).`);
   return digits;
 }
@@ -256,8 +256,8 @@ function parseFeed(body: string): SaveResult {
   const messages: string[] = [];
   let ok = true;
   for (const e of body.matchAll(/<atom:entry>([\s\S]*?)<\/atom:entry>/g)) {
-    const type = e[1].match(/messageType="([^"]*)"/)?.[1] ?? '';
-    const title = decodeXmlEntities(e[1].match(/<atom:title>([^<]*)<\/atom:title>/)?.[1] ?? '');
+    const type = (/messageType="([^"]*)"/.exec(e[1]))?.[1] ?? '';
+    const title = decodeXmlEntities((/<atom:title>([^<]*)<\/atom:title>/.exec(e[1]))?.[1] ?? '');
     if (type === 'Error') ok = false;
     if (title) messages.push(type ? `${type}: ${title}` : title);
   }
@@ -271,7 +271,7 @@ async function lock(client: BwClient, path: string, mt: string, csrf: string, cr
     ...(create ? { activity_context: 'CREA' } : {}),
     ...lockSessionHeader(),
   });
-  const handle = res.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1];
+  const handle = (/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(res.body))?.[1];
   if (!handle) throw new Error(`No <LOCK_HANDLE> in lock response:\n${res.body}`);
   return { handle, timestamp: res.headers['timestamp'] };
 }
@@ -358,7 +358,7 @@ export async function bwCreateConversionType(client: BwClient, input: Conversion
 
 // The lookbehind keeps "type" from matching "xsi:type".
 const tagAttr = (tag: string | undefined, name: string) =>
-  tag ? decodeXmlEntities(tag.match(new RegExp(`(?<![\\w:])${name}="([^"]*)"`))?.[1] ?? '') : '';
+  tag ? decodeXmlEntities((new RegExp(String.raw`(?<![\w:])${name}="([^"]*)"`).exec(tag))?.[1] ?? '') : '';
 
 function describeSide(kind: string, name: string, qty: string, otherwise: string): string {
   if (!kind || kind === 'DataDependent') return otherwise;
@@ -368,13 +368,13 @@ function describeSide(kind: string, name: string, qty: string, otherwise: string
 
 export function formatConversionType(xml: string): string {
   const unit = /conv:UnitConversion/.test(xml);
-  const typeTag = xml.match(/<conv:type\b[^>]*?\/?>/)?.[0];
+  const typeTag = (/<conv:type\b[^>]*?\/?>/.exec(xml))?.[0];
   const lines = [
-    `${unit ? 'Unit Conversion Type' : 'Currency Translation Type'}: ${decodeXmlEntities(xml.match(/<conv:name>([^<]*)/)?.[1] ?? '')}`,
-    `Description: ${decodeXmlEntities(xml.match(/<conv:description>([^<]*)/)?.[1] ?? '')}`,
-    `InfoArea:    ${stripInfoAreaSentinel(xml.match(/<infoArea>([^<]*)/)?.[1] ?? '') || '(none)'}`,
-    `Package:     ${xml.match(/<adtcore:packageRef\b[^>]*\badtcore:name="([^"]*)"/)?.[1] ?? ''}`,
-    `Status:      ${xml.match(/<objectStatus>([^<]*)/)?.[1] ?? ''}`,
+    `${unit ? 'Unit Conversion Type' : 'Currency Translation Type'}: ${decodeXmlEntities((/<conv:name>([^<]*)/.exec(xml))?.[1] ?? '')}`,
+    `Description: ${decodeXmlEntities((/<conv:description>([^<]*)/.exec(xml))?.[1] ?? '')}`,
+    `InfoArea:    ${stripInfoAreaSentinel((/<infoArea>([^<]*)/.exec(xml))?.[1] ?? '') || '(none)'}`,
+    `Package:     ${(/<adtcore:packageRef\b[^>]*\badtcore:name="([^"]*)"/.exec(xml))?.[1] ?? ''}`,
+    `Status:      ${(/<objectStatus>([^<]*)/.exec(xml))?.[1] ?? ''}`,
     '',
     `Source: ${describeSide(tagAttr(typeTag, 'source'), tagAttr(typeTag, 'sourceName'), tagAttr(typeTag, 'sourceQtyAttribute'), 'from the record')}`,
     `Target: ${describeSide(tagAttr(typeTag, 'target'), tagAttr(typeTag, 'targetName'), tagAttr(typeTag, 'targetQtyAttribute'), 'selected at conversion time')}`,
@@ -383,9 +383,9 @@ export function formatConversionType(xml: string): string {
     lines.push(...unitFactorLines(xml));
     return lines.join('\n');
   }
-  const exchange = xml.match(/<conv:exchange\b[^>]*>/)?.[0];
-  const exType = xml.match(/<conv:exchangeType\b[^>]*?\/?>/)?.[0];
-  const exRate = xml.match(/<conv:exchangeRate\b[^>]*?\/?>/)?.[0];
+  const exchange = (/<conv:exchange\b[^>]*>/.exec(xml))?.[0];
+  const exType = (/<conv:exchangeType\b[^>]*?\/?>/.exec(xml))?.[0];
+  const exRate = (/<conv:exchangeRate\b[^>]*?\/?>/.exec(xml))?.[0];
   const rateType = tagAttr(exType, 'type') === 'FromVariable' ? `from variable ${tagAttr(exType, 'refObject')}` : tagAttr(exType, 'refObject');
   const timeText = timeReferenceText(xml);
   lines.push(
@@ -400,8 +400,8 @@ export function formatConversionType(xml: string): string {
 }
 
 function unitFactorLines(xml: string): string[] {
-  const factors = xml.match(/<conv:factors\b[^>]*>/)?.[0];
-  const det = xml.match(/<conv:factors\b[^>]*>\s*<conv:type\b[^>]*?\/?>/)?.[0];
+  const factors = (/<conv:factors\b[^>]*>/.exec(xml))?.[0];
+  const det = (/<conv:factors\b[^>]*>\s*<conv:type\b[^>]*?\/?>/.exec(xml))?.[0];
   return [
     `Factors: ${tagAttr(det, 'determinationMode') || '(not set)'}${tagAttr(det, 'refObject') ? ` — InfoObject ${tagAttr(det, 'refObject')}` : ''}`,
     `Initial source value allowed: ${tagAttr(factors, 'allowInitialSourceValue') === 'true' ? 'yes' : 'no'}`,
@@ -410,17 +410,17 @@ function unitFactorLines(xml: string): string[] {
 }
 
 function timeReferenceText(xml: string): string {
-  const time = xml.match(/<conv:time\b[^>]*>[\s\S]*?<\/conv:time>/)?.[0] ?? '';
-  const timeTag = time.match(/<conv:time\b[^>]*>/)?.[0];
+  const time = (/<conv:time\b[^>]*>[\s\S]*?<\/conv:time>/.exec(xml))?.[0] ?? '';
+  const timeTag = (/<conv:time\b[^>]*>/.exec(time))?.[0];
   if (/VariableTime/.test(tagAttr(timeTag, 'xsi:type'))) {
-    const shiftTag = time.match(/<conv:timeShift\b[^>]*?\/?>/)?.[0];
+    const shiftTag = (/<conv:timeShift\b[^>]*?\/?>/.exec(time))?.[0];
     const shift = tagAttr(shiftTag, 'type') === 'TimeShiftFromVariable'
       ? `, shifted by variable ${tagAttr(shiftTag, 'varName')}`
       : tagAttr(shiftTag, 'shift') ? `, shifted by ${tagAttr(shiftTag, 'shift')}` : '';
     const period = tagAttr(timeTag, 'periodHandling');
     return `time characteristic ${tagAttr(timeTag, 'refObject')}, ${tagAttr(timeTag, 'type') || '(no reference)'}${shift}${period ? `, period handling ${period}` : ''}`;
   }
-  const fixed = time.match(/<conv:type>([^<]*)<\/conv:type>/)?.[1] ?? '';
+  const fixed = (/<conv:type>([^<]*)<\/conv:type>/.exec(time))?.[1] ?? '';
   const ref = tagAttr(timeTag, 'refObject');
   return { CurrentDate: 'current date', QueryKeyDate: 'key date of the query', KeyDate: `fixed date ${ref}`, Variable: `date from variable ${ref}` }[fixed] ?? fixed;
 }
@@ -462,7 +462,7 @@ export async function bwDeleteConversionType(client: BwClient, kind: ConversionK
     activity_context: 'DELE',
     ...lockSessionHeader(),
   });
-  const handle = res.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1];
+  const handle = (/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(res.body))?.[1];
   if (!handle) throw new Error(`No <LOCK_HANDLE> in lock response:\n${res.body}`);
   let result: SaveResult;
   try {

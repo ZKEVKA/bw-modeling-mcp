@@ -30,11 +30,11 @@ function parseAtomEntries(xml: string): XrefEntry[] {
 
   while ((match = entryRegex.exec(xml)) !== null) {
     const body = match[1];
-    const nameMatch = body.match(/objectName="([^"]+)"/);
-    const typeMatch = body.match(/objectType="([^"]+)"/);
-    const statusMatch = body.match(/objectStatus="([^"]+)"/);
-    const titleMatch = body.match(/<atom:title>([^<]+)<\/atom:title>/);
-    const hrefMatch = body.match(/href="([^"]+)"/);
+    const nameMatch = /objectName="([^"]+)"/.exec(body);
+    const typeMatch = /objectType="([^"]+)"/.exec(body);
+    const statusMatch = /objectStatus="([^"]+)"/.exec(body);
+    const titleMatch = /<atom:title>([^<]+)<\/atom:title>/.exec(body);
+    const hrefMatch = /href="([^"]+)"/.exec(body);
 
     if (nameMatch && typeMatch) {
       entries.push({
@@ -193,24 +193,24 @@ export function assertAdmissible(admissible: Map<string, string[]>, attribute: s
 
 function parseDtpXml(xml: string, status: string): DtpInfo {
   const attr = (tag: string, name: string) => {
-    const m = tag.match(new RegExp(`\\b${name}="([^"]*)"`));
+    const m = new RegExp(String.raw`\b${name}="([^"]*)"`).exec(tag);
     return m ? decodeXmlEntities(m[1]) : '';
   };
 
   // Root attributes
-  const rootMatch = xml.match(/<dtpa:dataTransferProcess([^>]*)>/);
+  const rootMatch = /<dtpa:dataTransferProcess([^>]*)>/.exec(xml);
   const rootAttrs = rootMatch?.[1] ?? '';
   const name = attr(rootAttrs, 'name');
   const description = attr(rootAttrs, 'description');
 
   // Extraction settings
-  const extrMatch = xml.match(/<extractionSettings([^>]*)\/?>/);
+  const extrMatch = /<extractionSettings([^>]*)\/?>/.exec(xml);
   const extractionMode = attr(extrMatch?.[1] ?? '', 'extractionMode');
   const packageSize = attr(extrMatch?.[1] ?? '', 'packageSize');
 
   // Source / target
-  const srcMatch = xml.match(/<source([^>]*)\/?>/);
-  const tgtMatch = xml.match(/<target([^>]*)\/?>/);
+  const srcMatch = /<source([^>]*)\/?>/.exec(xml);
+  const tgtMatch = /<target([^>]*)\/?>/.exec(xml);
   const source = {
     type: attr(srcMatch?.[1] ?? '', 'type'),
     name: attr(srcMatch?.[1] ?? '', 'name'),
@@ -223,7 +223,7 @@ function parseDtpXml(xml: string, status: string): DtpInfo {
   };
 
   // Transformation (overview/object)
-  const ovMatch = xml.match(/<overview>[\s\S]*?<object([^>]*)\/?>[\s\S]*?<\/overview>/);
+  const ovMatch = /<overview>[\s\S]*?<object([^>]*)\/?>[\s\S]*?<\/overview>/.exec(xml);
   const transformation = {
     name: attr(ovMatch?.[1] ?? '', 'name'),
     description: attr(ovMatch?.[1] ?? '', 'description'),
@@ -243,10 +243,10 @@ function parseDtpXml(xml: string, status: string): DtpInfo {
     while ((sm = selRegex.exec(fieldBody)) !== null) {
       const selAttrs = sm[1];
       const selBody = sm[2] ?? '';
-      const operator = selAttrs.match(/\boperator="([^"]*)"/)?.[1] ?? '';
+      const operator = (/\boperator="([^"]*)"/.exec(selAttrs))?.[1] ?? '';
       const excluding = selAttrs.includes('excluding="true"');
-      const low = decodeXmlEntities(selBody.match(/<low[^>]*\bvalue="([^"]*)"/)?.[1] ?? '');
-      const high = decodeXmlEntities(selBody.match(/<high[^>]*\bvalue="([^"]*)"/)?.[1] ?? '');
+      const low = decodeXmlEntities((/<low[^>]*\bvalue="([^"]*)"/.exec(selBody))?.[1] ?? '');
+      const high = decodeXmlEntities((/<high[^>]*\bvalue="([^"]*)"/.exec(selBody))?.[1] ?? '');
       selections.push({ operator, excluding, low, high });
     }
 
@@ -282,7 +282,7 @@ function parseDtpXml(xml: string, status: string): DtpInfo {
   // Semantic group candidates. Entries with field="true" are plain fields or key figures,
   // the others are InfoObject-based and carry infoObjectType plus a reference.
   const semanticGroupFields: DtpInfo['semanticGroupFields'] = [];
-  const sgBlock = xml.match(/<semanticGroup>[\s\S]*?<\/semanticGroup>/)?.[0] ?? '';
+  const sgBlock = (/<semanticGroup>[\s\S]*?<\/semanticGroup>/.exec(xml))?.[0] ?? '';
   const groupFieldRegex = /<groupField\b([^>]*)\/>/g;
   let sgm: RegExpExecArray | null;
   while ((sgm = groupFieldRegex.exec(sgBlock)) !== null) {
@@ -296,7 +296,7 @@ function parseDtpXml(xml: string, status: string): DtpInfo {
   }
 
   const attrsOf = (element: string): Record<string, string> => {
-    const tag = xml.match(new RegExp(`<${element}\\b([^>]*)>`))?.[1] ?? '';
+    const tag = (new RegExp(String.raw`<${element}\b([^>]*)>`).exec(xml))?.[1] ?? '';
     return Object.fromEntries([...tag.matchAll(/\b([A-Za-z]+)="([^"]*)"/g)].map((m) => [m[1], decodeXmlEntities(m[2])]));
   };
 
@@ -547,10 +547,10 @@ interface FieldOperator {
  */
 function escapeXmlAttr(value: string): string {
   return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
 }
 
 /** Field names carry regex metacharacters, e.g. the /BIC/ prefix of custom fields. */
@@ -561,7 +561,7 @@ function escapeRegExp(value: string): string {
 function fieldBlockRegExp(fieldName: string): RegExp {
   const escaped = escapeRegExp(fieldName);
   return new RegExp(
-    `<fields\\b[^>]*\\sname="${escaped}"[^>]*(?:/>|>[\\s\\S]*?</fields>)`
+    String.raw`<fields\b[^>]*\sname="${escaped}"[^>]*(?:/>|>[\s\S]*?</fields>)`
   );
 }
 
@@ -590,7 +590,7 @@ function extractFieldBlock(xml: string, fieldName: string, dtpName: string): { r
 /** Operators the server accepts for this field, with the allowed signs. */
 function parseFieldOperators(fieldBlock: string): FieldOperator[] {
   return [...fieldBlock.matchAll(/<operators\b([^>]*)\/>/g)].map((m) => ({
-    operator: m[1].match(/\boperator="([^"]*)"/)?.[1] ?? '',
+    operator: (/\boperator="([^"]*)"/.exec(m[1]))?.[1] ?? '',
     including: /\bincluding="true"/.test(m[1]),
     excluding: /\bexcluding="true"/.test(m[1]),
   }));
@@ -690,11 +690,11 @@ function buildSelectionsXml(
 
 /** Split a <fields> block into its open tag and its body (self-closing blocks have none). */
 function splitFieldBlock(block: string): { openAttrs: string; body: string } {
-  const selfClosing = block.match(/^<fields\b([^>]*?)\/>$/);
+  const selfClosing = /^<fields\b([^>]*?)\/>$/.exec(block);
   if (selfClosing) {
     return { openAttrs: selfClosing[1].replace(/\s+$/, ''), body: '' };
   }
-  const m = block.match(/^<fields\b([^>]*)>([\s\S]*)<\/fields>$/);
+  const m = /^<fields\b([^>]*)>([\s\S]*)<\/fields>$/.exec(block);
   if (!m) {
     throw new Error(`Unexpected <fields> serialization: ${block.slice(0, 120)}`);
   }
@@ -703,11 +703,11 @@ function splitFieldBlock(block: string): { openAttrs: string; body: string } {
 
 /** Existing routine element of a field, or an empty <routine/> when it has none. */
 function extractRoutineElement(body: string): { routine: string; rest: string } {
-  const withCode = body.match(/<routine\b[^>]*>[\s\S]*?<\/routine>/);
+  const withCode = /<routine\b[^>]*>[\s\S]*?<\/routine>/.exec(body);
   if (withCode) {
     return { routine: withCode[0], rest: body.replace(withCode[0], '') };
   }
-  const empty = body.match(/<routine\s*\/>/);
+  const empty = /<routine\s*\/>/.exec(body);
   if (empty) {
     return { routine: '<routine/>', rest: body.replace(empty[0], '') };
   }
@@ -716,8 +716,8 @@ function extractRoutineElement(body: string): { routine: string; rest: string } 
 
 function stripSelections(body: string): string {
   return body
-    .replace(/<selection\b[^>]*\/>\s*/g, '')
-    .replace(/<selection\b[^>]*>[\s\S]*?<\/selection>\s*/g, '');
+    .replaceAll(/<selection\b[^>]*\/>\s*/g, '')
+    .replaceAll(/<selection\b[^>]*>[\s\S]*?<\/selection>\s*/g, '');
 }
 
 function setSelectedAttr(openAttrs: string, selected: boolean): string {
@@ -1018,7 +1018,7 @@ async function updateCreatedDtp(
       'x-csrf-token': descLockCsrf,
     }
   );
-  const descLockHandle = descLockResponse.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1] ?? '';
+  const descLockHandle = (/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(descLockResponse.body))?.[1] ?? '';
   if (!descLockHandle) {
     throw new Error(`No <LOCK_HANDLE> in description/filter lock response:\n${descLockResponse.body}`);
   }
@@ -1125,7 +1125,7 @@ export async function bwCreateDtp(
       'x-csrf-token': csrfToken2,
     }
   );
-  const lockHandle = lockResponse.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1] ?? '';
+  const lockHandle = (/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(lockResponse.body))?.[1] ?? '';
   if (!lockHandle) {
     throw new Error(`No <LOCK_HANDLE> in CREA lock response:\n${lockResponse.body}`);
   }
@@ -1326,18 +1326,18 @@ const SERVER_TYPE_LITERAL: Record<NonNullable<UpdateDtpArgs['server_type']>, str
 
 /** Set or add one attribute on the first tag of the given element name. */
 function setElementAttr(xml: string, element: string, attr: string, value: string, dtpName: string): string {
-  const re = new RegExp(`<${element}\\b([^>]*?)(\\s*/?>)`);
+  const re = new RegExp(String.raw`<${element}\b([^>]*?)(\s*/?>)`);
   const m = xml.match(re);
   if (!m) throw new Error(`DTP '${dtpName}' has no <${element}> element; this setting is not available here.`);
   const attrs = m[1];
-  const attrRe = new RegExp(`\\b${attr}="[^"]*"`);
+  const attrRe = new RegExp(String.raw`\b${attr}="[^"]*"`);
   const newAttrs = attrRe.test(attrs) ? attrs.replace(attrRe, `${attr}="${value}"`) : `${attrs} ${attr}="${value}"`;
   return xml.replace(re, () => `<${element}${newAttrs}${m[2]}`);
 }
 
 function elementAttr(xml: string, element: string, attr: string): string | undefined {
-  const tag = xml.match(new RegExp(`<${element}\\b[^>]*>`))?.[0] ?? '';
-  return tag.match(new RegExp(`\\b${attr}="([^"]*)"`))?.[1];
+  const tag = (new RegExp(String.raw`<${element}\b[^>]*>`).exec(xml))?.[0] ?? '';
+  return (new RegExp(String.raw`\b${attr}="([^"]*)"`).exec(tag))?.[1];
 }
 
 function assertRange(name: string, value: number, min: number, max: number): void {
@@ -1416,7 +1416,7 @@ function applyRequestSelection(ctx: DtpSettingsContext): void {
       ctx.xml = ctx.xml.replace(/<extractionSettings\b/, '<requestSelection/><extractionSettings');
     }
     setDtpAttr(ctx, 'requestSelection', feature, String(value));
-    ctx.applied.push(`${arg.replace(/_/g, ' ')} ${value}`);
+    ctx.applied.push(`${arg.replaceAll('_', ' ')} ${value}`);
   }
 }
 
@@ -1561,7 +1561,7 @@ function applyDtpExecutionSettings(xml: string, args: UpdateDtpArgs, dtpName: st
  * selection, which is indistinguishable from success for the caller.
  */
 export function applySemanticGroup(xml: string, fields: string, dtpName: string): string {
-  const sgMatch = xml.match(/<semanticGroup>[\s\S]*?<\/semanticGroup>/);
+  const sgMatch = /<semanticGroup>[\s\S]*?<\/semanticGroup>/.exec(xml);
   if (!sgMatch) {
     throw new Error(
       `DTP '${dtpName}' has no <semanticGroup> element — semantic groups are not available ` +
@@ -1573,14 +1573,14 @@ export function applySemanticGroup(xml: string, fields: string, dtpName: string)
     fields.split(',').map((f) => f.trim()).filter(Boolean)
   )];
 
-  let sgXml = sgMatch[0].replace(
+  let sgXml = sgMatch[0].replaceAll(
     /(<groupField\b[^>]*?)\s+keyField="(?:true|false)"/g,
     '$1'
   );
 
   const missing: string[] = [];
   for (const field of requested) {
-    const re = new RegExp(`(<groupField\\b[^>]*\\bname="${escapeRegExp(field)}"[^>]*?)(\\s*/>)`);
+    const re = new RegExp(String.raw`(<groupField\b[^>]*\bname="${escapeRegExp(field)}"[^>]*?)(\s*/>)`);
     if (!re.test(sgXml)) {
       missing.push(field);
       continue;
@@ -1731,11 +1731,11 @@ interface AbapCheckMessage {
 
 function decodeXmlEntities(s: string): string {
   return s
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, '&');
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&apos;', "'")
+    .replaceAll('&amp;', '&');
 }
 
 /**
@@ -1773,9 +1773,9 @@ async function checkRoutineProgramSyntax(
   const messages: AbapCheckMessage[] = [];
   for (const m of resp.body.matchAll(/<chkrun:checkMessage\b([^>]*)\/>/g)) {
     const attrs = m[1];
-    const type = attrs.match(/chkrun:type="([^"]*)"/)?.[1] ?? '';
-    const shortText = attrs.match(/chkrun:shortText="([^"]*)"/)?.[1] ?? '';
-    const start = attrs.match(/#start=(\d+),(\d+)/);
+    const type = (/chkrun:type="([^"]*)"/.exec(attrs))?.[1] ?? '';
+    const shortText = (/chkrun:shortText="([^"]*)"/.exec(attrs))?.[1] ?? '';
+    const start = /#start=(\d+),(\d+)/.exec(attrs);
     messages.push({
       type,
       line: start?.[1],
@@ -1794,9 +1794,9 @@ async function checkRoutineProgramSyntax(
 function parseAdtActivationErrors(body: string): string[] {
   const errors: string[] = [];
   for (const m of body.matchAll(/<msg\b([^>]*)>([\s\S]*?)<\/msg>/g)) {
-    const type = m[1].match(/\btype="([^"]*)"/)?.[1] ?? '';
+    const type = (/\btype="([^"]*)"/.exec(m[1]))?.[1] ?? '';
     if (!/^[EAX]$/i.test(type)) continue;
-    const text = m[2].match(/<txt>([\s\S]*?)<\/txt>/)?.[1] ?? m[1];
+    const text = (/<txt>([\s\S]*?)<\/txt>/.exec(m[2]))?.[1] ?? m[1];
     errors.push(decodeXmlEntities(text.trim()));
   }
   return errors;
@@ -1841,11 +1841,11 @@ function routineElementsFromReport(
   args: SetDtpFilterRoutineArgs
 ): { usedReadBack: boolean; routineInjection: string; globalElements: string } {
   // Extract code lines from <code>...</code>
-  const codeSection = routineXml.match(/<code>([\s\S]*?)<\/code>/)?.[1] ?? '';
+  const codeSection = (/<code>([\s\S]*?)<\/code>/.exec(routineXml))?.[1] ?? '';
   const extractedCodeLines = [...codeSection.matchAll(/<line>([\s\S]*?)<\/line>/g)].map(m => m[1]);
 
   // Extract global lines from <globalCode>...</globalCode>
-  const globalSection = routineXml.match(/<globalCode>([\s\S]*?)<\/globalCode>/)?.[1] ?? '';
+  const globalSection = (/<globalCode>([\s\S]*?)<\/globalCode>/.exec(routineXml))?.[1] ?? '';
   const extractedGlobalLines = [...globalSection.matchAll(/<line>([\s\S]*?)<\/line>/g)].map(m => m[1]);
 
   const usedReadBack = extractedCodeLines.length > 0;
@@ -1894,7 +1894,7 @@ function injectFilterRoutine(
   putXml = putXml.replace(fieldsBlockRegex, () => newBlock);
 
   // Fix 2: Remove all existing <globalRoutineCode> elements before inserting new ones
-  putXml = putXml.replace(/<globalRoutineCode>[^<]*<\/globalRoutineCode>\s*/g, '');
+  putXml = putXml.replaceAll(/<globalRoutineCode>[^<]*<\/globalRoutineCode>\s*/g, '');
 
   // Append globalRoutineCode elements before </filter>
   if (globalElements) {
@@ -1940,7 +1940,7 @@ export async function bwSetDtpFilterRoutine(
       'x-csrf-token': lockCsrf,
     }
   );
-  const lockHandle = lockResponse.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1] ?? '';
+  const lockHandle = (/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(lockResponse.body))?.[1] ?? '';
   if (!lockHandle) {
     throw new Error(`No <LOCK_HANDLE> in lock response:\n${lockResponse.body}`);
   }
@@ -2010,7 +2010,7 @@ export async function bwSetDtpFilterRoutine(
           'x-csrf-token': progLockCsrf,
         }
       );
-      const progLockHandle = progLockResp.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1] ?? '';
+      const progLockHandle = (/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(progLockResp.body))?.[1] ?? '';
       if (!progLockHandle) {
         throw new Error(`No <LOCK_HANDLE> in program lock response:\n${progLockResp.body}`);
       }

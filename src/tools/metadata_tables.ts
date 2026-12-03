@@ -104,8 +104,7 @@ async function loadHistorySection(
 
   const out: string[] = [''];
   if (requests.length === 0) {
-    out.push('── Load History ──');
-    out.push('  no requests (never loaded, or the history has been deleted)');
+    out.push('── Load History ──', '  no requests (never loaded, or the history has been deleted)');
     return out;
   }
 
@@ -160,7 +159,7 @@ function historyRequestLines(r: Row, run: Row | undefined): string[] {
   if (r.SOURCE_DTA) {
     // A DataSource source is stored as name plus logical system, padded apart; and the
     // status table spells that type DTASRC where every other table says RSDS.
-    const src = r.SOURCE_DTA.replace(/\s+/g, ' ').trim();
+    const src = r.SOURCE_DTA.replaceAll(/\s+/g, ' ').trim();
     const srcType = r.SOURCE_DTA_TYPE === 'DTASRC' ? 'RSDS' : r.SOURCE_DTA_TYPE || '';
     out.push(`      Source:   ${srcType} ${src}`.trimEnd());
   }
@@ -323,8 +322,7 @@ async function readCodeSources(client: BwClient, header: Row, routines: Row[]): 
 function routineLines(header: Row, routines: Row[], codeOf: Map<string, string>): string[] {
   const out: string[] = [];
   // ── Routines ──
-  out.push('');
-  out.push('── Routines ──');
+  out.push('', '── Routines ──');
   // The global declarations come first: a routine that buffers a lookup across data packages
   // keeps the buffer here, and its table kind and key decide how the lookup behaves.
   const globals: [string, string][] = [
@@ -373,8 +371,7 @@ function fieldMappingLines(
   fieldsOf: (ruleId: string, paramType: string) => string[],
 ): { lines: string[]; mappedTargets: Set<string> } {
   const out: string[] = [];
-  out.push('');
-  out.push('── Field Mappings ──');
+  out.push('', '── Field Mappings ──');
   const stepTypeOf = new Map(steps.map((s) => [s.RULEID, s.STEPTYPE]));
   const constantOf = new Map(constants.map((c) => [c.RULEID, c.VALUE]));
   const sorted = [...rules].sort((a, b) => Number(a.SEQNR) - Number(b.SEQNR));
@@ -475,7 +472,7 @@ async function readDtp(client: BwClient, dtpName: string): Promise<string> {
     ),
   ]);
   if (!path) return `DTP ${dtpName} not found (no active version in RSBKDTP).`;
-  const header: Row = { ...path, ...(settings ?? {}) };
+  const header: Row = { ...path, ...settings };
 
   const texts = await queryTable(client, `SELECT langu, txtlg FROM rsbkdtpt WHERE ${scope}`, 20);
 
@@ -519,8 +516,7 @@ async function readDtp(client: BwClient, dtpName: string): Promise<string> {
     out.push('Transformation: (none found for this source/target pair)');
   }
 
-  out.push('');
-  out.push('── Extraction Settings ──');
+  out.push('', '── Extraction Settings ──');
   out.push(`  Mode:            ${UPDATE_MODES[header.UPDMODE] ?? header.UPDMODE} (${header.UPDMODE})`);
   if (header.DELTAONLYONCE === 'X') out.push('  Delta:           only once');
   if (header.INITSIMU === 'X') out.push('  Init:            simulation (without data transfer)');
@@ -548,13 +544,7 @@ async function readDtp(client: BwClient, dtpName: string): Promise<string> {
       out.push(`object: ${filter.reason}`);
       out.push('');
     }
-    out.push('NOTE: filter selections, filter routines, the semantic group and the package sizes of');
-    out.push('the definition are NOT readable this way. They are stored as a serialised ABAP object');
-    out.push('in RSBKCMD-TPL_INSTANCE, not in relational columns — every RSBK selection table');
-    out.push('(RSBKSELECT, RSBKDATAPAKSEL, RSSELDTP) is request scope, i.e. runtime, and shows what a');
-    out.push('past load ran with rather than the definition. Reading them needs ABAP deserialisation:');
-    out.push('use the SAP GUI, the REST endpoint on a system that publishes one, or install the');
-    out.push('optional helper endpoint described in bw75/README.md.');
+    out.push('NOTE: filter selections, filter routines, the semantic group and the package sizes of', 'the definition are NOT readable this way. They are stored as a serialised ABAP object', 'in RSBKCMD-TPL_INSTANCE, not in relational columns — every RSBK selection table', '(RSBKSELECT, RSBKDATAPAKSEL, RSSELDTP) is request scope, i.e. runtime, and shows what a', 'past load ran with rather than the definition. Reading them needs ABAP deserialisation:', 'use the SAP GUI, the REST endpoint on a system that publishes one, or install the', 'optional helper endpoint described in bw75/README.md.');
   }
 
   return out.join('\n');
@@ -844,8 +834,7 @@ async function readOdso(client: BwClient, odsoName: string): Promise<string> {
 
   const out: string[] = [];
   out.push(`Classic DSO: ${head.ODSOBJECT}`);
-  out.push('Source: metadata tables (read-only — BW/4HANA has no such object type, so this');
-  out.push('        server offers no REST tool for it on any release)');
+  out.push('Source: metadata tables (read-only — BW/4HANA has no such object type, so this', '        server offers no REST tool for it on any release)');
   const text = texts.find((t) => t.TXTLG)?.TXTLG;
   if (text) out.push(`Description: ${text}`);
   out.push(`InfoArea:    ${head.INFOAREA || '(none)'}`);
@@ -853,8 +842,7 @@ async function readOdso(client: BwClient, odsoName: string): Promise<string> {
   const activeTable = fields.find((f) => f.ODSTABLE)?.ODSTABLE;
   if (activeTable) out.push(`Active table: ${activeTable}`);
 
-  out.push('');
-  out.push('── Flags ──');
+  out.push('', '── Flags ──');
   const yn = (v: string) => (v === 'X' ? 'yes' : 'no');
   out.push(`  BEx reporting:        ${yn(head.BEXFL)}`);
   out.push(`  Insert only:          ${yn(head.INSERTONLY)}`);
@@ -933,8 +921,7 @@ async function readCube(client: BwClient, cubeName: string): Promise<string> {
   const isMulti = head.CUBETYPE === 'M';
   const out: string[] = [];
   out.push(`${isMulti ? 'MultiProvider' : 'InfoCube'}: ${head.INFOCUBE}`);
-  out.push('Source: metadata tables (read-only — BW/4HANA has no such object type, so this');
-  out.push('        server offers no REST tool for it on any release)');
+  out.push('Source: metadata tables (read-only — BW/4HANA has no such object type, so this', '        server offers no REST tool for it on any release)');
   const text = texts.find((t) => t.TXTLG)?.TXTLG;
   if (text) out.push(`Description: ${text}`);
   out.push(`InfoArea:    ${head.INFOAREA || '(none)'}`);

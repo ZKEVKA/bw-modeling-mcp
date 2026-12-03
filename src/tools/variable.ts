@@ -56,10 +56,10 @@ export interface CreateVariableArgs {
 
 function escapeXml(s: string): string {
   return s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
 }
 
 /** Case-insensitive header lookup (axios lowercases response header names). */
@@ -83,8 +83,8 @@ function parseCheckResult(body: string, what: string): string[] {
   let entryMatch: RegExpExecArray | null;
   while ((entryMatch = entryRegex.exec(body)) !== null) {
     const entry = entryMatch[1];
-    const messageType = entry.match(/messageType="([^"]*)"/)?.[1] ?? '';
-    const title = entry.match(/<atom:title>([\s\S]*?)<\/atom:title>/)?.[1]?.trim() ?? '';
+    const messageType = (/messageType="([^"]*)"/.exec(entry))?.[1] ?? '';
+    const title = (/<atom:title>([\s\S]*?)<\/atom:title>/.exec(entry))?.[1]?.trim() ?? '';
     if (messageType === 'Error') {
       errorTitles.push(title || '(no title)');
     } else if (title) {
@@ -130,7 +130,7 @@ export function formatDecimal(value: number, separator: '.' | ','): string {
 
 /** Parse a value BW shows in the user's notation ("-3,75000", "2.50000", "1.234,5") back to a number. */
 export function parseDecimal(text: string, separator: '.' | ','): number | undefined {
-  let t = text.trim().replace(/\s/g, '');
+  let t = text.trim().replaceAll(/\s/g, '');
   if (!t) return undefined;
   if (t.endsWith('-')) t = '-' + t.slice(0, -1);
   const thousands = separator === ',' ? '.' : ',';
@@ -278,10 +278,10 @@ async function resolveSourceVariable(client: BwClient, name: string, iobjName: s
   );
   if (header(exist.headers, 'compexist') !== 'true') throw new Error(`Variable '${nameUpper}' does not exist.`);
   const { body } = await client.get(`/sap/bw/modeling/variable/${bwSeg(name.toLowerCase())}/a`, variableAccept());
-  const open = body.match(/<Qry:mainComponent\b[^>]*>/)?.[0] ?? '';
-  const id = open.match(/\bid="([^"]+)"/)?.[1] ?? header(exist.headers, 'elemuid');
-  const iobj = open.match(/\binfoObject="([^"]+)"/)?.[1] ?? '';
-  const type = body.match(/<Qry:type>([^<]*)<\/Qry:type>\s*<Qry:procType>/)?.[1] ?? '';
+  const open = (/<Qry:mainComponent\b[^>]*>/.exec(body))?.[0] ?? '';
+  const id = (/\bid="([^"]+)"/.exec(open))?.[1] ?? header(exist.headers, 'elemuid');
+  const iobj = (/\binfoObject="([^"]+)"/.exec(open))?.[1] ?? '';
+  const type = (/<Qry:type>([^<]*)<\/Qry:type>\s*<Qry:procType>/.exec(body))?.[1] ?? '';
   if (!id) throw new Error(`Variable '${nameUpper}' has no id.`);
   if (type && type !== 'CharacteristicValue') {
     throw new Error(`Variable '${nameUpper}' is a ${type} variable; a text variable reads its value from a characteristic value variable.`);
@@ -289,8 +289,8 @@ async function resolveSourceVariable(client: BwClient, name: string, iobjName: s
   if (iobj.toUpperCase() !== iobjName) {
     throw new Error(`Variable '${nameUpper}' is on ${iobj || 'no characteristic'}, not on ${iobjName}.`);
   }
-  const description = body.match(/<Qry:description\b[^>]*\bvalue="([^"]*)"/)?.[1] ?? '';
-  return { id, name: nameUpper, description: description.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&') };
+  const description = (/<Qry:description\b[^>]*\bvalue="([^"]*)"/.exec(body))?.[1] ?? '';
+  return { id, name: nameUpper, description: description.replaceAll('&quot;', '"').replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&') };
 }
 
 function validateFormulaArgs(args: CreateVariableArgs): void {
@@ -428,7 +428,7 @@ export async function bwCreateVariable(
     'x-csrf-token': await client.getCsrfToken(),
     ...lockSessionHeader(),
   });
-  const lockHandle = lockResult.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1];
+  const lockHandle = (/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(lockResult.body))?.[1];
   if (!lockHandle) {
     throw new Error(`No <LOCK_HANDLE> in CREA lock response:\n${lockResult.body}`);
   }
@@ -548,7 +548,7 @@ async function postVariableCreate(client: BwClient, r: VariableCreateRequest): P
         ...lockSessionHeader(),
       }
     );
-    const transportRc = transportResult.body.match(/<RESULT>([^<]*)<\/RESULT>/)?.[1];
+    const transportRc = (/<RESULT>([^<]*)<\/RESULT>/.exec(transportResult.body))?.[1];
     if (transportRc === 'E') {
       throw new Error(`transportchecks failed for package '${pkg}':\n${transportResult.body}`);
     }

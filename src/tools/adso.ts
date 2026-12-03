@@ -58,7 +58,7 @@ const ADSO_TYPE_LABELS: Record<string, string> = {
  * same flags — both are returned then.
  */
 export function adsoTypeCandidates(rootTag: string): string[] {
-  const value = (name: string) => rootTag.match(new RegExp(`\\b${name}="([^"]*)"`))?.[1];
+  const value = (name: string) => (new RegExp(String.raw`\b${name}="([^"]*)"`).exec(rootTag))?.[1];
   const on = (name: string) => value(name) === 'true';
   if (on('directUpdate')) return ['direct_update'];
   if (value('activateData') === 'false') return ['staging_inbound_only'];
@@ -85,9 +85,9 @@ function adsoTypeLabel(candidates: string[]): string {
  * If not, it is injected just before the first closing > of the root tag.
  */
 function setRootAttr(xml: string, attr: string, value: string): string {
-  const existing = new RegExp(`\\b${attr}="[^"]*"`, 'g');
+  const existing = new RegExp(String.raw`\b${attr}="[^"]*"`, 'g');
   if (existing.test(xml)) {
-    return xml.replace(new RegExp(`\\b${attr}="[^"]*"`, 'g'), `${attr}="${value}"`);
+    return xml.replace(new RegExp(String.raw`\b${attr}="[^"]*"`, 'g'), `${attr}="${value}"`);
   }
   // Attribute absent — inject into the root element opening tag before its first >
   return xml.replace(/(<adso:dataStore\b(?:[^>]|\n)*?)(\s*>)/, `$1 ${attr}="${value}"$2`);
@@ -95,9 +95,9 @@ function setRootAttr(xml: string, attr: string, value: string): string {
 
 // ── Document helpers ─────────────────────────────────────────────────────────
 
-const rootTagOf = (xml: string): string => xml.match(/<adso:dataStore\b[^>]*>/)?.[0] ?? '';
+const rootTagOf = (xml: string): string => (/<adso:dataStore\b[^>]*>/.exec(xml))?.[0] ?? '';
 const rootAttrOf = (xml: string, name: string): string | undefined =>
-  rootTagOf(xml).match(new RegExp(`\\b${name}="([^"]*)"`))?.[1];
+  (new RegExp(String.raw`\b${name}="([^"]*)"`).exec(rootTagOf(xml)))?.[1];
 const rootFlagOf = (xml: string, name: string): boolean => rootAttrOf(xml, name) === 'true';
 
 /** Replace a root attribute only where the document already carries it. */
@@ -107,11 +107,11 @@ function setRootAttrIfPresent(xml: string, attr: string, value: string): string 
 
 function removeRootAttr(xml: string, attr: string): string {
   const root = rootTagOf(xml);
-  return root ? xml.replace(root, root.replace(new RegExp(`\\s+${attr}="[^"]*"`), '')) : xml;
+  return root ? xml.replace(root, root.replace(new RegExp(String.raw`\s+${attr}="[^"]*"`), '')) : xml;
 }
 
 const escapeXmlAttr = (s: string): string =>
-  s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 
 interface AdsoElementInfo {
   name: string;
@@ -131,13 +131,13 @@ interface AdsoElementInfo {
 const refName = (ref: string): string => ref.trim().replace(/^#\/\/\//, '');
 
 export function adsoElements(xml: string): AdsoElementInfo[] {
-  const attr = (s: string, key: string) => s.match(new RegExp(`\\b${key}="([^"]*)"`))?.[1];
+  const attr = (s: string, key: string) => (new RegExp(String.raw`\b${key}="([^"]*)"`).exec(s))?.[1];
   const out: AdsoElementInfo[] = [];
   for (const m of xml.matchAll(/<element\b([^>]*)>([\s\S]*?)<\/element>/g)) {
     const name = attr(m[1], 'name');
     if (!name) continue;
-    const inline = m[2].match(/<inlineType\b[^>]*/)?.[0] ?? '';
-    const cv = m[2].match(/<consumptionViewProperties\b[^>]*/)?.[0] ?? '';
+    const inline = (/<inlineType\b[^>]*/.exec(m[2]))?.[0] ?? '';
+    const cv = (/<consumptionViewProperties\b[^>]*/.exec(m[2]))?.[0] ?? '';
     const length = attr(inline, 'length');
     const highCard = attr(cv, 'highCardinality');
     out.push({
@@ -150,7 +150,7 @@ export function adsoElements(xml: string): AdsoElementInfo[] {
       dataType: attr(inline, 'name') ?? '',
       length: length !== undefined ? Number(length) : undefined,
       compoundParents: [...m[2].matchAll(/<compoundInfoObjects?>([^<]*)<\/compoundInfoObjects?>/g)].map((c) => refName(c[1])),
-      unitCurrencyElement: m[2].match(/<unitCurrencyElement>([^<]*)<\/unitCurrencyElement>/)?.[1].trim().replace(/^#\/\/\//, ''),
+      unitCurrencyElement: (/<unitCurrencyElement>([^<]*)<\/unitCurrencyElement>/.exec(m[2]))?.[1].trim().replace(/^#\/\/\//, ''),
       highCardinality: highCard === undefined ? undefined : highCard === 'true',
     });
   }
@@ -194,13 +194,13 @@ const PARTITION_RE = /[ \t]*<partitioningCriteria\b[^>]*?(?:\/>|>[\s\S]*?<\/part
 
 /** The field all partitions are defined on, or undefined when the aDSO is not partitioned. */
 const partitionFieldOf = (xml: string): string | undefined => {
-  const first = xml.match(/<partitioningCriteria\b[^>]*\bfield="([^"]*)"/i)?.[1];
+  const first = (/<partitioningCriteria\b[^>]*\bfield="([^"]*)"/i.exec(xml))?.[1];
   return first === undefined ? undefined : refName(first);
 };
 
 /** Remove every partition together with the dynamic partitioning switches. */
 export function clearPartitioning(xml: string): string {
-  let out = xml.replace(PARTITION_RE, '');
+  let out = xml.replaceAll(PARTITION_RE, '');
   out = removeRootAttr(out, 'dynamicPartitions');
   out = removeRootAttr(out, 'dynamicPartitionGranularity');
   return out;
@@ -219,7 +219,7 @@ export function removeFieldReferences(xml: string, name: string): { xml: string;
     ['keyElement', 'key'], ['hashElements', 'hash key'], ['validityElements', 'validity fields'], ['elements', 'index'],
   ];
   for (const [tag, label] of listTags) {
-    const re = new RegExp(`[ \\t]*<${tag}>\\s*#\\/\\/\\/${name}\\s*<\\/${tag}>\\n?`, 'g');
+    const re = new RegExp(String.raw`[ \t]*<${tag}>\s*#\/\/\/${name}\s*<\/${tag}>\n?`, 'g');
     if (re.test(out)) {
       out = out.replace(re, '');
       removed.push(label);
@@ -229,7 +229,7 @@ export function removeFieldReferences(xml: string, name: string): { xml: string;
     out = clearPartitioning(out);
     removed.push('partitioning');
   }
-  const criteria = new RegExp(`[ \\t]*<chaConst\\b[^>]*\\bfield="#\\/\\/\\/${name}"[^>]*?(?:\\/>|>[\\s\\S]*?<\\/chaConst>)\\n?`, 'g');
+  const criteria = new RegExp(String.raw`[ \t]*<chaConst\b[^>]*\bfield="#\/\/\/${name}"[^>]*?(?:\/>|>[\s\S]*?<\/chaConst>)\n?`, 'g');
   if (criteria.test(out)) {
     out = out.replace(criteria, '');
     removed.push('criteria');
@@ -328,7 +328,7 @@ async function adjustSidModes(
     // whatever is sent, so those stay as they are.
     if (subject.attributeOnly || subject.highCardinality) continue;
     if (!needsLoadTimeSids(el, ctx)) continue;
-    const open = new RegExp(`(<element\\b[^>]*\\bname="${el.name}"[^>]*?)\\bsidDeterminationMode="[^"]*"`);
+    const open = new RegExp(String.raw`(<element\b[^>]*\bname="${el.name}"[^>]*?)\bsidDeterminationMode="[^"]*"`);
     if (!open.test(out)) continue;
     out = out.replace(open, '$1sidDeterminationMode="S"');
     adjusted.push({ field: el.name, from: el.sidMode ?? '', to: 'S' });
@@ -536,7 +536,7 @@ function dropWhatTypeCannotCarry(xml: string): DroppedParts {
   }
   if (rootFlagOf(xml, 'cubeDeltaOnly') || !rootFlagOf(xml, 'activateData')) {
     parts.removedKeyFields.push(...keyFieldsOf(xml));
-    parts.xml = parts.xml.replace(/[ \t]*<keyElement>[^<]*<\/keyElement>\n?/g, '');
+    parts.xml = parts.xml.replaceAll(/[ \t]*<keyElement>[^<]*<\/keyElement>\n?/g, '');
   }
   if (isWriteOptimized(parts.xml)) dropForWriteOptimized(parts);
   return parts;
@@ -731,26 +731,26 @@ export async function bwGetAdso(
 }
 
 const summaryAttr = (src: string, name: string): string =>
-  src.match(new RegExp(`\\b${name}="([^"]*)"`)) ?.[1] ?? '';
+  (new RegExp(String.raw`\b${name}="([^"]*)"`).exec(src)) ?.[1] ?? '';
 
 const decodeSummaryText = (raw: string): string =>
   raw
-    .replace(/&quot;/g, '"').replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&apos;/g, "'");
+    .replaceAll('&quot;', '"').replaceAll('&amp;', '&')
+    .replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&apos;', "'");
 
 function summaryGeneralLines(adsoName: string, status: string, xml: string, rootTagStr: string): string[] {
   const name = summaryAttr(rootTagStr, 'name') || adsoName;
-  const rawDesc = xml.match(/<endUserTexts label="([^"]*)"/)?.[1] ?? '';
+  const rawDesc = (/<endUserTexts label="([^"]*)"/.exec(xml))?.[1] ?? '';
   const desc = decodeSummaryText(rawDesc);
-  const infoArea = stripInfoAreaSentinel(xml.match(/<infoArea>([^<]*)<\/infoArea>/)?.[1] ?? '');
-  const pkg = xml.match(/<adtcore:packageRef\b[^>]*\badtcore:name="([^"]*)"/)?.[1] ?? '';
-  const objectVersion = xml.match(/<objectVersion>([^<]*)<\/objectVersion>/)?.[1] ?? '';
+  const infoArea = stripInfoAreaSentinel((/<infoArea>([^<]*)<\/infoArea>/.exec(xml))?.[1] ?? '');
+  const pkg = (/<adtcore:packageRef\b[^>]*\badtcore:name="([^"]*)"/.exec(xml))?.[1] ?? '';
+  const objectVersion = (/<objectVersion>([^<]*)<\/objectVersion>/.exec(xml))?.[1] ?? '';
   const versionMap: Record<string, string> = { M: 'Inactive', A: 'Active' };
   const versionLabel = objectVersion
     ? `${objectVersion} (${versionMap[objectVersion] ?? objectVersion})`
     : '';
 
-  const tlogoStr = xml.match(/<tlogoProperties\b[^>]*/)?.[0] ?? '';
+  const tlogoStr = (/<tlogoProperties\b[^>]*/.exec(xml))?.[0] ?? '';
   const createdAt = summaryAttr(tlogoStr, 'adtcore:createdAt');
   const createdBy = summaryAttr(tlogoStr, 'adtcore:createdBy');
   const changedAt = summaryAttr(tlogoStr, 'adtcore:changedAt');
@@ -827,7 +827,7 @@ function summaryTieringLines(rootTagStr: string, flag: (name: string) => string)
 function summaryPartitionLines(xml: string, rootTagStr: string, boolAttr: (name: string) => boolean): string[] {
   const partitionField = partitionFieldOf(xml);
   if (partitionField === undefined) return [];
-  const attr = (s: string, key: string) => s.match(new RegExp(`\\b${key}="([^"]*)"`))?.[1] ?? '';
+  const attr = (s: string, key: string) => (new RegExp(String.raw`\b${key}="([^"]*)"`).exec(s))?.[1] ?? '';
   const lines = ['', '── Partitioning ──'];
   if (boolAttr('dynamicPartitions')) {
     lines.push(`Dynamic on ${partitionField}, granularity ${summaryAttr(rootTagStr, 'dynamicPartitionGranularity') || '(default)'}`);
@@ -862,7 +862,7 @@ function summaryFieldRow(openAttrs: string, body: string, keyElements: string[],
   const fieldName = summaryAttr(openAttrs, 'name');
   if (!fieldName) return undefined;
 
-  const itStr      = body.match(/<inlineType\b[^>]*/)?.[0] ?? '';
+  const itStr      = (/<inlineType\b[^>]*/.exec(body))?.[0] ?? '';
   const fieldType  = summaryAttr(itStr, 'name');
   const agg        = summaryAttr(openAttrs, 'aggregationBehavior');
   const dimRaw     = summaryAttr(openAttrs, 'dimension');
@@ -870,8 +870,8 @@ function summaryFieldRow(openAttrs: string, body: string, keyElements: string[],
   const lengthDisp = summaryLength(summaryAttr(itStr, 'length'), summaryAttr(itStr, 'precision'), summaryAttr(itStr, 'scale'));
   const isKey      = keySet.has(fieldName);
   const keyOrder   = isKey ? keyElements.indexOf(fieldName) : -1;
-  const rawLabel   = body.match(/<endUserTexts label="([^"]*)"/)?.[1]
-                  ?? body.match(/<descriptions label="([^"]*)"/)?.[1]
+  const rawLabel   = (/<endUserTexts label="([^"]*)"/.exec(body))?.[1]
+                  ?? (/<descriptions label="([^"]*)"/.exec(body))?.[1]
                   ?? '';
   const label = decodeSummaryText(rawLabel);
 
@@ -926,7 +926,7 @@ function summarizeAdso(
   const lines: string[] = [];
 
   // ── Attribute helpers ─────────────────────────────────────────────────────
-  const rootTagStr = xml.match(/<adso:dataStore\b[^>]*/)?.[0] ?? '';
+  const rootTagStr = (/<adso:dataStore\b[^>]*/.exec(xml))?.[0] ?? '';
   const strAttr = (name: string): string => summaryAttr(rootTagStr, name);
   const boolAttr = (name: string, def = false): boolean => {
     const v = strAttr(name);
@@ -957,8 +957,7 @@ function summarizeAdso(
     keySet.add(v);
   }
 
-  lines.push('');
-  lines.push('── Key Fields ──');
+  lines.push('', '── Key Fields ──');
   lines.push(keyElements.length > 0 ? keyElements.join(', ') : '(none)');
 
   // ── Section 5b: Partitioning ──────────────────────────────────────────────
@@ -1035,7 +1034,7 @@ function buildAdsoElement(
   return `  <element xsi:type="adso:AdsoElement" name="${name}" keep="false"
     aggregationBehavior="NONE" infoObjectName="${name}"${convAttr}
     dimension="${dimension}" sidDeterminationMode="${sidMode}">
-    <endUserTexts label="${label.replace(/"/g, '&quot;')}"/>
+    <endUserTexts label="${label.replaceAll('"', '&quot;')}"/>
     <inlineType name="${dataType}" length="${length}" globalElementName="${name}"/>${unitRef}
     <associationType>1</associationType>
   </element>`;
@@ -1050,7 +1049,7 @@ function removeElement(adsoXml: string, iObjName: string): string {
 
   // Remove the full <element ... name="NAME" ...>...</element> block
   const elementRegex = new RegExp(
-    `[ \\t]*<element\\b[^>]*\\bname="${name}"[^>]*>[\\s\\S]*?<\\/element>\\n?`,
+    String.raw`[ \t]*<element\b[^>]*\bname="${name}"[^>]*>[\s\S]*?<\/element>\n?`,
     'g'
   );
   return adsoXml.replace(elementRegex, '');
@@ -1124,7 +1123,7 @@ function dropValidityOutsideKey(xml: string, keyFields: string[]): { xml: string
   for (const m of [...out.matchAll(/<validityElements>([^<]*)<\/validityElements>/g)]) {
     const field = refName(m[1]);
     if (keyFields.includes(field)) continue;
-    out = out.replace(new RegExp(`[ \\t]*<validityElements>\\s*#\\/\\/\\/${field}\\s*<\\/validityElements>\\n?`), '');
+    out = out.replace(new RegExp(String.raw`[ \t]*<validityElements>\s*#\/\/\/${field}\s*<\/validityElements>\n?`), '');
     removed.push(field);
   }
   return { xml: out, removed };
@@ -1191,7 +1190,7 @@ export async function bwUpdateAdsoManageKeys(
   }
 
   // 3. Strip all existing <keyElement> entries (with any leading whitespace + trailing newline)
-  xml = xml.replace(/[ \t]*<keyElement>[^<]*<\/keyElement>\n?/g, '');
+  xml = xml.replaceAll(/[ \t]*<keyElement>[^<]*<\/keyElement>\n?/g, '');
 
   // The partitioning lives on a key field (on any field in a data mart) and goes with it.
   const partitionField = partitionFieldOf(xml);
@@ -1260,7 +1259,7 @@ const DEFAULT_GRANULARITY: Record<string, string> = {
 
 function dynamicGranularities(el: AdsoElementInfo, elementXml: string): string[] {
   if (el.infoObjectName) {
-    const base = elementXml.match(/\bbaseInfoObjectName="([^"]+)"/)?.[1];
+    const base = (/\bbaseInfoObjectName="([^"]+)"/.exec(elementXml))?.[1];
     return DYNAMIC_GRANULARITIES[el.infoObjectName] ?? (base ? DYNAMIC_GRANULARITIES[base] : undefined) ?? [];
   }
   return el.dataType === 'DATS' || el.dataType === 'DATN' ? DYNAMIC_GRANULARITIES['0CALDAY'] : [];
@@ -1286,14 +1285,14 @@ async function convertPartitionBounds(
 ): Promise<Array<{ low: string; high: string }> | undefined> {
   // A classic release offers the service without publishing a media type for it.
   const mediaType = MEDIA_TYPES['valueinputconversion'] ?? 'application/vnd.sap.bw.modeling.val_inp_conv-v1_0_0+xml';
-  const attr = (key: string) => inline.match(new RegExp(`\\b${key}="([^"]*)"`))?.[1];
+  const attr = (key: string) => (new RegExp(String.raw`\b${key}="([^"]*)"`).exec(inline))?.[1];
   const element = el.infoObjectName
     ? `<element name="${el.name}" infoObjectName="${el.infoObjectName}"/>`
     : `<element name="${el.name}" type="${el.dataType}"` +
       (el.conversionRoutine ? ` conversionRoutine="${el.conversionRoutine}"` : '') +
       ['length', 'precision', 'scale'].map((k) => (attr(k) !== undefined ? ` ${k}="${attr(k)}"` : '')).join('') + '/>';
   const decode = (s: string) =>
-    s.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+    s.replaceAll('&quot;', '"').replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&apos;', "'").replaceAll('&amp;', '&');
   let format = 'Bounds are values in internal format (a date as YYYYMMDD)';
   const refuse = (why: string): never => {
     throw new Error(
@@ -1325,12 +1324,12 @@ async function convertPartitionBounds(
   const errorsOf = (response: string): string[] => [...new Set(
     [...response.matchAll(/<message\b[^>]*>/g)]
       .filter((m) => /\bmessageType="Error"/.test(m[0]))
-      .map((m) => decode(m[0].match(/\btext="([^"]*)"/)?.[1] ?? '')),
+      .map((m) => decode((/\btext="([^"]*)"/.exec(m[0]))?.[1] ?? '')),
   )];
   const rangesOf = (response: string, key: 'value' | 'valueInt') =>
     [...response.matchAll(/<range\b[^>]*>([\s\S]*?)<\/range>/g)].map((m) => ({
-      low: decode(m[1].match(new RegExp(`<fromValue\\b[^>]*\\b${key}="([^"]*)"`))?.[1] ?? ''),
-      high: decode(m[1].match(new RegExp(`<toValue\\b[^>]*\\b${key}="([^"]*)"`))?.[1] ?? ''),
+      low: decode((new RegExp(String.raw`<fromValue\b[^>]*\b${key}="([^"]*)"`).exec(m[1]))?.[1] ?? ''),
+      high: decode((new RegExp(String.raw`<toValue\b[^>]*\b${key}="([^"]*)"`).exec(m[1]))?.[1] ?? ''),
     }));
 
   const given = ranges.map((r) => ({ low: String(r.low).trim(), high: String(r.high).trim() }));
@@ -1406,7 +1405,7 @@ async function dynamicGranularity(
   if (!(await readAdsoConfiguration(adsoName))['dynamicPartitioning']) {
     throw new Error('This system does not offer dynamic partitioning for the aDSO; pass ranges instead.');
   }
-  const elementXml = xml.match(new RegExp(`<element\\b[^>]*\\bname="${field}"[^>]*>`))?.[0] ?? '';
+  const elementXml = (new RegExp(String.raw`<element\b[^>]*\bname="${field}"[^>]*>`).exec(xml))?.[0] ?? '';
   const offered = dynamicGranularities(el, elementXml);
   if (offered.length === 0) {
     throw new Error(
@@ -1433,7 +1432,7 @@ async function staticPartitionRanges(
       throw new Error(`Partition ${i + 1} needs both a lower and an upper bound.`);
     }
   });
-  const inline = xml.match(new RegExp(`<element\\b[^>]*\\bname="${field}"[^>]*>[\\s\\S]*?<inlineType\\b[^>]*`))?.[0]
+  const inline = (new RegExp(String.raw`<element\b[^>]*\bname="${field}"[^>]*>[\s\S]*?<inlineType\b[^>]*`).exec(xml))?.[0]
     .match(/<inlineType\b[^>]*$/)?.[0] ?? '';
   return (await convertPartitionBounds(client, el, inline, ranges)) ?? ranges;
 }
@@ -1562,8 +1561,8 @@ interface FieldEdit {
 }
 
 function replaceElementAttr(elem: string, attr: string, value: string): string {
-  if (new RegExp(`\\b${attr}="[^"]*"`).test(elem)) {
-    return elem.replace(new RegExp(`\\b${attr}="[^"]*"`), `${attr}="${value}"`);
+  if (new RegExp(String.raw`\b${attr}="[^"]*"`).test(elem)) {
+    return elem.replace(new RegExp(String.raw`\b${attr}="[^"]*"`), `${attr}="${value}"`);
   }
   // Inject before the first > of the opening tag (may span lines)
   return elem.replace(/(<element\b(?:[^>]|\n)*?)(\s*>)/, `$1 ${attr}="${value}"$2`);
@@ -1640,7 +1639,7 @@ function applyAggregationBehavior(
   let out = replaceElementAttr(elem, 'aggregationBehavior', behavior);
   // An aggregating field has no conversion routine.
   if (aggregates && !field.isInfoObject && /\bconversionRoutine="[^"]+"/.test(out.slice(0, out.indexOf('>')))) {
-    const routine = out.match(/\bconversionRoutine="([^"]*)"/)?.[1];
+    const routine = (/\bconversionRoutine="([^"]*)"/.exec(out))?.[1];
     out = out.replace(/\s+conversionRoutine="[^"]*"/, '');
     notes.push(`Conversion routine ${routine} removed: an aggregating field has none.`);
   }
@@ -1718,7 +1717,7 @@ export async function bwUpdateAdsoFieldProperties(
 
   // 2. Find the element block — opening tag may span multiple lines, hence [^>]* matches \n
   const elementRegex = new RegExp(
-    `[ \\t]*<element\\b[^>]*\\bname="${nameUpper}"[^>]*>[\\s\\S]*?<\\/element>\\n?`
+    String.raw`[ \t]*<element\b[^>]*\bname="${nameUpper}"[^>]*>[\s\S]*?<\/element>\n?`
   );
   const match = elementRegex.exec(fullXml);
   if (!match) {
@@ -2061,8 +2060,7 @@ export async function bwCreateAdso(
 
   // Read the type back: the server decides which of the sent flags it keeps.
   const createdRoot =
-    (await freshRead(`/sap/bw/modeling/adso/${bwSeg(adsoName)}/m`, adsoAccept())).body
-      .match(/<adso:dataStore\b[^>]*>/)?.[0] ?? '';
+    (/<adso:dataStore\b[^>]*>/.exec((await freshRead(`/sap/bw/modeling/adso/${bwSeg(adsoName)}/m`, adsoAccept())).body))?.[0] ?? '';
   const candidates = adsoTypeCandidates(createdRoot);
   const requestedType = action === 'empty' ? (typePresets[adsoType] ? adsoType : 'standard') : undefined;
   const typeMismatch = requestedType !== undefined && !candidates.includes(requestedType);
@@ -2300,7 +2298,7 @@ interface InfoObjectAdd extends AdsoFieldUpdate {
  * not — it refuses the save of a compounded characteristic without its parents.
  */
 async function addInfoObjectField(add: InfoObjectAdd, name: string, neededBy?: { field: string; as: string }): Promise<void> {
-  if (new RegExp(`<element\\b[^>]*\\bname="${name}"`).test(add.xml)) {
+  if (new RegExp(String.raw`<element\b[^>]*\bname="${name}"`).test(add.xml)) {
     if (!neededBy) add.skipped.push(name);
     return;
   }
@@ -2471,8 +2469,8 @@ async function initializationRefusal(adsoName: string, adsoUpper: string, args: 
  */
 function hashKeyRefusal(xml: string, adsoUpper: string, args: AdsoStructureArgs): string | undefined {
   if (!args.hash_fields?.length) return undefined;
-  const root = xml.match(/<adso:dataStore\b[^>]*>/)?.[0] ?? '';
-  const flag = (name: string) => new RegExp(`\\s${name}="true"`).test(root);
+  const root = (/<adso:dataStore\b[^>]*>/.exec(xml))?.[0] ?? '';
+  const flag = (name: string) => new RegExp(String.raw`\s${name}="true"`).test(root);
   if (flag('cubeDeltaOnly') || !(flag('activateData') || flag('directUpdate'))) return undefined;
   return JSON.stringify({
     success: false,

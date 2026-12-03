@@ -68,7 +68,7 @@ export function redirectAllowlistFromEnv(env: NodeJS.ProcessEnv): string[] {
       );
     }
     try {
-      validateRedirectUri(uri.replace(/\*+/g, 'x'), [uri]);
+      validateRedirectUri(uri.replaceAll(/\*+/g, 'x'), [uri]);
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       throw new Error(`BW_OAUTH_REDIRECT_URIS: '${uri}' is not usable as a redirect URI. ${reason}`);

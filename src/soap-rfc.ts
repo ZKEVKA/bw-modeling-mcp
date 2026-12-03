@@ -17,17 +17,17 @@ export const SOAP_RFC_PATH = '/sap/bc/soap/rfc';
 const NS = 'urn:sap-com:document:sap:rfc:functions';
 
 function escapeXml(value: string): string {
-  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 }
 
 function unescapeXml(value: string): string {
   return value
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_, d) => String.fromCharCode(Number(d)))
-    .replace(/&amp;/g, '&');
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&apos;', "'")
+    .replaceAll(/&#(\d+);/g, (_, d) => String.fromCharCode(Number(d)))
+    .replaceAll('&amp;', '&');
 }
 
 /** A scalar, a structure (its fields by name) or a table (its rows, each sent as an item). */
@@ -58,8 +58,8 @@ export function rfcEnvelope(fm: string, params: Record<string, RfcValue>): strin
 /** A classic RFC exception arrives as a SOAP fault whose detail names the exception. */
 export function soapFault(xml: string): string | undefined {
   if (!/<(?:[\w-]+:)?Fault>/.test(xml)) return undefined;
-  const fault = xml.match(/<faultstring[^>]*>([\s\S]*?)<\/faultstring>/)?.[1]?.trim();
-  const exception = xml.match(/<(?:[\w-]+:)?detail>\s*<(?:[\w-]+:)?([A-Za-z_][\w.]*)/)?.[1];
+  const fault = (/<faultstring[^>]*>([\s\S]*?)<\/faultstring>/.exec(xml))?.[1]?.trim();
+  const exception = (/<(?:[\w-]+:)?detail>\s*<(?:[\w-]+:)?([A-Za-z_][\w.]*)/.exec(xml))?.[1];
   return [exception, fault].filter(Boolean).join(': ') || 'SOAP fault without a message';
 }
 
@@ -74,7 +74,7 @@ export async function callRfc(client: BwClient, fm: string, params: Record<strin
     const message = String((err as Error).message);
     if (/HTTP (401|403|404)/.test(message)) {
       throw new Error(
-        `The SOAP RFC service ${SOAP_RFC_PATH} is not reachable for this user (${message.match(/HTTP \d+/)![0]}). ` +
+        `The SOAP RFC service ${SOAP_RFC_PATH} is not reachable for this user (${/HTTP \d+/.exec(message)![0]}). ` +
           `Activate the ICF service default_host${SOAP_RFC_PATH} (transaction SICF); the user needs S_RFC for ${fm}. ` +
           `Behind the SAP Cloud Connector, ${SOAP_RFC_PATH} must also be exposed as a resource.`,
       );
@@ -94,7 +94,7 @@ export async function callRfc(client: BwClient, fm: string, params: Record<strin
 
 /** The text of one element in the response, or '' when it is empty or absent. */
 export function rfcField(xml: string, name: string): string {
-  const m = xml.match(new RegExp(`<${name}>([\\s\\S]*?)</${name}>`));
+  const m = new RegExp(String.raw`<${name}>([\s\S]*?)</${name}>`).exec(xml);
   return m ? m[1].trim() : '';
 }
 
@@ -104,7 +104,7 @@ export function rfcField(xml: string, name: string): string {
  * name padded to 30 characters followed by a node number.
  */
 export function rfcRows(xml: string, name: string): Array<Record<string, string>> {
-  const section = xml.match(new RegExp(`<${name}>([\\s\\S]*?)</${name}>`))?.[1] ?? '';
+  const section = (new RegExp(String.raw`<${name}>([\s\S]*?)</${name}>`).exec(xml))?.[1] ?? '';
   return [...section.matchAll(/<item>([\s\S]*?)<\/item>/g)].map((m) => rfcStruct(m[1]));
 }
 

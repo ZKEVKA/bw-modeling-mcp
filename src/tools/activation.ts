@@ -23,7 +23,7 @@ export function parseDtpsDeactivated(xml: string): string[] {
   const messages = parseActivationMessages(xml);
   for (const msg of messages) {
     // Match DTP name pattern in German or English activation messages
-    const dtpMatch = msg.match(/\b(DTP_[A-Z0-9]+)\b/i);
+    const dtpMatch = /\b(DTP_[A-Z0-9]+)\b/i.exec(msg);
     if (dtpMatch && (msg.toLowerCase().includes('deaktiv') || msg.toLowerCase().includes('deactiv'))) {
       dtps.push(dtpMatch[1].toUpperCase());
     }
@@ -36,11 +36,11 @@ const CHECKABLE_TYPES = ['adso', 'trfn', 'dtpa', 'iobj', 'trcs', 'rsds', 'hcpr',
 /** The entries of a check or activation feed with their message type. */
 export function parseCheckMessages(xml: string): Array<{ type: string; text: string }> {
   const decode = (s: string) =>
-    s.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+    s.replaceAll('&quot;', '"').replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&apos;', "'").replaceAll('&amp;', '&');
   return [...xml.matchAll(/<atom:entry>([\s\S]*?)<\/atom:entry>/g)]
     .map((m) => ({
-      type: m[1].match(/messageType=["']([^"']*)["']/)?.[1] ?? 'Information',
-      text: decode(m[1].match(/<atom:title>([^<]*)<\/atom:title>/)?.[1] ?? ''),
+      type: (/messageType=["']([^"']*)["']/.exec(m[1]))?.[1] ?? 'Information',
+      text: decode((/<atom:title>([^<]*)<\/atom:title>/.exec(m[1]))?.[1] ?? ''),
     }))
     .filter((entry) => entry.text !== '');
 }

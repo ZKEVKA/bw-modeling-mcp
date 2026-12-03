@@ -14,12 +14,12 @@ interface SearchEntry {
 
 function decodeEntities(value: string): string {
   return value
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_, d) => String.fromCharCode(Number(d)))
-    .replace(/&amp;/g, '&');
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&apos;', "'")
+    .replaceAll(/&#(\d+);/g, (_, d) => String.fromCharCode(Number(d)))
+    .replaceAll('&amp;', '&');
 }
 
 /**
@@ -32,12 +32,12 @@ export function parseAtomEntries(xml: string): SearchEntry[] {
 
   while ((match = entryRegex.exec(xml)) !== null) {
     const body = match[1];
-    const nameMatch = body.match(/objectName="([^"]+)"/);
-    const typeMatch = body.match(/objectType="([^"]+)"/);
-    const statusMatch = body.match(/objectStatus="([^"]+)"/);
-    const versionMatch = body.match(/objectVersion="([^"]+)"/);
-    const titleMatch = body.match(/<atom:title>([^<]+)<\/atom:title>/);
-    const hrefMatch = body.match(/href="([^"]+)"/);
+    const nameMatch = /objectName="([^"]+)"/.exec(body);
+    const typeMatch = /objectType="([^"]+)"/.exec(body);
+    const statusMatch = /objectStatus="([^"]+)"/.exec(body);
+    const versionMatch = /objectVersion="([^"]+)"/.exec(body);
+    const titleMatch = /<atom:title>([^<]+)<\/atom:title>/.exec(body);
+    const hrefMatch = /href="([^"]+)"/.exec(body);
 
     if (nameMatch && typeMatch) {
       entries.push({
@@ -207,11 +207,11 @@ function parseFlowEnd(raw: string, typed: boolean): FlowEnd | undefined {
   const text = raw.trim();
   if (!text) return undefined;
   if (typed) {
-    const m = text.match(/^([A-Z]{4})(TEXT|ATTR|HIER)?\s+(\S+)(?:\s+(\S+))?$/);
+    const m = /^([A-Z]{4})(TEXT|ATTR|HIER)?\s+(\S+)(?:\s+(\S+))?$/.exec(text);
     if (!m) return undefined;
     return { type: m[1], ...(m[2] ? { subtype: m[2] } : {}), name: m[3], sourceSystem: m[4] };
   }
-  const m = text.match(/^(\S+)(?:\s*\/\s*(\S+))?$/);
+  const m = /^(\S+)(?:\s*\/\s*(\S+))?$/.exec(text);
   if (!m) return undefined;
   return { name: m[1], sourceSystem: m[2] };
 }

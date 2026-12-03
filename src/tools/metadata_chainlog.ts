@@ -178,8 +178,7 @@ export async function readChainRuns(client: BwClient, chainName: string): Promis
 
   const out: string[] = [];
   out.push(`Process Chain Runs: ${chain}`);
-  out.push('Source: metadata tables (read-only — the route for a system that does not register');
-  out.push('        the RV_C_PCM* monitoring services; the chain definition is object_type="RSPC")');
+  out.push('Source: metadata tables (read-only — the route for a system that does not register', '        the RV_C_PCM* monitoring services; the chain definition is object_type="RSPC")');
 
   const [text] = await queryTable(
     client,
@@ -215,20 +214,14 @@ export async function readChainRuns(client: BwClient, chainName: string): Promis
   if (runs.length === HISTORY_LIMIT) {
     out.push(`  (capped at ${HISTORY_LIMIT} — older runs exist)`);
   }
-  out.push('');
-  out.push('Duration is only computed for the run whose steps were read; the log header records');
-  out.push('the start, and the end is the end of the last step.');
-
-  out.push('');
+  out.push('', 'Duration is only computed for the run whose steps were read; the log header records', 'the start, and the end is the end of the last step.', '');
   out.push(`── Steps of the newest run (${newest.logId}) ──`);
   out.push(...formatSteps(steps, texts));
   if (steps.some((s) => isRed(s.ACTUAL_STATE || s.STATE))) {
-    out.push('');
-    out.push('── Red load requests of the newest run ──');
+    out.push('', '── Red load requests of the newest run ──');
     out.push(...(await chainRunLoadErrors(client, newest.logId)));
   }
-  out.push('');
-  out.push('For an older run, pass its log id as object_name instead of the chain name.');
+  out.push('', 'For an older run, pass its log id as object_name instead of the chain name.');
 
   return out.join('\n');
 }
@@ -244,8 +237,7 @@ export async function readChainRunDetail(client: BwClient, logId: string, header
 
   const out: string[] = [];
   out.push(`Process Chain Run: ${header.CHAIN_ID}`);
-  out.push('Source: metadata tables (read-only — the route for a system that does not register');
-  out.push('        the RV_C_PCM* monitoring services)');
+  out.push('Source: metadata tables (read-only — the route for a system that does not register', '        the RV_C_PCM* monitoring services)');
   out.push(`Log ID:      ${logId}`);
   out.push(`Status:      ${stateText(status)}`);
   out.push(`Started:     ${formatStamp(start)}`);
@@ -264,10 +256,7 @@ export async function readChainRunDetail(client: BwClient, logId: string, header
   if (failed.length > 0) {
     out.push('');
     out.push(`${failed.length} step(s) did not end green: ${failed.map((s) => s.TYPE).join(', ')}.`);
-    out.push('The message log of a step is an application log (BAL) and is not readable through');
-    out.push('table access — open it in RSPC. Load requests of the run that ended red:');
-    out.push('');
-    out.push('── Red load requests of this run ──');
+    out.push('The message log of a step is an application log (BAL) and is not readable through', 'table access — open it in RSPC. Load requests of the run that ended red:', '', '── Red load requests of this run ──');
     out.push(...(await chainRunLoadErrors(client, logId)));
   }
 
@@ -286,7 +275,7 @@ const PATTERN_CHAIN_LIMIT = 30;
  * is exactly the kind of answer that looks complete and is not.
  */
 export async function readChainLastStatus(client: BwClient, pattern: string): Promise<string> {
-  const like = sqlLiteral(pattern.trim().toUpperCase().replace(/\*/g, '%'));
+  const like = sqlLiteral(pattern.trim().toUpperCase().replaceAll('*', '%'));
   const chains = await queryTable(
     client,
     `SELECT chain_id FROM rspcchainattr WHERE chain_id LIKE '${like}' AND objvers = 'A' ` +
@@ -296,8 +285,7 @@ export async function readChainLastStatus(client: BwClient, pattern: string): Pr
 
   const out: string[] = [];
   out.push(`Process Chain Last Status: ${pattern.trim().toUpperCase()}`);
-  out.push('Source: metadata tables (read-only — the route for a system that does not register');
-  out.push('        the RV_C_PCM* monitoring services)');
+  out.push('Source: metadata tables (read-only — the route for a system that does not register', '        the RV_C_PCM* monitoring services)');
 
   if (chains.length === 0) {
     out.push('');
@@ -326,11 +314,9 @@ export async function readChainLastStatus(client: BwClient, pattern: string): Pr
   }
 
   if (capped) {
-    out.push('');
-    out.push(`More than ${PATTERN_CHAIN_LIMIT} chains match — narrow the pattern to see the rest.`);
+    out.push('', `More than ${PATTERN_CHAIN_LIMIT} chains match — narrow the pattern to see the rest.`);
   }
-  out.push('');
-  out.push('A "!" marks a run that ended red. For its steps, pass the chain name as object_name.');
+  out.push('', 'A "!" marks a run that ended red. For its steps, pass the chain name as object_name.');
 
   return out.join('\n');
 }

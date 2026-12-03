@@ -65,10 +65,10 @@ export interface CreateRkfArgs {
 /** Escape a string for use in an XML attribute value or text node. */
 function escapeXml(s: string): string {
   return s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
 }
 
 /** Case-insensitive header lookup (axios lowercases response header names). */
@@ -93,8 +93,8 @@ function parseCheckResult(body: string, what: string): string[] {
   let entryMatch: RegExpExecArray | null;
   while ((entryMatch = entryRegex.exec(body)) !== null) {
     const entry = entryMatch[1];
-    const messageType = entry.match(/messageType="([^"]*)"/)?.[1] ?? '';
-    const title = entry.match(/<atom:title>([\s\S]*?)<\/atom:title>/)?.[1]?.trim() ?? '';
+    const messageType = (/messageType="([^"]*)"/.exec(entry))?.[1] ?? '';
+    const title = (/<atom:title>([\s\S]*?)<\/atom:title>/.exec(entry))?.[1]?.trim() ?? '';
     if (messageType === 'Error') {
       errorTitles.push(title || '(no title)');
     } else if (title) {
@@ -205,7 +205,7 @@ export async function bwCreateRkf(client: BwClient, args: CreateRkfArgs): Promis
     'x-csrf-token': await clientA.getCsrfToken(),
     ...lockSessionHeader(),
   });
-  const lockHandleA = lockA.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1];
+  const lockHandleA = (/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(lockA.body))?.[1];
   if (!lockHandleA) {
     throw new Error(`No <LOCK_HANDLE> in CREA lock response:\n${lockA.body}`);
   }
@@ -228,7 +228,7 @@ export async function bwCreateRkf(client: BwClient, args: CreateRkfArgs): Promis
     'x-csrf-token': await clientB.getCsrfToken(),
     ...lockSessionHeader(),
   });
-  const lockHandleB = lockB.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1];
+  const lockHandleB = (/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(lockB.body))?.[1];
   if (!lockHandleB) {
     throw new Error(`No <LOCK_HANDLE> in edit lock response:\n${lockB.body}`);
   }
@@ -396,7 +396,7 @@ async function createRkfSkeleton(clientA: BwClient, r: RkfSkeletonRequest): Prom
         ...lockSessionHeader(),
       }
     );
-    const transportRc = transportResult.body.match(/<RESULT>([^<]*)<\/RESULT>/)?.[1];
+    const transportRc = (/<RESULT>([^<]*)<\/RESULT>/.exec(transportResult.body))?.[1];
     if (transportRc === 'E') {
       throw new Error(`transportchecks failed for package '${pkg}':\n${transportResult.body}`);
     }

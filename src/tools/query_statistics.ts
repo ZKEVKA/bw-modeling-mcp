@@ -15,11 +15,11 @@ export const MAX_STATEMENT = 255;
 
 /** STARTTIME is a UTC timestamp of the form YYYYMMDDhhmmss.fffffff. */
 export function statStamp(date: Date): string {
-  return date.toISOString().replace(/[-:T]/g, '').slice(0, 14);
+  return date.toISOString().replaceAll(/[-:T]/g, '').slice(0, 14);
 }
 
 export function stampToIso(stamp: string): string {
-  const s = stamp.replace(/\D/g, '').padEnd(14, '0');
+  const s = stamp.replaceAll(/\D/g, '').padEnd(14, '0');
   return `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)} ${s.slice(8, 10)}:${s.slice(10, 12)}:${s.slice(12, 14)} UTC`;
 }
 
@@ -357,7 +357,7 @@ export async function bwQueryStatistics(client: BwClient, args: QueryStatisticsA
   if (!!args.query_name === !!args.provider) throw new Error('Pass exactly one of query_name, provider or step_uid.');
   const objNames = statObjectNames((args.query_name ?? args.provider)!, !!args.provider);
   const to = args.to ? parseTime(args.to, 'to') : new Date();
-  const from = args.from ? parseTime(args.from, 'from') : new Date(to.getTime() - (args.hours ?? 24) * 3600_000);
+  const from = args.from ? parseTime(args.from, 'from') : new Date(to.getTime() - (args.hours ?? 24) * 3_600_000);
   if (from >= to) throw new Error('from must lie before to.');
   const window = `${stampToIso(statStamp(from))} to ${stampToIso(statStamp(to))}`;
   const slowestN = Math.max(0, Math.min(args.slowest ?? 3, 10));

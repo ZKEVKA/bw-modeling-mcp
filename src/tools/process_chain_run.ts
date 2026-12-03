@@ -169,7 +169,7 @@ export function selectStepToRestart(steps: ChainStep[], processId?: string): Cha
 }
 
 function odataLiteral(v: string): string {
-  return `'${encodeURIComponent(v.replace(/'/g, "''"))}'`;
+  return `'${encodeURIComponent(v.replaceAll('\'', "''"))}'`;
 }
 
 export function buildRestartUrl(chainId: string, logId: string, step: ChainStep): string {

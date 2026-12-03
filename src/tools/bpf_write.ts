@@ -905,7 +905,7 @@ export async function bwUpdateBpfAction(client: BpfClient, args: UpdateActionArg
   if (targetGiven(args)) {
     if (!type) throw new Error(`Action "${was}" is of type ${text(action.TASK_NAME)}, whose properties this tool cannot build; only its name and description can be changed.`);
     const resolved = await resolveProperties(client, args.environment, ctx, type, args, action);
-    next.BODY = { ...(next.BODY ?? {}), T_PROPERTY: resolved.properties };
+    next.BODY = { ...next.BODY, T_PROPERTY: resolved.properties };
     notes.push(...resolved.notes);
   } else if (args.new_name === undefined && args.description === undefined) {
     throw new Error('Nothing to change: pass new_name, description, or the parameters of the action type.');

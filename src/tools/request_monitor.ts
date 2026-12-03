@@ -142,8 +142,7 @@ export async function bwListRequests(
   lines.push('');
 
   if (requests.length === 0) {
-    lines.push('(no requests found — requests appear asynchronously after a DTP start;');
-    lines.push(' retry after a few seconds and verify the target is the final target of the DTP)');
+    lines.push('(no requests found — requests appear asynchronously after a DTP start;', ' retry after a few seconds and verify the target is the final target of the DTP)');
     return lines.join('\n');
   }
 
@@ -391,8 +390,7 @@ function headerSection(
 // Section 2 — DTP information
 function dtpSection(dtpInfoRes: Settled): string[] {
   const lines: string[] = [];
-  lines.push('');
-  lines.push('── DTP Information ──');
+  lines.push('', '── DTP Information ──');
   if (dtpInfoRes.status === 'fulfilled') {
     const dtpInfo = JSON.parse(dtpInfoRes.value.body) as DtpInformation;
     lines.push(`  DTP:          ${dtpInfo.dataTransferProcess ?? ''}`);
@@ -493,8 +491,7 @@ async function chainLogSection(client: BwClient, chainLog: ChainLog): Promise<st
     lines.push(`Data package messages, from process chain run ${chainLog.logId}:`);
     lines.push(...(await formatNodeLogs(client, chainLog.logs, false)).slice(1));
   } else {
-    lines.push('');
-    lines.push('── Data Package Messages ──');
+    lines.push('', '── Data Package Messages ──');
     lines.push(
       `  (not available: ${chainLog.note}. The request log above does not include the ` +
       `messages of the data packages; BW returns them only through the step log of the ` +

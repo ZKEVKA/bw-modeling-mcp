@@ -69,7 +69,7 @@ function truthy(value: unknown): boolean {
 }
 
 function excerpt(value: string, max = 300): string {
-  const flat = value.replace(/\s+/g, ' ').trim();
+  const flat = value.replaceAll(/\s+/g, ' ').trim();
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 }
 
@@ -548,7 +548,7 @@ export function renumberActions(actions: Json[]): Json[] {
 
 function replaceContextItems(resource: Json, items: Json[]): void {
   const body = level(resource.body, 'body');
-  body.value.context = { ...(body.value.context ?? {}), itemList: items };
+  body.value.context = { ...body.value.context, itemList: items };
   resource.body = unlevel(body);
 }
 

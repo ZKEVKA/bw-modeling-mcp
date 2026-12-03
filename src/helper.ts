@@ -214,12 +214,12 @@ export async function fetchDtpFilter(client: BwClient, dtpName: string): Promise
     let parsed: DtpFilter;
     try {
       parsed = await run();
-    } catch (first) {
+    } catch (error) {
       // The first call on this session lands right behind the table reads that got us here,
       // and on a classic release that timing is enough for it to be refused once — the same
       // cold-session effect the DataPreview reads retry for. The request is a plain read, so
       // a second attempt is safe; a genuine 404 is re-thrown to the handler below.
-      if (/HTTP 404/.test(String((first as Error).message))) throw first;
+      if (/HTTP 404/.test(String((error as Error).message))) throw error;
       parsed = await run();
     }
     return parsed.found ? { kind: 'ok', filter: parsed } : { kind: 'absent' };

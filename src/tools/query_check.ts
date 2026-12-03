@@ -77,11 +77,11 @@ function attributes(tag: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const m of tag.matchAll(/([\w:.-]+)="([^"]*)"/g)) {
     out[m[1].replace(/^.*:/, '')] = m[2]
-      .replace(/&lt;/g, '<')
-      .replace(/&gt;/g, '>')
-      .replace(/&quot;/g, '"')
-      .replace(/&apos;/g, "'")
-      .replace(/&amp;/g, '&');
+      .replaceAll('&lt;', '<')
+      .replaceAll('&gt;', '>')
+      .replaceAll('&quot;', '"')
+      .replaceAll('&apos;', "'")
+      .replaceAll('&amp;', '&');
   }
   return out;
 }
@@ -101,16 +101,16 @@ function component(a: Record<string, string>): CheckedComponent {
 
 /** Parse the answer of the check service. Throws when it is not a check result. */
 export function parseCheckResult(xml: string): CheckResult {
-  const root = xml.match(/<(?:\w+:)?component\b[^>]*>/)?.[0];
+  const root = (/<(?:\w+:)?component\b[^>]*>/.exec(xml))?.[0];
   if (!root) throw new Error(`The check service answered without a component: ${xml.slice(0, 300)}`);
   const rootAttributes = attributes(root);
-  const context = attributes(xml.match(/<(?:\w+:)?context\b[^>]*>/)?.[0] ?? '');
+  const context = attributes((/<(?:\w+:)?context\b[^>]*>/.exec(xml))?.[0] ?? '');
 
-  const messagesBlock = xml.match(/<(?:\w+:)?messages\b[^>]*>([\s\S]*?)<\/(?:\w+:)?messages>/)?.[1] ?? '';
+  const messagesBlock = (/<(?:\w+:)?messages\b[^>]*>([\s\S]*?)<\/(?:\w+:)?messages>/.exec(xml))?.[1] ?? '';
   const messages: string[] = [];
   for (const m of messagesBlock.matchAll(/<(?:\w+:)?\w+\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:\w+:)?\w+>)/g)) {
     const a = attributes(m[1]);
-    const body = (m[2] ?? '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const body = (m[2] ?? '').replaceAll(/<[^>]+>/g, ' ').replaceAll(/\s+/g, ' ').trim();
     const textOf = a.text ?? a.message ?? a.msgtext ?? body;
     const kind = a.type ?? a.msgty ?? a.severity ?? '';
     const key = [a.msgid ?? a.id, a.msgno ?? a.number].filter(Boolean).join(' ');
@@ -146,7 +146,7 @@ export function parseCheckResult(xml: string): CheckResult {
 const typeLabel = (c: CheckedComponent): string => COMPONENT_TYPES[c.type] ?? (c.type || 'component');
 
 function changedAt(value: string): string {
-  const m = value.match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/);
+  const m = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/.exec(value);
   return m ? `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}:${m[6]}` : value;
 }
 
@@ -233,7 +233,7 @@ export async function bwCheckQueryComponent(client: BwClient, args: CheckQueryCo
     response = await client.rawGet(`/sap/bw/modeling/comp/checkrepair/${bwSeg(name.toLowerCase())}${version}`, { Accept: CHECK_ACCEPT });
   } catch (error) {
     const raw = error instanceof Error ? error.message : String(error);
-    const said = raw.match(/<message\b[^>]*>([^<]+)<\/message>/)?.[1];
+    const said = (/<message\b[^>]*>([^<]+)<\/message>/.exec(raw))?.[1];
     if (!said) throw error;
     throw new Error(`The check of ${name.toUpperCase()} was refused: ${said}. The name must be that of a query, structure, filter, key figure or variable.`);
   }

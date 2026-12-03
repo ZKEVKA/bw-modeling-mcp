@@ -29,11 +29,11 @@ const DOCUMENT_TEXT_LIMIT = 300;
 
 function exceptionText(document: string): string {
   const element = (tag: string) =>
-    document.match(new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)</${tag}>`))?.[1]?.trim();
+    (new RegExp(String.raw`<${tag}\b[^>]*>([\s\S]*?)</${tag}>`).exec(document))?.[1]?.trim();
   const property = (key: string) =>
-    document.match(new RegExp(`<entry\\s+key="${key}"\\s*>([^<]*)</entry>`))?.[1]?.trim();
+    (new RegExp(String.raw`<entry\s+key="${key}"\s*>([^<]*)</entry>`).exec(document))?.[1]?.trim();
   const text = decodeXmlEntities(element('localizedMessage') || element('message') || '');
-  const type = document.match(/<type\s+id="([^"]*)"/)?.[1];
+  const type = (/<type\s+id="([^"]*)"/.exec(document))?.[1];
   const messageId = [property('T100KEY-ID'), property('T100KEY-NO')].filter(Boolean).join(' ');
   const origin = [type, messageId].filter(Boolean).join(', ');
   if (!text) return origin || 'The backend reported an error without a message text.';
@@ -41,7 +41,7 @@ function exceptionText(document: string): string {
 }
 
 function documentText(document: string): string {
-  const text = decodeXmlEntities(document.replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
+  const text = decodeXmlEntities(document.replaceAll(/<[^>]*>/g, ' ')).replaceAll(/\s+/g, ' ').trim();
   if (!text) return '(a response document without text)';
   return text.length > DOCUMENT_TEXT_LIMIT ? `${text.slice(0, DOCUMENT_TEXT_LIMIT)}…` : text;
 }
@@ -60,6 +60,6 @@ function documentText(document: string): string {
  */
 export function trimBackendDocuments(message: string): string {
   return message
-    .replace(EXCEPTION_DOCUMENT, (document) => exceptionText(document))
-    .replace(OTHER_DOCUMENT, (document, lead: string) => `${lead}${documentText(document.slice(lead.length))}`);
+    .replaceAll(EXCEPTION_DOCUMENT, (document) => exceptionText(document))
+    .replaceAll(OTHER_DOCUMENT, (document, lead: string) => `${lead}${documentText(document.slice(lead.length))}`);
 }

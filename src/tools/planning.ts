@@ -13,7 +13,7 @@ import { RELATION_TYPES, readDataSlices, readPlanningProperties } from './metada
 import { parseQueryDocument, renderVariablesAndFilter } from './query.js';
 
 function attr(tag: string, attrName: string): string {
-  const m = tag.match(new RegExp(`\\b${attrName}="([^"]*)"`));
+  const m = new RegExp(String.raw`\b${attrName}="([^"]*)"`).exec(tag);
   return m ? m[1] : '';
 }
 
@@ -82,7 +82,7 @@ function aggLevelViewNodeBody(xml: string): string {
     );
   }
 
-  const viewNodeBodyMatch = xml.match(/<viewNode\b[^>]*>([\s\S]*?)<\/viewNode>/);
+  const viewNodeBodyMatch = /<viewNode\b[^>]*>([\s\S]*?)<\/viewNode>/.exec(xml);
   if (!viewNodeBodyMatch) {
     throw new Error('Could not extract <viewNode> body.');
   }
@@ -96,7 +96,7 @@ function aggLevelDimensionLabels(xml: string): Map<string, string> {
   let dm: RegExpExecArray | null;
   while ((dm = dimRegex.exec(xml)) !== null) {
     const dimName = dm[1];
-    const dimLabel = dm[2].match(/<descriptions\b[^>]*\blabel="([^"]*)"/)?.[1] ?? dimName;
+    const dimLabel = (/<descriptions\b[^>]*\blabel="([^"]*)"/.exec(dm[2]))?.[1] ?? dimName;
     dimensionMap.set(dimName, dimLabel);
   }
   return dimensionMap;
@@ -104,7 +104,7 @@ function aggLevelDimensionLabels(xml: string): Map<string, string> {
 
 /** The type attributes of an element's `<inlineType>`. */
 function aggLevelInlineType(elBody: string): { typeName: string; length?: string; precision?: string; scale?: string } {
-  const inlineMatch = elBody.match(/<inlineType\b([^>]*)\/?>/);
+  const inlineMatch = /<inlineType\b([^>]*)\/?>/.exec(elBody);
   const inlineAttrs = inlineMatch?.[1] ?? '';
   return {
     typeName: attr(inlineAttrs, 'name'),
@@ -126,7 +126,7 @@ function aggLevelCompounding(elBody: string): string[] {
 }
 
 function aggLevelUnitCurrency(elBody: string): string | undefined {
-  const unitCurrencyRaw = elBody.match(/<unitCurrencyElement>([^<]+)<\/unitCurrencyElement>/)?.[1] ?? '';
+  const unitCurrencyRaw = (/<unitCurrencyElement>([^<]+)<\/unitCurrencyElement>/.exec(elBody))?.[1] ?? '';
   if (!unitCurrencyRaw) return undefined;
   return afterLastSlash(unitCurrencyRaw) || undefined;
 }
@@ -146,10 +146,10 @@ interface AggLevelElementCommon {
 function aggLevelElementCommon(elAttrs: string, elBody: string, dimensionMap: Map<string, string>): AggLevelElementCommon {
   // dimension="#///<DIM>§" → extract DIM
   const dimensionRaw = attr(elAttrs, 'dimension');
-  const dimMatch = dimensionRaw.match(/#\/\/\/([^§]+)§/);
+  const dimMatch = /#\/\/\/([^§]+)§/.exec(dimensionRaw);
   const dimensionName = dimMatch ? dimMatch[1] : '';
 
-  const labelMatch = elBody.match(/<endUserTexts\b[^>]*\blabel="([^"]*)"/);
+  const labelMatch = /<endUserTexts\b[^>]*\blabel="([^"]*)"/.exec(elBody);
   return {
     elName: attr(elAttrs, 'name'),
     infoObjectName: attr(elAttrs, 'infoObjectName'),
@@ -177,16 +177,16 @@ function aggLevelKeyfigure(c: AggLevelElementCommon, elBody: string): AggLevelKe
     dimensionName: c.dimensionName,
     dimensionLabel: c.dimensionLabel,
     aggregationBehavior: c.aggregationBehavior,
-    semantics: elBody.match(/<semantics>([^<]+)<\/semantics>/)?.[1] ?? '',
+    semantics: (/<semantics>([^<]+)<\/semantics>/.exec(elBody))?.[1] ?? '',
     unitCurrencyElement: aggLevelUnitCurrency(elBody),
-    fixedUnit: elBody.match(/<fixedUnit\b[^>]*\bintValue="([^"]*)"/)?.[1] ?? undefined,
-    fixedCurrency: elBody.match(/<fixedCurrency>([^<]+)<\/fixedCurrency>/)?.[1] ?? undefined,
+    fixedUnit: (/<fixedUnit\b[^>]*\bintValue="([^"]*)"/.exec(elBody))?.[1] ?? undefined,
+    fixedCurrency: (/<fixedCurrency>([^<]+)<\/fixedCurrency>/.exec(elBody))?.[1] ?? undefined,
   };
 }
 
 function aggLevelCharacteristic(c: AggLevelElementCommon, elBody: string): AggLevelCharacteristic {
   const { typeName, length, precision, scale } = aggLevelInlineType(elBody);
-  const cvpMatch = elBody.match(/<consumptionViewProperties\b([^>]*)/);
+  const cvpMatch = /<consumptionViewProperties\b([^>]*)/.exec(elBody);
   const objectType = cvpMatch ? (attr(cvpMatch[1], 'objectType') || 'CHA') : 'CHA';
   return {
     name: c.elName,
@@ -206,18 +206,18 @@ function aggLevelCharacteristic(c: AggLevelElementCommon, elBody: string): AggLe
 }
 
 export function parseAggLevelXml(xml: string, status: string): AggLevelInfo {
-  const rootMatch = xml.match(/<Alvl:aggregationLevel([^>]*)>/);
+  const rootMatch = /<Alvl:aggregationLevel([^>]*)>/.exec(xml);
   if (!rootMatch) {
     throw new Error('Unexpected XML: <Alvl:aggregationLevel> root element not found.');
   }
   const name = attr(rootMatch[1], 'name');
 
-  const descMatch = xml.match(/<endUserTexts\b[^>]*\blabel="([^"]*)"/);
+  const descMatch = /<endUserTexts\b[^>]*\blabel="([^"]*)"/.exec(xml);
   const description = decodeXmlEntities(descMatch ? descMatch[1] : '');
 
   const viewNodeBody = aggLevelViewNodeBody(xml);
 
-  const compositeInputMatch = viewNodeBody.match(/<input\b[^>]*xsi:type="Composite:CompositeInput"[^>]*>/);
+  const compositeInputMatch = /<input\b[^>]*xsi:type="Composite:CompositeInput"[^>]*>/.exec(viewNodeBody);
   if (!compositeInputMatch) {
     throw new Error(
       'No <input xsi:type="Composite:CompositeInput"> found in viewNode. ' +
@@ -226,8 +226,8 @@ export function parseAggLevelXml(xml: string, status: string): AggLevelInfo {
   }
   const infoProvider = attr(compositeInputMatch[0], 'name');
 
-  const tlogoPkg = xml.match(/<adtcore:packageRef\b[^>]*\bname="([^"]*)"/)?.[1] ?? '';
-  const infoArea = stripInfoAreaSentinel(xml.match(/<infoArea[^>]*>([^<]+)<\/infoArea>/)?.[1]?.trim() ?? '');
+  const tlogoPkg = (/<adtcore:packageRef\b[^>]*\bname="([^"]*)"/.exec(xml))?.[1] ?? '';
+  const infoArea = stripInfoAreaSentinel((/<infoArea[^>]*>([^<]+)<\/infoArea>/.exec(xml))?.[1]?.trim() ?? '');
 
   const dimensionMap = aggLevelDimensionLabels(xml);
 
@@ -241,7 +241,7 @@ export function parseAggLevelXml(xml: string, status: string): AggLevelInfo {
     const common = aggLevelElementCommon(em[1], elBody, dimensionMap);
 
     // Decision signal: localProperties xsi:type
-    const localPropMatch = elBody.match(/<localProperties\b[^>]*xsi:type="([^"]*)"/);
+    const localPropMatch = /<localProperties\b[^>]*xsi:type="([^"]*)"/.exec(elBody);
     const isKeyFigure = localPropMatch
       ? localPropMatch[1].includes('LocalKeyfigureProperties')
       : common.aggregationBehavior !== '';
@@ -353,10 +353,10 @@ const ALVL_XMLNS =
  */
 function escapeXmlAttr(value: string): string {
   return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
 }
 
 const IPROV_ACCEPT = [
@@ -405,7 +405,7 @@ interface ProviderElement {
  */
 async function fetchAlvlProviderElements(infoProvider: string): Promise<ProviderElement[]> {
   const xml = (await freshRead(`/sap/bw/modeling/infoprov/${bwSegUpper(infoProvider)}/A`, IPROV_ACCEPT)).body;
-  const fieldNamePrefix = xml.match(/\bfieldNamePrefix="([^"]*)"/)?.[1] ?? '';
+  const fieldNamePrefix = (/\bfieldNamePrefix="([^"]*)"/.exec(xml))?.[1] ?? '';
   const elements: ProviderElement[] = [];
   const elemRegex = /<element\b([\s\S]*?)(?:\/>|>([\s\S]*?)<\/element>)/g;
   let em: RegExpExecArray | null;
@@ -637,7 +637,7 @@ function escapeRegex(value: string): string {
 
 /** The elements an aggregation level currently exposes, read from its own definition. */
 function parseAlvlElements(xml: string): Array<{ name: string; isKeyFigure: boolean }> {
-  const viewNodeBody = xml.match(/<viewNode\b[^>]*>([\s\S]*?)<\/viewNode>/)?.[1] ?? '';
+  const viewNodeBody = (/<viewNode\b[^>]*>([\s\S]*?)<\/viewNode>/.exec(xml))?.[1] ?? '';
   const elements: Array<{ name: string; isKeyFigure: boolean }> = [];
   const elemRegex = /<element\b([\s\S]*?)(?:\/>|>([\s\S]*?)<\/element>)/g;
   let em: RegExpExecArray | null;
@@ -670,7 +670,7 @@ function removeAlvlFields(
       continue;
     }
     const blockRegex = new RegExp(
-      `[ \\t]*<element\\b(?=[^>]*\\bname="${escapeRegex(field.name)}")` +
+      String.raw`[ \t]*<element\b(?=[^>]*\bname="${escapeRegex(field.name)}")` +
       `[^>]*(?:\\/>|>[\\s\\S]*?<\\/element>)\\n?`
     );
     const stripped = xml.replace(blockRegex, '');
@@ -749,8 +749,8 @@ export async function bwUpdateAggregationLevelFields(
   let xml = current.body;
 
   const providerName =
-    xml.match(/<input\b[^>]*\bname="([^"]*)"/)?.[1] ??
-    (bwUnescapeName(xml.match(/<entity>(?:.*\/)?([A-Za-z0-9_$!]+)\.composite#\/\//)?.[1] ?? '') || undefined);
+    (/<input\b[^>]*\bname="([^"]*)"/.exec(xml))?.[1] ??
+    (bwUnescapeName((/<entity>(?:.*\/)?([A-Za-z0-9_$!]+)\.composite#\/\//.exec(xml))?.[1] ?? '') || undefined);
   if (!providerName) {
     throw new Error(`Could not determine the underlying InfoProvider of Aggregation Level ${nameUpper}.`);
   }
@@ -826,7 +826,7 @@ interface PlanningPropertiesInfo {
 }
 
 function parsePlcrXml(xml: string, status: string): PlanningPropertiesInfo {
-  const rootMatch = xml.match(/<plIprov:planningProperties([^>]*)>/);
+  const rootMatch = /<plIprov:planningProperties([^>]*)>/.exec(xml);
   if (!rootMatch) {
     throw new Error('Unexpected XML: <plIprov:planningProperties> root element not found.');
   }
@@ -837,26 +837,26 @@ function parsePlcrXml(xml: string, status: string): PlanningPropertiesInfo {
   const providerName = dotIdx >= 0 ? infoProviderRaw.slice(0, dotIdx) : infoProviderRaw;
 
   // tlogoProperties: adtcore:name, package, infoArea
-  const tlMatch = xml.match(/<tlogoProperties([^>]*)>/);
+  const tlMatch = /<tlogoProperties([^>]*)>/.exec(xml);
   const name = tlMatch ? (attr(tlMatch[1], 'adtcore:name') || providerName) : providerName;
-  const tlogoPkg = xml.match(/<adtcore:packageRef\b[^>]*\bname="([^"]*)"/)?.[1] ?? '';
-  const infoArea = stripInfoAreaSentinel(xml.match(/<infoArea[^>]*>([^<]+)<\/infoArea>/)?.[1]?.trim() ?? '');
+  const tlogoPkg = (/<adtcore:packageRef\b[^>]*\bname="([^"]*)"/.exec(xml))?.[1] ?? '';
+  const infoArea = stripInfoAreaSentinel((/<infoArea[^>]*>([^<]+)<\/infoArea>/.exec(xml))?.[1]?.trim() ?? '');
 
   // atom:link rel="up" — underlying provider's resource URL and media type
-  const upLinkMatch = xml.match(/<atom:link\b[^>]*\brel="up"[^>]*>/);
+  const upLinkMatch = /<atom:link\b[^>]*\brel="up"[^>]*>/.exec(xml);
   const providerHref = upLinkMatch ? attr(upLinkMatch[0], 'href') : '';
   const providerMediaType = upLinkMatch ? attr(upLinkMatch[0], 'type') : '';
 
   // generalSettings — tolerate absence gracefully
-  const gsBody = xml.match(/<generalSettings>([\s\S]*?)<\/generalSettings>/)?.[1] ?? '';
+  const gsBody = (/<generalSettings>([\s\S]*?)<\/generalSettings>/.exec(xml))?.[1] ?? '';
 
-  const keyDateMatch = gsBody.match(/<keyDate\b([^>]*)\/?>/);
+  const keyDateMatch = /<keyDate\b([^>]*)\/?>/.exec(gsBody);
   const keyDateType = keyDateMatch ? attr(keyDateMatch[1], 'type') : '';
 
   const maxCombinations =
-    gsBody.match(/<maxNumberOfCombinations>([^<]+)<\/maxNumberOfCombinations>/)?.[1]?.trim() ?? '';
+    (/<maxNumberOfCombinations>([^<]+)<\/maxNumberOfCombinations>/.exec(gsBody))?.[1]?.trim() ?? '';
 
-  const ssMatch = gsBody.match(/<saveStrategy\b([^>]*)\/?>/);
+  const ssMatch = /<saveStrategy\b([^>]*)\/?>/.exec(gsBody);
   const saveStrategySequence = ssMatch ? (attr(ssMatch[1], 'planningSequence') || undefined) : undefined;
   const saveStrategyDeltaRead = ssMatch ? (attr(ssMatch[1], 'deltaRead') || undefined) : undefined;
 
@@ -899,8 +899,8 @@ export function parseCharacteristicRelations(xml: string): CharacteristicRelatio
       type: attr(m[1], 'type'),
       active: attr(m[1], 'active') !== 'false',
       derivation: attr(m[1], 'derivation') === 'true',
-      characteristic: iobjOf(m[2].match(/<characteristic>([^<]*)<\/characteristic>/)?.[1] ?? ''),
-      exitClass: m[2].match(/<exitClass\b[^>]*\bname="([^"]*)"/)?.[1] ?? '',
+      characteristic: iobjOf((/<characteristic>([^<]*)<\/characteristic>/.exec(m[2]))?.[1] ?? ''),
+      exitClass: (/<exitClass\b[^>]*\bname="([^"]*)"/.exec(m[2]))?.[1] ?? '',
       sources: constraints.filter((c) => c.role === 'S').map((c) => c.iobj),
       targets: constraints.filter((c) => c.role === 'T').map((c) => c.iobj),
     };
@@ -1017,15 +1017,15 @@ interface PlsqInfo {
 }
 
 function parsePlsqXml(xml: string, status: string): PlsqInfo {
-  const rootMatch = xml.match(/<PlanningSequence:planningSequence([^>]*)>/);
+  const rootMatch = /<PlanningSequence:planningSequence([^>]*)>/.exec(xml);
   if (!rootMatch) {
     throw new Error('Unexpected XML: <PlanningSequence:planningSequence> root element not found.');
   }
   const name = attr(rootMatch[1], 'name');
 
-  const description = decodeXmlEntities(xml.match(/<description\b[^>]*\blabel="([^"]*)"/)?.[1] ?? '');
-  const tlogoPkg = xml.match(/<adtcore:packageRef\b[^>]*\bname="([^"]*)"/)?.[1] ?? '';
-  const infoArea = stripInfoAreaSentinel(xml.match(/<infoArea[^>]*>([^<]+)<\/infoArea>/)?.[1]?.trim() ?? '');
+  const description = decodeXmlEntities((/<description\b[^>]*\blabel="([^"]*)"/.exec(xml))?.[1] ?? '');
+  const tlogoPkg = (/<adtcore:packageRef\b[^>]*\bname="([^"]*)"/.exec(xml))?.[1] ?? '';
+  const infoArea = stripInfoAreaSentinel((/<infoArea[^>]*>([^<]+)<\/infoArea>/.exec(xml))?.[1]?.trim() ?? '');
 
   // Steps are self-closing <step .../> elements; preserve document order
   const steps: PlsqStep[] = [];
@@ -1183,11 +1183,11 @@ interface PlseInfo {
 
 function parseQryValue(block: string): PlseQryValue {
   return {
-    type: block.match(/<qry:type>([^<]*)<\/qry:type>/)?.[1] ?? '',
+    type: (/<qry:type>([^<]*)<\/qry:type>/.exec(block))?.[1] ?? '',
     // Decoded: a value carries the characters of the model, and FOX source is a value here —
     // an operator written `==>` came back as `==&gt;`, which is not the code that runs.
-    value: decodeXmlEntities(block.match(/<qry:value>([\s\S]*?)<\/qry:value>/)?.[1] ?? ''),
-    variable: block.match(/<qry:variable>([^<]*)<\/qry:variable>/)?.[1] || undefined,
+    value: decodeXmlEntities((/<qry:value>([\s\S]*?)<\/qry:value>/.exec(block))?.[1] ?? ''),
+    variable: (/<qry:variable>([^<]*)<\/qry:variable>/.exec(block))?.[1] || undefined,
   };
 }
 
@@ -1202,7 +1202,7 @@ function scanOpenTag(xml: string, index: number): { isSelfClosing: boolean; next
 // Tracks nesting depth so nested same-name elements are handled correctly.
 function findMatchingClose(xml: string, tagName: string, bodyStart: number): number {
   const closeStr = `</${tagName}>`;
-  const openRe = new RegExp(`<${tagName}\\b`, 'g');
+  const openRe = new RegExp(String.raw`<${tagName}\b`, 'g');
   let depth = 1;
   let pos = bodyStart;
 
@@ -1235,8 +1235,8 @@ function parseConstraints(body: string): PlseConditionConstraint[] {
   let cm: RegExpExecArray | null;
   while ((cm = constrRe.exec(body)) !== null) {
     const inner = cm[3] ?? '';
-    const fromBlock = inner.match(/<qry:fromValue>([\s\S]*?)<\/qry:fromValue>/)?.[1] ?? '';
-    const toBlock = inner.match(/<qry:toValue>([\s\S]*?)<\/qry:toValue>/)?.[1];
+    const fromBlock = (/<qry:fromValue>([\s\S]*?)<\/qry:fromValue>/.exec(inner))?.[1] ?? '';
+    const toBlock = (/<qry:toValue>([\s\S]*?)<\/qry:toValue>/.exec(inner))?.[1];
     constraints.push({
       selectionType: attr(cm[1], 'selectionType'),
       operator: attr(cm[1], 'operator'),
@@ -1255,7 +1255,7 @@ function parseConstraints(body: string): PlseConditionConstraint[] {
  */
 function parseFieldSelections(body: string, tag: 'fieldSelection' | 'FieldSelection'): PlseCondition[] {
   const out: PlseCondition[] = [];
-  const re = new RegExp(`<${tag}\\b([^>]*)>([\\s\\S]*?)</${tag}>`, 'g');
+  const re = new RegExp(String.raw`<${tag}\b([^>]*)>([\s\S]*?)</${tag}>`, 'g');
   let m: RegExpExecArray | null;
   while ((m = re.exec(body)) !== null) {
     const charRaw = attr(m[1], 'characteristic');
@@ -1274,8 +1274,8 @@ function parseSelectionRanges(body: string): PlseSelectionRange[] {
   const selRe = /<selectionRange\b([^>]*)>([\s\S]*?)<\/selectionRange>/g;
   let sm: RegExpExecArray | null;
   while ((sm = selRe.exec(body)) !== null) {
-    const fromBlock = sm[2].match(/<qry:fromValue>([\s\S]*?)<\/qry:fromValue>/)?.[1] ?? '';
-    const toBlock = sm[2].match(/<qry:toValue>([\s\S]*?)<\/qry:toValue>/)?.[1];
+    const fromBlock = (/<qry:fromValue>([\s\S]*?)<\/qry:fromValue>/.exec(sm[2]))?.[1] ?? '';
+    const toBlock = (/<qry:toValue>([\s\S]*?)<\/qry:toValue>/.exec(sm[2]))?.[1];
     const fromQry = parseQryValue(fromBlock);
     const toQry = toBlock ? parseQryValue(toBlock) : undefined;
     selections.push({
@@ -1420,7 +1420,7 @@ export function parsePlseXmlForTest(xml: string, status: string): PlseInfo {
 }
 
 function parsePlseXml(xml: string, status: string): PlseInfo {
-  const rootMatch = xml.match(/<bwPlanningService:planningService([^>]*)>/);
+  const rootMatch = /<bwPlanningService:planningService([^>]*)>/.exec(xml);
   if (!rootMatch) {
     throw new Error('Unexpected XML: <bwPlanningService:planningService> root element not found.');
   }
@@ -1437,9 +1437,9 @@ function parsePlseXml(xml: string, status: string): PlseInfo {
 
   const documentation = decodeDocumentation(attr(rootAttrs, 'documentation'));
 
-  const description = decodeXmlEntities(xml.match(/<description\b[^>]*\blabel="([^"]*)"/)?.[1] ?? '');
-  const tlogoPkg = xml.match(/<adtcore:packageRef\b[^>]*\bname="([^"]*)"/)?.[1] ?? '';
-  const infoArea = stripInfoAreaSentinel(xml.match(/<infoArea[^>]*>([^<]+)<\/infoArea>/)?.[1]?.trim() ?? '');
+  const description = decodeXmlEntities((/<description\b[^>]*\blabel="([^"]*)"/.exec(xml))?.[1] ?? '');
+  const tlogoPkg = (/<adtcore:packageRef\b[^>]*\bname="([^"]*)"/.exec(xml))?.[1] ?? '';
+  const infoArea = stripInfoAreaSentinel((/<infoArea[^>]*>([^<]+)<\/infoArea>/.exec(xml))?.[1]?.trim() ?? '');
 
   const charUsages: PlseCharUsage[] = [];
   const cuRe = /<charUsage\b([^>]*)(?:\/>|>[\s\S]*?<\/charUsage>)/g;
@@ -1457,10 +1457,10 @@ function parsePlseXml(xml: string, status: string): PlseInfo {
   // PLSE has no OBJECT_STATUS header; derive from body when the caller found nothing
   let resolvedStatus = status;
   if (!resolvedStatus || resolvedStatus === 'unknown') {
-    const contentState = xml.match(/<contentState>([^<]+)<\/contentState>/)?.[1]?.trim();
+    const contentState = (/<contentState>([^<]+)<\/contentState>/.exec(xml))?.[1]?.trim();
     resolvedStatus = contentState === 'ACT' ? 'active'
       : contentState ? contentState.toLowerCase()
-      : (xml.match(/adtcore:version="([^"]*)"/)?.[1] ?? 'unknown');
+      : ((/adtcore:version="([^"]*)"/.exec(xml))?.[1] ?? 'unknown');
   }
 
   // Every <condition> block, not just the first: each one is a rule.
@@ -1507,7 +1507,7 @@ function typeParameter(attrs: string, body: string, children: FunctionTypeParame
   return {
     name: attr(attrs, 'name'),
     kind: PARAMETER_KINDS[kind] ?? kind,
-    description: decodeXmlEntities(body.match(/<description\b[^>]*\blabel="([^"]*)"/)?.[1] ?? ''),
+    description: decodeXmlEntities((/<description\b[^>]*\blabel="([^"]*)"/.exec(body))?.[1] ?? ''),
     multiple: attr(attrs, 'multiselection') === 'true',
     infoObject: attr(attrs, 'infoObject'),
     defaultValue: decodeXmlEntities(attr(attrs, 'internalDefaultValue')),
@@ -1518,8 +1518,8 @@ function typeParameter(attrs: string, body: string, children: FunctionTypeParame
 
 /** A planning function type (PLST): the class that runs it and the parameters it takes. */
 export function parseFunctionType(xml: string): FunctionType {
-  const root = xml.match(/<bwPlanningServiceType:planningServiceType\b([^>]*)>/)?.[1] ?? '';
-  const ownDescription = xml.match(/<\/tlogoProperties>\s*<description\b[^>]*\blabel="([^"]*)"/)?.[1] ?? '';
+  const root = (/<bwPlanningServiceType:planningServiceType\b([^>]*)>/.exec(xml))?.[1] ?? '';
+  const ownDescription = (/<\/tlogoProperties>\s*<description\b[^>]*\blabel="([^"]*)"/.exec(xml))?.[1] ?? '';
   const parameters = [...xml.matchAll(/<parameter\b([^>]*)>([\s\S]*?)<\/parameter>/g)].map((p) => {
     const children = [...p[2].matchAll(/<(elementaryParameter|selectionParameter)\b([^>]*)>([\s\S]*?)<\/\1>/g)].map((c) =>
       typeParameter(c[2], c[3], []),
@@ -1529,7 +1529,7 @@ export function parseFunctionType(xml: string): FunctionType {
   return {
     name: attr(root, 'name'),
     description: decodeXmlEntities(ownDescription),
-    exitClass: xml.match(/<exitClass\b[^>]*\bname="([^"]*)"/)?.[1] ?? '',
+    exitClass: (/<exitClass\b[^>]*\bname="([^"]*)"/.exec(xml))?.[1] ?? '',
     referenceData: attr(root, 'refData') === 'true',
     emptyRecords: attr(root, 'emptyRecords') === 'true',
     parameters,
@@ -1563,9 +1563,9 @@ export function decodeDocumentation(value: string): string {
   let text = value;
   for (let i = 0; i < 3 && /&(?:amp|lt|gt|quot|apos);/.test(text); i++) text = decodeXmlEntities(text);
   return text
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec: string) => String.fromCodePoint(Number(dec)))
-    .replace(/\r\n?/g, '\n');
+    .replaceAll(/&#x([0-9a-f]+);/gi, (_, hex: string) => String.fromCodePoint(Number.parseInt(hex, 16)))
+    .replaceAll(/&#(\d+);/g, (_, dec: string) => String.fromCodePoint(Number(dec)))
+    .replaceAll(/\r\n?/g, '\n');
 }
 
 function plseCharUsageLines(charUsages: PlseCharUsage[]): string[] {
@@ -1674,7 +1674,7 @@ export async function bwGetPlanningFilter(
   const f = parseQueryDocument(result.body, filterName);
   // The main component carries its description twice, which leaves the parsed one empty.
   if (!f['description']) {
-    const desc = result.body.match(/<Qry:mainComponent\b[\s\S]*?<Qry:entityProperties\b[^>]*?\badt[Cc]ore:description="([^"]*)"/)?.[1];
+    const desc = (/<Qry:mainComponent\b[\s\S]*?<Qry:entityProperties\b[^>]*?\badt[Cc]ore:description="([^"]*)"/.exec(result.body))?.[1];
     if (desc) f['description'] = decodeXmlEntities(desc);
   }
   const lines = [

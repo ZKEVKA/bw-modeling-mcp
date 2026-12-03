@@ -25,17 +25,17 @@ function parseAtomFeed(xml: string): RepoEntry[] {
     const body = em[1];
 
     // bwModel:object attributes (may be self-closing or open)
-    const bwObjMatch = body.match(/<bwModel:object\b([\s\S]*?)(?:\/>|>)/);
+    const bwObjMatch = /<bwModel:object\b([\s\S]*?)(?:\/>|>)/.exec(body);
     const bwAttrs = bwObjMatch?.[1] ?? '';
-    const objectName = bwAttrs.match(/\bobjectName="([^"]*)"/)?.[1] ?? '';
-    const objectType = bwAttrs.match(/\bobjectType="([^"]*)"/)?.[1] ?? '';
-    const objectStatusRaw = bwAttrs.match(/\bobjectStatus="([^"]*)"/)?.[1];
-    const objectSubtypeRaw = bwAttrs.match(/\bobjectSubtype="([^"]*)"/)?.[1];
+    const objectName = (/\bobjectName="([^"]*)"/.exec(bwAttrs))?.[1] ?? '';
+    const objectType = (/\bobjectType="([^"]*)"/.exec(bwAttrs))?.[1] ?? '';
+    const objectStatusRaw = (/\bobjectStatus="([^"]*)"/.exec(bwAttrs))?.[1];
+    const objectSubtypeRaw = (/\bobjectSubtype="([^"]*)"/.exec(bwAttrs))?.[1];
     const objectStatus = objectStatusRaw !== undefined ? objectStatusRaw : null;
     const objectSubtype = objectSubtypeRaw !== undefined ? objectSubtypeRaw : null;
 
     // atom:title
-    const title = decodeXmlEntities(body.match(/<atom:title[^>]*>([^<]*)<\/atom:title>/)?.[1] ?? '');
+    const title = decodeXmlEntities((/<atom:title[^>]*>([^<]*)<\/atom:title>/.exec(body))?.[1] ?? '');
 
     const { selfHref, selfLinkType, childrenHref } = parseEntryLinks(body);
 
@@ -80,9 +80,9 @@ function parseEntryLinks(body: string): { selfHref: string | null; selfLinkType:
   let lm: RegExpExecArray | null;
   while ((lm = linkRegex.exec(body)) !== null) {
     const attrs = lm[1];
-    const rel = attrs.match(/\brel="([^"]*)"/)?.[1] ?? '';
-    const href = attrs.match(/\bhref="([^"]*)"/)?.[1] ?? '';
-    const type = attrs.match(/\btype="([^"]*)"/)?.[1] ?? '';
+    const rel = (/\brel="([^"]*)"/.exec(attrs))?.[1] ?? '';
+    const href = (/\bhref="([^"]*)"/.exec(attrs))?.[1] ?? '';
+    const type = (/\btype="([^"]*)"/.exec(attrs))?.[1] ?? '';
 
     if (rel === 'self') {
       selfHref = href || null;
@@ -95,7 +95,7 @@ function parseEntryLinks(body: string): { selfHref: string | null; selfLinkType:
 }
 
 function chainIdFrom(selfHref: string): string | undefined {
-  const match = selfHref.match(/[?&]chainId=([^&#]+)/);
+  const match = /[?&]chainId=([^&#]+)/.exec(selfHref);
   return match ? decodeURIComponent(match[1]) : undefined;
 }
 

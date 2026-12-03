@@ -729,15 +729,13 @@ function yesNo(v: unknown): string {
 export function renderVariablesAndFilter(q: Record<string, unknown>, lines: string[]): void {
   const variables = q['variables'] as unknown[] ?? [];
   if (variables.length > 0) {
-    lines.push('');
-    lines.push('── Variables ──');
+    lines.push('', '── Variables ──');
     for (const v of variables as Record<string, unknown>[]) renderVariableLines(v, lines);
   }
 
   const filter = q['filter'] as unknown[] ?? [];
   if (filter.length > 0) {
-    lines.push('');
-    lines.push('── Filter ──');
+    lines.push('', '── Filter ──');
     for (const f of filter as Record<string, unknown>[]) lines.push(filterLine(f));
   }
 }
@@ -806,8 +804,7 @@ function renderQueryHeader(q: Record<string, unknown>, lines: string[]): void {
   const settings = q['settings'] as Record<string, unknown> ?? {};
   const zs = settings['zeroSuppression'] as Record<string, unknown> ?? {};
   const rp = settings['resultPosition'] as Record<string, unknown> ?? {};
-  lines.push('');
-  lines.push('── Settings ──');
+  lines.push('', '── Settings ──');
   lines.push(`  Zero suppression: rows=${bool(zs['rows'])}  columns=${bool(zs['columns'])}  mode=${s(zs['mode'])}`);
   lines.push(`  Result position: top=${bool(rp['onTop'])}  left=${bool(rp['onLeft'])}`);
   lines.push(`  RFC=${bool(settings['rfcEnabled'])}  OData=${bool(settings['odataSupport'])}  EasyQuery=${bool(settings['easyQuery'])}  UsedAsInfoProvider=${bool(settings['usedAsInfoProvider'])}`);
@@ -842,8 +839,7 @@ function renderLayout(q: Record<string, unknown>, lines: string[]): void {
   const columns = q['columns'] as unknown[] ?? [];
   const free = q['freeCharacteristics'] as unknown[] ?? [];
 
-  lines.push('');
-  lines.push('── Layout ──');
+  lines.push('', '── Layout ──');
   lines.push(`  ROWS (${rows.length}):`);
   for (const r of rows as Record<string, unknown>[]) renderDimLines(r, lines);
   lines.push(`  COLUMNS (${columns.length}):`);
@@ -925,8 +921,7 @@ function renderCellDefinitions(q: Record<string, unknown>, lines: string[]): voi
   if (!hasCells) return;
   const gridCells = q['gridCells'] as unknown[] ?? [];
   const helpCells = q['helpCells'] as unknown[] ?? [];
-  lines.push('');
-  lines.push(`── Cell Definitions ──`);
+  lines.push('', `── Cell Definitions ──`);
   lines.push(`  Grid cells: ${gridCells.length}  Help cells: ${helpCells.length}`);
   for (const hc of helpCells as Record<string, unknown>[]) {
     lines.push(`  Help cell [${s(hc['type'])}] ${s(hc['description'])}  id=${s(hc['id'])}`);
@@ -1016,7 +1011,7 @@ export function parseQueryDocument(
 
   // The link path carries the provider's TLOGO; a classic release links MultiProviders,
   // InfoCubes and classic DSOs as well.
-  const providerTlogo = (href.match(/\/sap\/bw\/modeling\/([a-z]{4})\//)?.[1] ?? '').toUpperCase();
+  const providerTlogo = ((/\/sap\/bw\/modeling\/([a-z]{4})\//.exec(href))?.[1] ?? '').toUpperCase();
   const providerType = PROVIDER_LABELS[providerTlogo] ?? (providerTlogo || 'Unknown');
 
   const packageRef = entityProps['adtCore:packageRef'] as Record<string, unknown> | undefined;
@@ -1612,10 +1607,10 @@ export async function bwGetQuery(queryName: string, format: 'text' | 'raw' = 'te
 /** Escape a string for use in an XML attribute value or text node. */
 function escapeXml(s: string): string {
   return s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
 }
 
 export interface CreateQueryArgs {
@@ -1701,7 +1696,7 @@ export async function bwCreateQuery(
       'x-csrf-token': csrfToken,
       ...lockSessionHeader(),
     });
-  const lockHandleMatch = lockResponse.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/);
+  const lockHandleMatch = /<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(lockResponse.body);
   if (!lockHandleMatch) {
     throw new Error(`No <LOCK_HANDLE> in lock response:\n${lockResponse.body}`);
   }
@@ -1777,8 +1772,8 @@ async function resolveCreateProvider(
   if (args.infoprovider) {
     return { iprovUpper: args.infoprovider.toUpperCase(), sourceRead };
   }
-  const mainOpen = sourceRead.body.match(/<Qry:mainComponent\b[^>]*>/)?.[0] ?? '';
-  const prov = mainOpen.match(/\bproviderName="([^"]+)"/)?.[1];
+  const mainOpen = (/<Qry:mainComponent\b[^>]*>/.exec(sourceRead.body))?.[0] ?? '';
+  const prov = (/\bproviderName="([^"]+)"/.exec(mainOpen))?.[1];
   if (!prov) {
     throw new Error(
       `Could not derive the InfoProvider from source query '${copyFromUpper}' ` +
@@ -1868,8 +1863,8 @@ function parseQueryCreateCheck(body: string): string[] {
   let entryMatch: RegExpExecArray | null;
   while ((entryMatch = entryRegex.exec(body)) !== null) {
     const entry = entryMatch[1];
-    const messageType = entry.match(/messageType="([^"]*)"/)?.[1] ?? '';
-    const title = entry.match(/<atom:title>([\s\S]*?)<\/atom:title>/)?.[1]?.trim() ?? '';
+    const messageType = (/messageType="([^"]*)"/.exec(entry))?.[1] ?? '';
+    const title = (/<atom:title>([\s\S]*?)<\/atom:title>/.exec(entry))?.[1]?.trim() ?? '';
     if (title) checkMessages.push(title);
     if (messageType === 'Error') errorTitles.push(title || '(no title)');
   }

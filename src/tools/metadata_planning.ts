@@ -641,8 +641,7 @@ export async function readPlanningFunction(client: BwClient, funcName: string): 
 
   const out: string[] = [];
   out.push(`Planning Function: ${head.SRVNM}`);
-  out.push('Source: metadata tables (read-only — the route for a system that does not publish');
-  out.push('        the plse resource; on one that does, bw_get_planning_function reads the same object)');
+  out.push('Source: metadata tables (read-only — the route for a system that does not publish', '        the plse resource; on one that does, bw_get_planning_function reads the same object)');
   const description = pickText(texts);
   if (description) out.push(`Description:       ${description}`);
   const typeText = pickText(typeTexts);
@@ -738,8 +737,7 @@ export async function readPlanningSequence(client: BwClient, seqName: string): P
 
   const out: string[] = [];
   out.push(`Planning Sequence: ${head.SEQNM}`);
-  out.push('Source: metadata tables (read-only — the route for a system that does not publish');
-  out.push('        the plsq resource; on one that does, bw_get_planning_sequence reads the same object)');
+  out.push('Source: metadata tables (read-only — the route for a system that does not publish', '        the plsq resource; on one that does, bw_get_planning_sequence reads the same object)');
   const description = pickText(texts);
   if (description) out.push(`Description:       ${description}`);
   out.push(`InfoArea:          ${head.INFOAREA || '(none)'}`);
@@ -882,8 +880,7 @@ export async function readPlanningProperties(client: BwClient, providerName: str
   const out: string[] = [];
   const provider = providerName.trim().toUpperCase();
   out.push(`Planning Properties: ${provider}`);
-  out.push('Source: metadata tables (read-only — the route for a system that does not publish');
-  out.push('        the plcr resource; on one that does, bw_get_planning_properties reads the same object)');
+  out.push('Source: metadata tables (read-only — the route for a system that does not publish', '        the plcr resource; on one that does, bw_get_planning_properties reads the same object)');
   const area = await providerInfoArea(client, provider);
   if (area) out.push(`InfoArea:            ${area}`);
   const crPkg = await packageOf(client, 'PLCR', provider);
@@ -993,12 +990,9 @@ export async function readDataSlices(client: BwClient, providerName: string, emb
   const out: string[] = [];
   if (!embedded) {
     out.push(`Data Slices: ${providerName.trim().toUpperCase()}`);
-    out.push('Source: metadata tables (read-only — the REST resource of a data slice reports neither');
-    out.push('        its selection nor whether it is active, and fails for an exit slice)');
-    out.push('');
+    out.push('Source: metadata tables (read-only — the REST resource of a data slice reports neither', '        its selection nor whether it is active, and fails for an exit slice)', '');
   }
-  out.push('A data slice protects the records it selects: they cannot be changed by manual input');
-  out.push('or by a planning function, whatever the lock and authorization situation allows.');
+  out.push('A data slice protects the records it selects: they cannot be changed by manual input', 'or by a planning function, whatever the lock and authorization situation allows.');
 
   for (const s of [...slices].sort((a, b) => Number(a.DSNR) - Number(b.DSNR))) {
     out.push(

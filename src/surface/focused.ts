@@ -46,7 +46,7 @@ export function focusedCallFor(fullTool: string): string | undefined {
 
 /** Rewrite the full tool names in a text to the focused calls, for the server instructions. */
 export function translateToolNames(text: string): string {
-  return text.replace(/\bbw_[a-z_]+\b/g, (name) => focusedCallFor(name) ?? name);
+  return text.replaceAll(/\bbw_[a-z_]+\b/g, (name) => focusedCallFor(name) ?? name);
 }
 
 interface Member {
@@ -414,7 +414,7 @@ export function coveredTools(): string[] {
 const SENTENCE_END = '(?<!\\b(?:e\\.g|i\\.e))[.!?](?=\\s|$)';
 
 function firstSentence(text: string, max = 160): string {
-  const cut = text.replace(/\s+/g, ' ').trim();
+  const cut = text.replaceAll(/\s+/g, ' ').trim();
   const end = cut.search(new RegExp(SENTENCE_END));
   const sentence = end > 0 ? cut.slice(0, end + 1) : cut;
   return sentence.length > max ? `${sentence.slice(0, max - 1).trimEnd()}…` : sentence;
@@ -422,7 +422,7 @@ function firstSentence(text: string, max = 160): string {
 
 /** Whole sentences from the start of a text, as many as fit the limit. */
 function leadingSentences(text: string, max: number): string {
-  const cut = text.replace(/\s+/g, ' ').trim();
+  const cut = text.replaceAll(/\s+/g, ' ').trim();
   if (cut.length <= max) return cut;
   let out = '';
   for (const m of cut.matchAll(new RegExp(`.+?${SENTENCE_END}`, 'g'))) {
@@ -685,7 +685,7 @@ function describe(args: Record<string, unknown>, offered: ToolDefinition[]): str
   }
 
   const def = byName.get(member.tool) as ToolDefinition;
-  const schema = { ...def.inputSchema, properties: { ...(def.inputSchema.properties ?? {}) } } as ToolDefinition['inputSchema'];
+  const schema = { ...def.inputSchema, properties: { ...def.inputSchema.properties } } as ToolDefinition['inputSchema'];
   if (member.nameParam && schema.properties && member.nameParam in schema.properties) {
     const props = schema.properties as Record<string, unknown>;
     const renamed: Record<string, unknown> = { name: props[member.nameParam] };

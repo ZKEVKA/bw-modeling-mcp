@@ -92,14 +92,14 @@ export function findCells(doc: string): CellElement[] {
   let m: RegExpExecArray | null;
   while ((m = CELL_RE.exec(sub)) !== null) {
     const full = m[0];
-    const openTag = full.match(/^<Qry:(?:gridCells|helpCells)\b[^>]*?\/?>/)?.[0] ?? full;
+    const openTag = (/^<Qry:(?:gridCells|helpCells)\b[^>]*?\/?>/.exec(full))?.[0] ?? full;
     out.push({
       kind: m[1] as CellElement['kind'],
-      type: openTag.match(/xsi:type="Qry:([A-Za-z]+)"/)?.[1] ?? '',
-      id: openTag.match(/\bid="([^"]+)"/)?.[1] ?? '',
-      description: unescapeXml(full.match(/<Qry:description\b[^>]*\bvalue="([^"]*)"/)?.[1] ?? ''),
-      coord1: full.match(/<Qry:coordinateMember1>([^<]*)<\/Qry:coordinateMember1>/)?.[1],
-      coord2: full.match(/<Qry:coordinateMember2>([^<]*)<\/Qry:coordinateMember2>/)?.[1],
+      type: (/xsi:type="Qry:([A-Za-z]+)"/.exec(openTag))?.[1] ?? '',
+      id: (/\bid="([^"]+)"/.exec(openTag))?.[1] ?? '',
+      description: unescapeXml((/<Qry:description\b[^>]*\bvalue="([^"]*)"/.exec(full))?.[1] ?? ''),
+      coord1: (/<Qry:coordinateMember1>([^<]*)<\/Qry:coordinateMember1>/.exec(full))?.[1],
+      coord2: (/<Qry:coordinateMember2>([^<]*)<\/Qry:coordinateMember2>/.exec(full))?.[1],
       start: region.start + m.index,
       end: region.start + m.index + full.length,
       full,
@@ -129,21 +129,21 @@ export function listStructures(doc: string): Structure[] {
   const region = locateMainComponentRegion(doc, 'structure lookup');
   const sub = doc.slice(region.start, region.end);
   const mainOpen = sub.slice(0, sub.indexOf('>') + 1);
-  const firstId = mainOpen.match(/\bfirstCustomDimension="([^"]+)"/)?.[1];
+  const firstId = (/\bfirstCustomDimension="([^"]+)"/.exec(mainOpen))?.[1];
   const found: Omit<Structure, 'ordinal'>[] = [];
   const re = /<Qry:(rows|columns)\b[^>]*?(\/>|>[\s\S]*?<\/Qry:\1>)/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(sub)) !== null) {
     const full = m[0];
-    const openTag = full.match(/^<Qry:(?:rows|columns)\b[^>]*?\/?>/)?.[0] ?? full;
+    const openTag = (/^<Qry:(?:rows|columns)\b[^>]*?\/?>/.exec(full))?.[0] ?? full;
     if (!openTag.includes('xsi:type="Qry:CustomDimension"')) continue;
     const members = walkMembers(full)
       .filter((mm) => mm.tag !== 'childFormulas')
       .map((mm) => ({ id: mm.id, description: mm.description }));
     const beforeMembers = full.slice(0, full.search(/<Qry:members\b/) >= 0 ? full.search(/<Qry:members\b/) : full.length);
     found.push({
-      id: openTag.match(/\bid="([^"]+)"/)?.[1] ?? '',
-      description: unescapeXml(beforeMembers.match(/<Qry:description\b[^>]*\bvalue="([^"]*)"/)?.[1] ?? ''),
+      id: (/\bid="([^"]+)"/.exec(openTag))?.[1] ?? '',
+      description: unescapeXml((/<Qry:description\b[^>]*\bvalue="([^"]*)"/.exec(beforeMembers))?.[1] ?? ''),
       members,
     });
   }
@@ -210,7 +210,7 @@ function cellAt(doc: string, coord1: string, coord2: string): CellElement | unde
 function nextCellNumber(doc: string): number {
   let max = 0;
   for (const c of findCells(doc)) {
-    const n = c.full.match(/<Qry:defaultHint>\s*<Qry:type>Constant<\/Qry:type>\s*<Qry:value>(\d+)<\/Qry:value>/)?.[1];
+    const n = (/<Qry:defaultHint>\s*<Qry:type>Constant<\/Qry:type>\s*<Qry:value>(\d+)<\/Qry:value>/.exec(c.full))?.[1];
     if (n && parseInt(n, 10) > max) max = parseInt(n, 10);
   }
   return max + 1;
@@ -313,7 +313,7 @@ function replaceRange(doc: string, start: number, end: number, xml: string): str
 }
 
 function setCellChild(cellXml: string, tag: string, newXml: string): string {
-  const re = new RegExp(`<Qry:${tag}\\b[^>]*?(\\/>|>[\\s\\S]*?<\\/Qry:${tag}>)`);
+  const re = new RegExp(String.raw`<Qry:${tag}\b[^>]*?(\/>|>[\s\S]*?<\/Qry:${tag}>)`);
   if (re.test(cellXml)) return cellXml.replace(re, newXml);
   throw new Error(`Cell has no Qry:${tag} element to set.`);
 }
@@ -321,7 +321,7 @@ function setCellChild(cellXml: string, tag: string, newXml: string): string {
 const PRIORITIES_RE = /<Qry:priorities\s*\/>|<Qry:priorities>[\s\S]*?<\/Qry:priorities>/;
 
 function listRe(list: string): RegExp {
-  return new RegExp(`<Qry:${list}\\s*\\/>|<Qry:${list}>[\\s\\S]*?<\\/Qry:${list}>`);
+  return new RegExp(String.raw`<Qry:${list}\s*\/>|<Qry:${list}>[\s\S]*?<\/Qry:${list}>`);
 }
 
 /**
@@ -333,18 +333,18 @@ function listRe(list: string): RegExp {
 function setPriority(doc: string, list: 'scaling' | 'decimals', cellId: string, present: boolean): string {
   const region = locateMainComponentRegion(doc, 'priorities');
   let sub = doc.slice(region.start, region.end);
-  let pm = sub.match(PRIORITIES_RE);
-  if (!pm || pm.index === undefined) {
+  let pm = PRIORITIES_RE.exec(sub);
+  if (pm?.index === undefined) {
     if (!present) return doc;
     const filterIdx = sub.indexOf('<Qry:filter');
     if (filterIdx < 0) throw new Error('Could not locate the query filter to place the priorities before.');
     sub = sub.slice(0, filterIdx) + '<Qry:priorities/>\n    ' + sub.slice(filterIdx);
-    pm = sub.match(PRIORITIES_RE)!;
+    pm = PRIORITIES_RE.exec(sub)!;
   }
   const blockStart = pm.index!;
   let block = pm[0].endsWith('/>') ? '<Qry:priorities>\n    </Qry:priorities>' : pm[0];
   let lm = block.match(listRe(list));
-  if (!lm || lm.index === undefined) {
+  if (lm?.index === undefined) {
     if (!present) return doc;
     block = insertPriorityList(block, list);
     lm = block.match(listRe(list))!;
@@ -367,7 +367,7 @@ function insertPriorityList(block: string, list: 'scaling' | 'decimals'): string
 
 /** The list with the cell's entry dropped, and appended with the next priority when present. */
 function updatePriorityTokens(listXml: string, list: string, cellId: string, present: boolean): string {
-  const tokenRe = new RegExp(`\\s*<Qry:tokens id="${escapeRegex(cellId)}"[^>]*\\/>`, 'g');
+  const tokenRe = new RegExp(String.raw`\s*<Qry:tokens id="${escapeRegex(cellId)}"[^>]*\/>`, 'g');
   let updated = listXml.replace(tokenRe, '');
   if (present) {
     let max = 0;
@@ -466,7 +466,7 @@ function renderCellFormula(
 
 /** Cells whose formula references the given cell id. */
 function dependents(doc: string, cellId: string): CellElement[] {
-  const needle = new RegExp(`\\bmember="${escapeRegex(cellId)}"`);
+  const needle = new RegExp(String.raw`\bmember="${escapeRegex(cellId)}"`);
   return findCells(doc).filter((c) => c.id !== cellId && needle.test(c.full));
 }
 

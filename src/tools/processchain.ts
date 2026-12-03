@@ -181,16 +181,14 @@ function renderText(pc: ProcessChain, variantDetailMap: Record<string, string> =
   lines.push(`Active:        ${header.bActive ?? false}`);
 
   // Section 2 — Scheduling
-  lines.push('');
-  lines.push('── Scheduling ──');
+  lines.push('', '── Scheduling ──');
   lines.push(`  Job Priority:  ${sched.sJobPriority ?? ''}  (A=high B=normal C=low)`);
   lines.push(`  Job Owner:     ${sched.oJobOwner?.sJobOwner || '(not set)'}`);
   lines.push(`  Server:        ${sched.sExecutionServer || '(not set)'}`);
   lines.push(`  Streaming:     ${sched.bStreaming ?? false}`);
 
   // Section 3 — Monitoring
-  lines.push('');
-  lines.push('── Monitoring ──');
+  lines.push('', '── Monitoring ──');
   lines.push(`  Auto-Monitored:     ${mon.bAutoMonitored ?? false}`);
   lines.push(`  Error Notification: ${mon.bErrorNotification ?? false}`);
   lines.push(`  Keep-Alive:         ${mon.bKeepAlive ?? false}`);

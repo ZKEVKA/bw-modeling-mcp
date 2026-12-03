@@ -41,7 +41,7 @@ import { byCodeUnit } from '../compare.js';
  * carries once loaded. The highest version this module accepts is the fallback.
  */
 function hcprSchemaVersion(): string {
-  const m = (MEDIA_TYPES['hcpr'] ?? '').match(/-v(\d+)_(\d+)_\d+\+xml$/);
+  const m = /-v(\d+)_(\d+)_\d+\+xml$/.exec((MEDIA_TYPES['hcpr'] ?? ''));
   return m ? `${m[1]}.${m[2]}` : '1.15';
 }
 
@@ -61,7 +61,7 @@ const HCPR_ACCEPT = [
 ].join(',');
 
 function attr(str: string, key: string): string {
-  return str.match(new RegExp(`\\b${key}="([^"]*)"`)) ?.[1] ?? '';
+  return (new RegExp(String.raw`\b${key}="([^"]*)"`).exec(str)) ?.[1] ?? '';
 }
 
 // ── Field name usage and field groups (shared by every write path) ───────────
@@ -88,7 +88,7 @@ export const DEFAULT_KEY_FIGURE_GROUP = 'KEYFIGURES';
  * without a type and loses its direct name usage.
  */
 export function compositeInlineType(elementBody: string): string {
-  const open = elementBody.match(/<inlineType\b([^>]*?)\s*\/?>/);
+  const open = /<inlineType\b([^>]*?)\s*\/?>/.exec(elementBody);
   return open ? `<inlineType${open[1]}/>` : '';
 }
 
@@ -132,7 +132,7 @@ export function compositeGroups(xml: string): Map<string, string> {
   const re = /<dimension\b[^>]*\bname="([^"]+)"[^>]*?(?:\/>|>([\s\S]*?)<\/dimension>)/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(xml)) !== null) {
-    groups.set(m[1], decodeXmlEntities(m[2]?.match(/<descriptions\b[^>]*\blabel="([^"]*)"/)?.[1] ?? ''));
+    groups.set(m[1], decodeXmlEntities((/<descriptions\b[^>]*\blabel="([^"]*)"/.exec(m[2]))?.[1] ?? ''));
   }
   return groups;
 }
@@ -180,9 +180,9 @@ function viewTypeLabel(localViewType: string): string {
 /** The description of a field: its local text, else the text of its InfoObject. */
 function compositeFieldLabel(elemBody: string): string {
   return decodeXmlEntities(
-    elemBody.match(/<localProperties\b[^>]*>([\s\S]*?)<\/localProperties>/)?.[1]
+    (/<localProperties\b[^>]*>([\s\S]*?)<\/localProperties>/.exec(elemBody))?.[1]
       .match(/<descriptions\b[^>]*\blabel="([^"]*)"/)?.[1] ??
-      elemBody.match(/<endUserTexts\b[^>]*\blabel="([^"]*)"/)?.[1] ??
+      (/<endUserTexts\b[^>]*\blabel="([^"]*)"/.exec(elemBody))?.[1] ??
       ''
   );
 }
@@ -191,7 +191,7 @@ function parseCompositeField(elemAttrs: string, elemBody: string): Record<string
   const name = attr(elemAttrs, 'name');
   const infoObjectName = attr(elemAttrs, 'infoObjectName');
   const dimension = attr(elemAttrs, 'dimension');
-  const dimName = dimension.match(/#\/\/\/([^§]*)§/)?.[1] ?? dimension;
+  const dimName = (/#\/\/\/([^§]*)§/.exec(dimension))?.[1] ?? dimension;
   // The __KEYFIGURES dimension only exists in models that are modelled with dimensions;
   // a plain Union node carries no dimension at all. The element body always says what
   // the field is, so read that first and keep the dimension as a fallback.
@@ -267,7 +267,7 @@ function aliasOfRef(ref: string): string {
 }
 
 function parseJoinCondition(viewNodeBody: string): Record<string, unknown> | undefined {
-  const joinMatch = viewNodeBody.match(/<join\b([\s\S]*?)>([\s\S]*?)<\/join>/);
+  const joinMatch = /<join\b([\s\S]*?)>([\s\S]*?)<\/join>/.exec(viewNodeBody);
   if (!joinMatch) return undefined;
   const joinAttrs = joinMatch[1];
   const joinBody = joinMatch[2];
@@ -284,8 +284,8 @@ function parseJoinCondition(viewNodeBody: string): Record<string, unknown> | und
 }
 
 function temporalJoinDetails(xml: string, viewNodeName: string): Record<string, unknown> {
-  const aqRef = xml.match(/<temporalJoinProvider\b[^>]*type="AQ"[^>]*input="([^"]*)"/)?.[1] ?? '';
-  const cqRef = xml.match(/<temporalJoinProvider\b[^>]*type="CQ"[^>]*input="([^"]*)"/)?.[1] ?? '';
+  const aqRef = (/<temporalJoinProvider\b[^>]*type="AQ"[^>]*input="([^"]*)"/.exec(xml))?.[1] ?? '';
+  const cqRef = (/<temporalJoinProvider\b[^>]*type="CQ"[^>]*input="([^"]*)"/.exec(xml))?.[1] ?? '';
 
   const operands = [...xml.matchAll(/<temporalOperand\b([\s\S]*?)(?:\/>|>)/g)].map(m => {
     const opAttrs = m[1];
@@ -326,25 +326,25 @@ export async function bwGetCompositeProvider(
   const timestamp = result.headers['timestamp'] ?? result.headers['TIMESTAMP'] ?? '';
 
   // Root element attributes
-  const rootAttrs = xml.match(/<Composite:compositeView\b([\s\S]*?)>/)?.[1] ?? '';
+  const rootAttrs = (/<Composite:compositeView\b([\s\S]*?)>/.exec(xml))?.[1] ?? '';
   const cpName = attr(rootAttrs, 'name');
   const temporalJoinFlag = attr(rootAttrs, 'temporalJoin');
   const stackableFlag = attr(rootAttrs, 'stackable');
   const defaultNode = attr(rootAttrs, 'defaultNode');
   const aggregationBehaviour = attr(rootAttrs, 'aggregationBehaviour');
 
-  const description = decodeXmlEntities(xml.match(/<endUserTexts\b[^>]*\blabel="([^"]*)"/)?.[1] ?? '');
+  const description = decodeXmlEntities((/<endUserTexts\b[^>]*\blabel="([^"]*)"/.exec(xml))?.[1] ?? '');
 
   // tlogoProperties block (opening tag only — attributes span multiple lines)
-  const tlogoAttrs = xml.match(/<tlogoProperties\b([\s\S]*?)>/)?.[1] ?? '';
+  const tlogoAttrs = (/<tlogoProperties\b([\s\S]*?)>/.exec(xml))?.[1] ?? '';
   const responsible = attr(tlogoAttrs, 'adtcore:responsible');
   const changedAt = attr(tlogoAttrs, 'adtcore:changedAt');
   const changedBy = attr(tlogoAttrs, 'adtcore:changedBy');
-  const infoArea = stripInfoAreaSentinel(xml.match(/<infoArea>([^<]+)<\/infoArea>/)?.[1] ?? '');
-  const packageName = xml.match(/adtcore:packageRef[^>]*adtcore:name="([^"]+)"/)?.[1] ?? '';
+  const infoArea = stripInfoAreaSentinel((/<infoArea>([^<]+)<\/infoArea>/.exec(xml))?.[1] ?? '');
+  const packageName = (/adtcore:packageRef[^>]*adtcore:name="([^"]+)"/.exec(xml))?.[1] ?? '';
 
   // viewNode
-  const viewNodeMatch = xml.match(/<viewNode\b([\s\S]*?)>([\s\S]*?)<\/viewNode>/);
+  const viewNodeMatch = /<viewNode\b([\s\S]*?)>([\s\S]*?)<\/viewNode>/.exec(xml);
   const viewNodeAttrs = viewNodeMatch?.[1] ?? '';
   const viewNodeBody = viewNodeMatch?.[2] ?? '';
   const viewNodeName = attr(viewNodeAttrs, 'name');
@@ -441,10 +441,10 @@ export interface InitialInputRef {
  */
 function escapeXmlAttr(value: string): string {
   return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
 }
 
 const HANA_VIEW_TYPES = ['calculationview', 'analyticview', 'attributeview'];
@@ -454,7 +454,7 @@ const hanaViewTypes = new Map<string, string>();
 
 /** A SAP HANA view is named "<package>::<view>", the way SAP HANA itself writes it. */
 export function parseHanaViewName(providerName: string): { packageName: string; viewName: string } | undefined {
-  const m = providerName.trim().match(/^([^:\s]+)::([^:\s]+)$/);
+  const m = /^([^:\s]+)::([^:\s]+)$/.exec(providerName.trim());
   return m ? { packageName: m[1], viewName: m[2] } : undefined;
 }
 
@@ -463,7 +463,7 @@ export function buildEntityRef(providerName: string): string {
   const view = parseHanaViewName(providerName);
   if (view) {
     const type = hanaViewTypes.get(providerName.trim()) ?? HANA_VIEW_TYPES[0];
-    return `../../../hana/repository/${view.packageName.replace(/\./g, '/')}/${view.viewName}.${type}#/`;
+    return `../../../hana/repository/${view.packageName.replaceAll('.', '/')}/${view.viewName}.${type}#/`;
   }
   return `../../../infoprov_dt/a/${bwEscapeName(providerName.trim().toUpperCase())}.composite#//`;
 }
@@ -510,7 +510,7 @@ export function hanaViewFields(xml: string): SourceFieldMeta[] {
     const name = attr(m[1], 'name');
     if (!name) continue;
     const body = m[2] ?? '';
-    const type = body.match(/<inlineType\b[^>]*/)?.[0] ?? '';
+    const type = (/<inlineType\b[^>]*/.exec(body))?.[0] ?? '';
     const number = (key: string) => parseInt(attr(type, key) || '0', 10);
     // An input parameter of the view is listed as an element of its own type, with an ABAP type
     // already; BW takes its value from the field it is mapped to.
@@ -522,7 +522,7 @@ export function hanaViewFields(xml: string): SourceFieldMeta[] {
     fields.push({
       sourceName: name,
       defaultTargetName: name,
-      label: decodeXmlEntities(body.match(/<endUserTexts label="([^"]*)"/)?.[1] ?? ''),
+      label: decodeXmlEntities((/<endUserTexts label="([^"]*)"/.exec(body))?.[1] ?? ''),
       inlineTypeXml,
       dataType: attr(inlineTypeXml, 'name'),
       isKeyFigure: Boolean(aggregation) && aggregation !== 'NONE',
@@ -530,7 +530,7 @@ export function hanaViewFields(xml: string): SourceFieldMeta[] {
       outputLength: 0,
       isMetaObject: false,
       compoundParents: [],
-      parameterXml: body.match(/<Parameter\b(?:[^>/]|\/(?!>))*(?:\/>|>[\s\S]*?<\/Parameter>)/)?.[0],
+      parameterXml: (/<Parameter\b(?:[^>/]|\/(?!>))*(?:\/>|>[\s\S]*?<\/Parameter>)/.exec(body))?.[0],
     });
   }
   return fields;
@@ -703,15 +703,15 @@ export function nodeSourceFields(nodeXml: string): SourceFieldMeta[] {
       defaultTargetName: name,
       infoObjectName: attr(m[1], 'infoObjectName') || undefined,
       conversionType: attr(m[1], 'conversionType') || undefined,
-      label: decodeXmlEntities(body.match(/<endUserTexts label="([^"]*)"/)?.[1] ?? ''),
+      label: decodeXmlEntities((/<endUserTexts label="([^"]*)"/.exec(body))?.[1] ?? ''),
       inlineTypeXml,
       dataType: attr(inlineTypeXml, 'name'),
       isKeyFigure: /LocalKeyfigureProperties/.test(body),
       aggregationBehavior: attr(m[1], 'aggregationBehavior') || 'NONE',
       conversionRoutine: attr(m[1], 'conversionRoutine') || undefined,
-      fixedUnit: body.match(/<fixedUnit\b[^>]*>([^<]*)<\/fixedUnit>/)?.[1],
-      fixedCurrency: body.match(/<fixedCurrency\b[^>]*>([^<]*)<\/fixedCurrency>/)?.[1],
-      unitCurrencyRefBareName: body.match(/<unitCurrencyElement>#\/\/\/[^/<]*\/([^<]*)<\/unitCurrencyElement>/)?.[1],
+      fixedUnit: (/<fixedUnit\b[^>]*>([^<]*)<\/fixedUnit>/.exec(body))?.[1],
+      fixedCurrency: (/<fixedCurrency\b[^>]*>([^<]*)<\/fixedCurrency>/.exec(body))?.[1],
+      unitCurrencyRefBareName: (/<unitCurrencyElement>#\/\/\/[^/<]*\/([^<]*)<\/unitCurrencyElement>/.exec(body))?.[1],
       outputLength: outputLengthRaw ? parseInt(outputLengthRaw, 10) : 0,
       isMetaObject: false,
       compoundParents: [...body.matchAll(/<compoundInfoObjects?>#\/\/\/(?:[^/<]*\/)?([^<]+)<\/compoundInfoObjects?>/g)].map((c) => c[1]),
@@ -754,7 +754,7 @@ function injectBeforeAnchor(xml: string, insertXml: string, anchors: string[], f
 }
 
 function getViewNodeName(xml: string): string {
-  return xml.match(/<viewNode\b[^>]*\bname="([^"]*)"/)?.[1] ?? '';
+  return (/<viewNode\b[^>]*\bname="([^"]*)"/.exec(xml))?.[1] ?? '';
 }
 
 /**
@@ -769,7 +769,7 @@ function openViewNode(xml: string): string {
 }
 
 function getViewNodeType(xml: string): 'Join' | 'Union' | undefined {
-  const local = xml.match(/<viewNode\b[^>]*\bxsi:type="([^"]*)"/)?.[1]?.split(':').pop();
+  const local = (/<viewNode\b[^>]*\bxsi:type="([^"]*)"/.exec(xml))?.[1]?.split(':').pop();
   return local === 'JoinNode' ? 'Join' : local === 'Union' ? 'Union' : undefined;
 }
 
@@ -898,7 +898,7 @@ const AUTO_IOBJ_FOR_TYPE: Record<string, string> = { CUKY: '0CURRENCY', UNIT: '0
 const AUTO_MAP_EXCLUDED = new Set(['1ROWCOUNT', '0INFOPROV']);
 
 export function isTechnicalSourceElement(elementBody: string): boolean {
-  const props = elementBody.match(/<consumptionViewProperties\b[^>]*/)?.[0] ?? '';
+  const props = (/<consumptionViewProperties\b[^>]*/.exec(elementBody))?.[0] ?? '';
   return attr(props, 'metaObject') === 'true' || attr(props, 'objectType') === 'DPA';
 }
 
@@ -922,8 +922,8 @@ export async function fetchCompositeSourceFields(
   const path = `/sap/bw/modeling/infoprov/${bwSegUpper(providerName)}/a?view=dt`;
   const xml = (await freshRead(path, IPROV_ACCEPT)).body;
 
-  const fieldNamePrefix = xml.match(/\bfieldNamePrefix="([^"]*)"/)?.[1] ?? '';
-  const lastModified = xml.match(/<tlogoProperties\b[^>]*\badtcore:changedAt="([^"]*)"/)?.[1];
+  const fieldNamePrefix = (/\bfieldNamePrefix="([^"]*)"/.exec(xml))?.[1] ?? '';
+  const lastModified = (/<tlogoProperties\b[^>]*\badtcore:changedAt="([^"]*)"/.exec(xml))?.[1];
 
   const fields: SourceFieldMeta[] = [];
   if (fieldNamePrefix) {
@@ -946,7 +946,7 @@ async function fetchHanaViewSourceFields(
     `/sap/bw/modeling/hana/repository/${encodeURIComponent(hanaView.packageName)}/${encodeURIComponent(hanaView.viewName)}`,
     HANA_VIEW_ACCEPT,
   )).body;
-  const type = attr(viewXml.match(/<entity:Entity\b[^>]*/)?.[0] ?? '', 'objectType');
+  const type = attr((/<entity:Entity\b[^>]*/.exec(viewXml))?.[0] ?? '', 'objectType');
   if (HANA_VIEW_TYPES.includes(type)) hanaViewTypes.set(providerName.trim(), type);
   // A view has no generated field names; the prefix only says that the fields were read.
   return { fieldNamePrefix: hanaView.viewName, fields: hanaViewFields(viewXml) };
@@ -992,7 +992,7 @@ function buildSourceFieldMeta(
   infoObjectName: string | undefined
 ): SourceFieldMeta {
   const inlineTypeXml = compositeInlineType(body);
-  const unitCurrencyRaw = body.match(/<unitCurrencyElement>([^<]*)<\/unitCurrencyElement>/)?.[1];
+  const unitCurrencyRaw = (/<unitCurrencyElement>([^<]*)<\/unitCurrencyElement>/.exec(body))?.[1];
   const outputLengthRaw = attr(elemAttrs, 'outputLength');
   const ownPrefix = `${fieldNamePrefix}-`;
 
@@ -1001,14 +1001,14 @@ function buildSourceFieldMeta(
     defaultTargetName: fieldBased ? name.slice(fieldNamePrefix.length + 1) : name,
     infoObjectName,
     conversionType: attr(elemAttrs, 'conversionType') || undefined,
-    label: decodeXmlEntities(body.match(/<endUserTexts label="([^"]*)"/)?.[1] ?? ''),
+    label: decodeXmlEntities((/<endUserTexts label="([^"]*)"/.exec(body))?.[1] ?? ''),
     inlineTypeXml,
     dataType: attr(inlineTypeXml, 'name'),
     isKeyFigure: /LocalKeyfigureProperties/.test(body),
     aggregationBehavior: attr(elemAttrs, 'aggregationBehavior') || 'NONE',
     conversionRoutine: attr(elemAttrs, 'conversionRoutine') || undefined,
-    fixedUnit: body.match(/<fixedUnit\b[^>]*>([^<]*)<\/fixedUnit>/)?.[1],
-    fixedCurrency: body.match(/<fixedCurrency\b[^>]*>([^<]*)<\/fixedCurrency>/)?.[1],
+    fixedUnit: (/<fixedUnit\b[^>]*>([^<]*)<\/fixedUnit>/.exec(body))?.[1],
+    fixedCurrency: (/<fixedCurrency\b[^>]*>([^<]*)<\/fixedCurrency>/.exec(body))?.[1],
     unitCurrencyRefBareName: unitCurrencyRefBareName(unitCurrencyRaw, fieldNamePrefix),
     outputLength: outputLengthRaw ? parseInt(outputLengthRaw, 10) : 0,
     isMetaObject: isTechnicalSourceElement(body),
@@ -1094,8 +1094,7 @@ function infoObjectTargetElementXml(
   if (inlineType) iobjLines.push(`    ${inlineType}`);
   iobjLines.push(...fixedLines);
   iobjLines.push(...infoObjectLocalPropertiesLines(field, authorizationLine));
-  iobjLines.push(`    <associationType>1</associationType>`);
-  iobjLines.push(`  </element>`);
+  iobjLines.push(`    <associationType>1</associationType>`, `  </element>`);
   return iobjLines.join('\n');
 }
 
@@ -1248,7 +1247,7 @@ function withBroughtAlongMappings(
 ): { mappings: FieldMapping[]; compounding: CompoundingMapping[] } {
   const fedByOthers = (target: string) =>
     [...existingXml.matchAll(/<input\b[^>]*>[\s\S]*?<\/input>/g)].some((block) =>
-      attr(block[0].match(/<input\b[^>]*>/)?.[0] ?? '', 'alias') !== ownAlias &&
+      attr((/<input\b[^>]*>/.exec(block[0]))?.[0] ?? '', 'alias') !== ownAlias &&
       [...block[0].matchAll(/<mapping\b[^>]*>/g)].some((mapping) => attr(mapping[0], 'targetName') === target));
   const ctx: BroughtAlongContext = {
     mappings: [...requested],
@@ -1330,7 +1329,7 @@ function resolveMappings(
   const ctx: NewElementContext = {
     existingXml,
     nodeName,
-    cpUpper: existingXml.match(/<Composite:compositeView\b[^>]*\bname="([^"]*)"/)?.[1] ?? '',
+    cpUpper: (/<Composite:compositeView\b[^>]*\bname="([^"]*)"/.exec(existingXml))?.[1] ?? '',
     defaults,
     directNames: directlyUsedNames(existingXml),
     groups: new Set<string>(),
@@ -1354,7 +1353,7 @@ function resolveMappings(
       );
     }
     mappingsXml.push(buildTypeMappingXml(target, field.sourceName));
-    const elementRe = new RegExp(`<element\\b[^>]*\\bname="${escapeRegex(target)}"`);
+    const elementRe = new RegExp(String.raw`<element\b[^>]*\bname="${escapeRegex(target)}"`);
     const exists = elementRe.test(existingXml) || newElementsXml.some((block) => elementRe.test(block));
     if (!exists) newElementsXml.push(newTargetElementXml(ctx, m, field, target));
   }
@@ -1382,7 +1381,7 @@ function shortenTargetName(name: string): string {
 
 function dedupeTargetName(desired: string, existingXml: string, usedInBatch: Set<string>): string {
   const exists = (name: string) =>
-    usedInBatch.has(name) || new RegExp(`<element\\b[^>]*\\bname="${escapeRegex(name)}"`).test(existingXml);
+    usedInBatch.has(name) || new RegExp(String.raw`<element\b[^>]*\bname="${escapeRegex(name)}"`).test(existingXml);
   if (!exists(desired)) return desired;
   const stem = desired.slice(0, MAX_ELEMENT_NAME_LENGTH - 2);
   let n = 0;
@@ -1409,7 +1408,7 @@ function buildAutoMappings(
   // reused; suffixing past it would leave an empty duplicate of the same InfoObject behind.
   const fedByOthers = new Set(
     [...existingXml.matchAll(/<input\b[^>]*>[\s\S]*?<\/input>/g)]
-      .filter((m) => attr(m[0].match(/<input\b[^>]*>/)?.[0] ?? '', 'alias') !== ownAlias)
+      .filter((m) => attr((/<input\b[^>]*>/.exec(m[0]))?.[0] ?? '', 'alias') !== ownAlias)
       .flatMap((m) => [...m[0].matchAll(/<mapping\b[^>]*>/g)].map((mapping) => attr(mapping[0], 'targetName'))),
   );
   const taken = [...fedByOthers].map((name) => `<element name="${name}"`).join('');
@@ -1427,7 +1426,7 @@ function buildAutoMappings(
 /** Next free alias for a view node and provider type, continuing BW's own numbering. */
 function nextInputAlias(xml: string, nodeName: string, providerType: string): string {
   const type = HANA_VIEW_TYPES.includes(providerType.trim()) ? providerType.trim() : providerType.trim().toUpperCase();
-  const re = new RegExp(`alias="${escapeRegex(nodeName)}\\.${escapeRegex(type)}\\.(\\d+)"`, 'g');
+  const re = new RegExp(String.raw`alias="${escapeRegex(nodeName)}\.${escapeRegex(type)}\.(\d+)"`, 'g');
   let max = 0;
   let m: RegExpExecArray | null;
   while ((m = re.exec(xml)) !== null) max = Math.max(max, parseInt(m[1], 10));
@@ -1436,14 +1435,13 @@ function nextInputAlias(xml: string, nodeName: string, providerType: string): st
 
 /** Extracts the source provider name from an input's entity reference. */
 export function extractProviderNameFromInput(inputBlock: string): string | undefined {
-  const view = inputBlock.match(
-    /<entity>(?:[^<]*hana\/repository\/)?([^<#]+)\/([^<#/]+)\.(calculationview|analyticview|attributeview)#\/<\/entity>/);
+  const view = /<entity>(?:[^<]*hana\/repository\/)?([^<#]+)\/([^<#/]+)\.(calculationview|analyticview|attributeview)#\/<\/entity>/.exec(inputBlock);
   if (view) {
-    const name = `${view[1].replace(/\//g, '.')}::${view[2]}`;
+    const name = `${view[1].replaceAll('/', '.')}::${view[2]}`;
     hanaViewTypes.set(name, view[3]);
     return name;
   }
-  const escaped = inputBlock.match(/(?:infoprov_dt\/a\/)?([A-Za-z0-9_$!]+)\.composite#\/\//)?.[1];
+  const escaped = (/(?:infoprov_dt\/a\/)?([A-Za-z0-9_$!]+)\.composite#\/\//.exec(inputBlock))?.[1];
   return escaped ? bwUnescapeName(escaped) : undefined;
 }
 
@@ -1511,7 +1509,7 @@ function removeInputBlock(xml: string, inputAlias: string | undefined, cpUpper: 
   const alias = (inputAlias ?? '').trim();
   if (!alias) throw new Error('remove_input requires inputAlias.');
   const inputRegex = new RegExp(
-    `[ \\t]*<input\\b[^>]*\\balias="${escapeRegex(alias)}"[^>]*>[\\s\\S]*?<\\/input>\\n?`
+    String.raw`[ \t]*<input\b[^>]*\balias="${escapeRegex(alias)}"[^>]*>[\s\S]*?<\/input>\n?`
   );
   if (!inputRegex.test(xml)) {
     return JSON.stringify({
@@ -1651,7 +1649,7 @@ export function replaceInput(
     `  </input>`;
   let out = xml.replace(block, () => newBlock);
 
-  out = out.replace(/<join\b([^>]*)>([\s\S]*?)<\/join>/g, (join, head: string, body: string) => {
+  out = out.replaceAll(/<join\b([^>]*)>([\s\S]*?)<\/join>/g, (join, head: string, body: string) => {
     const isLeft = attr(head, 'leftInput').replace(/^.*\//, '') === alias;
     const isRight = attr(head, 'rightInput').replace(/^.*\//, '') === alias;
     if (!isLeft && !isRight) return join;
@@ -1669,7 +1667,7 @@ export function replaceInput(
     let newBody = body;
     let newHead = head;
     const swap = (name: string) =>
-      newHead.replace(new RegExp(`(\\b${name}="[^"]*/)${escapeRegex(alias)}"`), (_all, lead: string) => `${lead}${by.alias}"`);
+      newHead.replace(new RegExp(String.raw`(\b${name}="[^"]*/)${escapeRegex(alias)}"`), (_all, lead: string) => `${lead}${by.alias}"`);
     if (isLeft) {
       newBody = side('leftElementName', newBody);
       newHead = swap('leftInput');
@@ -1864,7 +1862,7 @@ export async function bwUpdateCompositeProviderMapping(
   let xml = cpResult.body;
 
   const inputMatch = new RegExp(
-    `<input\\b[^>]*\\balias="${escapeRegex(alias)}"[^>]*>[\\s\\S]*?<\\/input>`
+    String.raw`<input\b[^>]*\balias="${escapeRegex(alias)}"[^>]*>[\s\S]*?<\/input>`
   ).exec(xml);
   if (!inputMatch) {
     return JSON.stringify({
@@ -1894,10 +1892,10 @@ export async function bwUpdateCompositeProviderMapping(
 
   // Keep the input's opening tag and entity reference, replace only the mapping list.
   const dateElements = inputDateElements(
-    xml.match(new RegExp(`<input\\b[^>]*\\balias="${escapeRegex(alias)}"[^>]*>[\\s\\S]*?<\\/input>`))?.[0] ?? '');
+    (new RegExp(String.raw`<input\b[^>]*\balias="${escapeRegex(alias)}"[^>]*>[\s\S]*?<\/input>`).exec(xml))?.[0] ?? '');
   xml = xml.replace(
     new RegExp(
-      `(<input\\b[^>]*\\balias="${escapeRegex(alias)}"[^>]*>\\s*(?:<entity>[^<]*<\\/entity>|<nodeRef\\b[^>]*>[^<]*<\\/nodeRef>))[\\s\\S]*?(<\\/input>)`
+      String.raw`(<input\b[^>]*\balias="${escapeRegex(alias)}"[^>]*>\s*(?:<entity>[^<]*<\/entity>|<nodeRef\b[^>]*>[^<]*<\/nodeRef>))[\s\S]*?(<\/input>)`
     ),
     (_all, head: string, tail: string) => `${head}\n${mappingsXml.join('\n')}\n  ${dateElements}${tail}`
   );
@@ -1954,7 +1952,7 @@ export async function bwUpdateCompositeProviderSettings(
   let xml = cpResult.body;
 
   const setRootAttr = (source: string, name: string, value: string): string => {
-    const existing = new RegExp(`\\b${name}="[^"]*"`);
+    const existing = new RegExp(String.raw`\b${name}="[^"]*"`);
     return existing.test(source)
       ? source.replace(existing, `${name}="${value}"`)
       : source.replace(/(<Composite:compositeView\b(?:[^>]|\n)*?)(\s*>)/, `$1 ${name}="${value}"$2`);
@@ -2011,14 +2009,12 @@ async function putModel(
 
 /** The `<element>` block of one CompositeProvider field, taken from the view node only. */
 function findViewElement(xml: string, fieldName: string): string | undefined {
-  const viewNode = xml.match(/<viewNode\b[\s\S]*?<\/viewNode>/)?.[0] ?? '';
-  return viewNode.match(
-    new RegExp(`<element\\b[^>]*\\bname="${escapeRegex(fieldName)}"[^>]*?(?:\\/>|>[\\s\\S]*?<\\/element>)`)
-  )?.[0];
+  const viewNode = (/<viewNode\b[\s\S]*?<\/viewNode>/.exec(xml))?.[0] ?? '';
+  return (new RegExp(String.raw`<element\b[^>]*\bname="${escapeRegex(fieldName)}"[^>]*?(?:\/>|>[\s\S]*?<\/element>)`).exec(viewNode))?.[0];
 }
 
 function setElementAttr(openTag: string, key: string, value: string): string {
-  const existing = new RegExp(`\\s${key}="[^"]*"`);
+  const existing = new RegExp(String.raw`\s${key}="[^"]*"`);
   return existing.test(openTag)
     ? openTag.replace(existing, ` ${key}="${value}"`)
     : openTag.replace(/^(<element\b)/, `$1 ${key}="${value}"`);
@@ -2068,7 +2064,7 @@ function applyFieldGroup(ctx: FieldsUpdateContext, edit: FieldEdit, dimension: s
 /** Switch the name usage of a field; returns why the field is skipped, if it is. */
 function applyFieldNameUsage(ctx: FieldsUpdateContext, edit: FieldEdit, nameUsage: NameUsage): string | undefined {
   const infoObjectName = attr(edit.openTag, 'infoObjectName');
-  const inlineType = edit.element.match(/<inlineType\b[^>]*\/>/)?.[0];
+  const inlineType = (/<inlineType\b[^>]*\/>/.exec(edit.element))?.[0];
   if (!infoObjectName) return 'a plain field without an InfoObject has no name usage to switch';
   if (!inlineType) return 'the element carries no inlineType; remove and re-add the field';
   if (nameUsage === 'direct') {
@@ -2091,10 +2087,10 @@ function applyFieldNameUsage(ctx: FieldsUpdateContext, edit: FieldEdit, nameUsag
 
 /** Set the description of a field; returns why the field is skipped, if it is. */
 function applyFieldDescription(edit: FieldEdit, description: string): string | undefined {
-  const label = description.trim().replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const label = description.trim().replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
   // The text of a field is a local property: the server puts the InfoObject text back into
   // <endUserTexts> and drops a text there on a field without one.
-  const local = edit.newElement.match(/<localProperties\b([^>]*?)(?:\/>|>([\s\S]*?)<\/localProperties>)/);
+  const local = /<localProperties\b([^>]*?)(?:\/>|>([\s\S]*?)<\/localProperties>)/.exec(edit.newElement);
   if (local) {
     const inner = (local[2] ?? '').replace(/<descriptions\b[^>]*\/>/, '');
     const own = label ? `<descriptions label="${label}"/>` : '';
@@ -2102,7 +2098,7 @@ function applyFieldDescription(edit: FieldEdit, description: string): string | u
   } else if (attr(edit.openTag, 'infoObjectName')) {
     return 'the element carries no local properties to hold a description of its own';
   } else {
-    const texts = edit.newElement.match(/<endUserTexts\b[^>]*\/>/)?.[0];
+    const texts = (/<endUserTexts\b[^>]*\/>/.exec(edit.newElement))?.[0];
     const openTag = edit.openTag;
     edit.newElement = texts
       ? edit.newElement.replace(texts, () => `<endUserTexts label="${label}"/>`)
@@ -2116,7 +2112,7 @@ function applyFieldDescription(edit: FieldEdit, description: string): string | u
 function applyFieldRename(ctx: FieldsUpdateContext, edit: FieldEdit, newName: string): string | undefined {
   // A field that is exposed under the name of its InfoObject is found by queries under that
   // name; it keeps it until the name usage is switched, which the same call may do.
-  const inline = edit.newElement.match(/<inlineType\b[^>]*\/>/)?.[0] ?? '';
+  const inline = (/<inlineType\b[^>]*\/>/.exec(edit.newElement))?.[0] ?? '';
   if (attr(inline, 'globalElementName')) {
     return `it is exposed under the InfoObject name ${attr(inline, 'globalElementName')}; switch name_usage to "unique_name" first`;
   }
@@ -2149,8 +2145,8 @@ function commitFieldEdit(ctx: FieldsUpdateContext, edit: FieldEdit): void {
     // Everything that points at the field: the mappings of every input, and the references of
     // other fields to it (unit or currency, compounding).
     ctx.xml = ctx.xml
-      .replace(new RegExp(`(<mapping\\b[^>]*\\btargetName=")${escapeRegex(field)}(")`, 'g'), `$1${ctx.newName}$2`)
-      .replace(new RegExp(`(#\\/\\/\\/[^/<"]+\\/)${escapeRegex(field)}(?=[<"])`, 'g'), `$1${ctx.newName}`);
+      .replace(new RegExp(String.raw`(<mapping\b[^>]*\btargetName=")${escapeRegex(field)}(")`, 'g'), `$1${ctx.newName}$2`)
+      .replace(new RegExp(String.raw`(#\/\/\/[^/<"]+\/)${escapeRegex(field)}(?=[<"])`, 'g'), `$1${ctx.newName}`);
   }
 }
 
@@ -2183,7 +2179,7 @@ export async function bwUpdateCompositeProviderFields(
       skipped.push({ field, reason: `not a field of CompositeProvider ${cpUpper}` });
       continue;
     }
-    const openTag = element.match(/^<element\b[^>]*?\/?>/)?.[0] ?? '';
+    const openTag = (/^<element\b[^>]*?\/?>/.exec(element))?.[0] ?? '';
     const edit: FieldEdit = { field, element, openTag, newOpen: openTag, newElement: element, result: { field } };
     const reason = applyFieldEdits(ctx, edit);
     if (reason) {
@@ -2213,7 +2209,7 @@ export async function bwUpdateCompositeProviderFields(
 
 /** The inputs of the view node with what the temporal join needs to know about their providers. */
 async function temporalInputsOf(xml: string): Promise<{ nodeName: string; nodeType: string; inputs: TemporalInput[] }> {
-  const node = xml.match(/<viewNode\b([^>]*)>[\s\S]*?<\/viewNode>/);
+  const node = /<viewNode\b([^>]*)>[\s\S]*?<\/viewNode>/.exec(xml);
   if (!node) throw new Error('The CompositeProvider has no view node.');
   const inputs: TemporalInput[] = [];
   for (const m of node[0].matchAll(/<input\b([^>]*)>[\s\S]*?<\/input>/g)) {
@@ -2285,7 +2281,7 @@ function applyTemporalInputChoice(
       `update_temporal_join needs input_alias for time_dependent_fields, valid_from_field, valid_to_field and key_date_field. ` +
       `Inputs of ${cpUpper}: ${inputs.map((i) => i.alias).join(', ') || '(none)'}.`);
   }
-  const choice = { ...(choices.get(input.alias) ?? {}) };
+  const choice = { ...choices.get(input.alias) };
   if (opts.timeDependentFields !== undefined) {
     if (input.kind !== 'IOBJ' || !input.timeDependent) {
       throw new Error(`time_dependent_fields applies to a characteristic with time-dependent attributes; ${input.providerName} (${input.alias}) is not one.`);
@@ -2389,14 +2385,14 @@ const FILTER_ELEMENT = /<filterExpression\b(?:[^>\/]|\/(?!>))*(?:\/>|>[\s\S]*?<\
  * between the fields and the inputs of the node; an empty expression removes it.
  */
 export function setNodeFilter(xml: string, expression: string): { xml: string; changed: boolean; previous: string } {
-  const node = xml.match(/<viewNode\b[\s\S]*?<\/viewNode>/)?.[0];
+  const node = (/<viewNode\b[\s\S]*?<\/viewNode>/.exec(xml))?.[0];
   if (!node) throw new Error('The CompositeProvider has no view node.');
-  const existing = node.match(FILTER_ELEMENT)?.[0];
-  const decode = (text: string) => text.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+  const existing = (FILTER_ELEMENT.exec(node))?.[0];
+  const decode = (text: string) => text.replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&quot;', '"').replaceAll('&apos;', "'").replaceAll('&amp;', '&');
   const previous = decode(existing?.match(/<formula>([\s\S]*?)<\/formula>/)?.[1] ?? '');
-  const wanted = expression.replace(/\r/g, '').trim();
+  const wanted = expression.replaceAll('\r', '').trim();
   if (wanted === previous.trim()) return { xml, changed: false, previous };
-  const escaped = wanted.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const escaped = wanted.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
   const element = wanted ? `<filterExpression language="SQL"><formula>${escaped}</formula></filterExpression>` : '';
   let newNode = existing ? node.replace(existing, () => '') : node;
   if (element) {
@@ -2438,7 +2434,7 @@ export async function bwUpdateCompositeProviderFilter(
   // The server accepts a document and can leave the filter out; the stored one is reported.
   const saved = (await readModel(compositeProviderName)).body;
   const stored = setNodeFilter(saved, '').previous;
-  const wanted = expression.replace(/\r/g, '').trim();
+  const wanted = expression.replaceAll('\r', '').trim();
   if (stored.trim() !== wanted) {
     return JSON.stringify({
       success: false,
@@ -2498,7 +2494,7 @@ export async function bwUpdateCompositeProviderGroup(
       throw new Error(`CompositeProvider ${cpUpper} already has a field group "${newName}".`);
     }
     xml = xml.replace(
-      new RegExp(`<dimension\\b[^>]*\\bname="${escapeRegex(group)}"[^>]*?(?:\\/>|>[\\s\\S]*?<\\/dimension>)`),
+      new RegExp(String.raw`<dimension\b[^>]*\bname="${escapeRegex(group)}"[^>]*?(?:\/>|>[\s\S]*?<\/dimension>)`),
       () => declaration
     );
     if (newName) xml = xml.split(`dimension="${groupRef(group)}"`).join(`dimension="${groupRef(newName)}"`);
@@ -2565,7 +2561,7 @@ export function withNavigationAttributes(
   let xml = elementXml.replace(/^(<element\b[^>]*?)\s*\/>$/, '$1></element>');
   for (const name of disable) {
     xml = xml.replace(
-      new RegExp(`\\s*<navigationAttribute\\b[^>]*\\binfoObjectName="${escapeRegex(name)}"[^>]*?(?:\\/>|>[\\s\\S]*?<\\/navigationAttribute>)`),
+      new RegExp(String.raw`\s*<navigationAttribute\b[^>]*\binfoObjectName="${escapeRegex(name)}"[^>]*?(?:\/>|>[\s\S]*?<\/navigationAttribute>)`),
       ''
     );
   }
@@ -2624,7 +2620,7 @@ export function localNavigationAttributeName(navigationAttribute: string, used: 
  * not exposed under its InfoObject name needs them, otherwise activation asks for one.
  */
 export function withLocalNavigationAttributeNames(elementXml: string, used: Set<string>): string {
-  return elementXml.replace(
+  return elementXml.replaceAll(
     /<navigationAttribute\b([^>]*?)(?:\/>|>([\s\S]*?)<\/navigationAttribute>)/g,
     (whole, attrs: string, body: string | undefined) => {
       if (body?.includes('<alias>')) return whole;
@@ -2644,10 +2640,10 @@ export function withLocalNavigationAttributeNames(elementXml: string, used: Set<
  * with virtualNavigationAttributes; any other source must list the attribute as a field.
  */
 export function sourceSupportsNavigationAttribute(sourceViewXml: string, navigationAttribute: string): boolean {
-  const root = sourceViewXml.match(/<Composite:infoprovider\b[^>]*/)?.[0] ?? '';
+  const root = (/<Composite:infoprovider\b[^>]*/.exec(sourceViewXml))?.[0] ?? '';
   if (attr(root, 'virtualNavigationAttributes') === 'true') return true;
   const escaped = escapeRegex(navigationAttribute);
-  return new RegExp(`<element\\b[^>]*\\b(?:name|infoObjectName)="(?:[^"]*-)?${escaped}"`).test(sourceViewXml);
+  return new RegExp(String.raw`<element\b[^>]*\b(?:name|infoObjectName)="(?:[^"]*-)?${escaped}"`).test(sourceViewXml);
 }
 
 /**
@@ -2677,7 +2673,7 @@ export async function bwUpdateCompositeProviderNavigationAttributes(
 
   const element = findViewElement(xml, field);
   if (!element) throw new Error(`${field} is not a field of CompositeProvider ${cpUpper}.`);
-  const base = attr(element.match(/^<element\b[^>]*/)?.[0] ?? '', 'infoObjectName');
+  const base = attr((/^<element\b[^>]*/.exec(element))?.[0] ?? '', 'infoObjectName');
   if (!base) throw new Error(`${field} is a plain field without an InfoObject, so it has no navigation attributes.`);
 
   const iobjXml = (await freshRead(`/sap/bw/modeling/iobj/${bwSeg(base)}/a`, MEDIA_TYPES['iobj'])).body;
@@ -2753,9 +2749,9 @@ function requestedNavigationAttributes(
 /** The part providers that feed the field but cannot deliver the given navigation attributes. */
 async function unsupportedNavigationParts(xml: string, field: string, changed: string[]): Promise<UnsupportedPart[]> {
   const unsupported: UnsupportedPart[] = [];
-  const viewNode = xml.match(/<viewNode\b[\s\S]*?<\/viewNode>/)?.[0] ?? '';
+  const viewNode = (/<viewNode\b[\s\S]*?<\/viewNode>/.exec(xml))?.[0] ?? '';
   for (const im of viewNode.matchAll(/<input\b([^>]*)>([\s\S]*?)<\/input>/g)) {
-    const mapsField = new RegExp(`<mapping\\b[^>]*\\btargetName="${escapeRegex(field)}"`).test(im[2]);
+    const mapsField = new RegExp(String.raw`<mapping\b[^>]*\btargetName="${escapeRegex(field)}"`).test(im[2]);
     const provider = extractProviderNameFromInput(im[2]);
     // A SAP HANA view has no BW provider view; BW resolves the attribute through the InfoObject.
     if (!mapsField || !provider || parseHanaViewName(provider)) continue;
@@ -2803,15 +2799,15 @@ export function joinOperatorOf(pair: JoinKeyPair): string {
 function findJoinBetween(xml: string, viewNodeName: string, left: string, right: string): RegExpMatchArray | null {
   const leftRef = escapeRegex(`#///${viewNodeName}/${left}`);
   const rightRef = escapeRegex(`#///${viewNodeName}/${right}`);
-  return xml.match(new RegExp(
-    `[ \\t]*<join\\b(?=[^>]*\\bleftInput="${leftRef}")(?=[^>]*\\brightInput="${rightRef}")` +
+  return new RegExp(
+    String.raw`[ \t]*<join\b(?=[^>]*\bleftInput="${leftRef}")(?=[^>]*\brightInput="${rightRef}")` +
     `[^>]*(?:\\/>|>[\\s\\S]*?<\\/join>)\\n?`
-  ));
+  ).exec(xml);
 }
 
 /** The whole `<input>` block of one alias. */
 function inputBlockOf(xml: string, alias: string): string | undefined {
-  return xml.match(new RegExp(`<input\\b[^>]*\\balias="${escapeRegex(alias)}"[^>]*>[\\s\\S]*?<\\/input>`))?.[0];
+  return (new RegExp(String.raw`<input\b[^>]*\balias="${escapeRegex(alias)}"[^>]*>[\s\S]*?<\/input>`).exec(xml))?.[0];
 }
 
 /** Target elements one source field of an input is mapped onto. */
@@ -2922,9 +2918,7 @@ async function resolveInputProviderMeta(
   alias: string,
   cpUpper: string
 ): Promise<{ providerName: string; fields: SourceFieldMeta[] }> {
-  const inputMatch = xml.match(
-    new RegExp(`<input\\b[^>]*\\balias="${escapeRegex(alias)}"[^>]*>[\\s\\S]*?<\\/input>`)
-  );
+  const inputMatch = new RegExp(String.raw`<input\b[^>]*\balias="${escapeRegex(alias)}"[^>]*>[\s\S]*?<\/input>`).exec(xml);
   if (!inputMatch) throw new Error(`Could not find input ${alias} in CompositeProvider ${cpUpper}.`);
   const source = await inputSource(inputMatch[0]);
   if (!source) throw new Error(`Could not determine the source InfoProvider for input ${alias}.`);
@@ -3181,7 +3175,7 @@ export async function bwRemoveCompositeProviderJoin(
   // CompositeProvider starts with.
   const current = findJoinBetween(xml, viewNodeName, left, right)?.[0] ?? existing[0];
   const lastJoin = (xml.match(/<join\b/g) ?? []).length <= 1;
-  const joinType = current.match(/\bjoinType="([^"]*)"/)?.[1] ?? 'inner';
+  const joinType = (/\bjoinType="([^"]*)"/.exec(current))?.[1] ?? 'inner';
   xml = xml.replace(
     current,
     lastJoin

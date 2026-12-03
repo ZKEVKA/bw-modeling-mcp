@@ -1,8 +1,8 @@
 import axios, { AxiosInstance, AxiosResponse } from 'axios';
-import http from 'http';
-import https from 'https';
-import { createHash, randomUUID } from 'crypto';
-import * as fs from 'fs';
+import http from 'node:http';
+import https from 'node:https';
+import { createHash, randomUUID } from 'node:crypto';
+import * as fs from 'node:fs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { currentClient } from './request-context.js';
 // Value import, but no cycle at runtime: platform.ts takes BwClient as a type only.
@@ -111,7 +111,7 @@ function resolveMediaType(type: string): string {
 
 /** `application/vnd.sap.bw.modeling.adso-v1_2_0+xml` → `{ prefix, major, minor }`. */
 function splitMediaType(mediaType: string): { prefix: string; major: number; minor: number } | null {
-  const m = mediaType.trim().match(/^(.*-v)(\d+)_(\d+)_\d+\+xml$/);
+  const m = /^(.*-v)(\d+)_(\d+)_\d+\+xml$/.exec(mediaType.trim());
   return m ? { prefix: m[1], major: parseInt(m[2]), minor: parseInt(m[3]) } : null;
 }
 
@@ -162,12 +162,12 @@ export function expandAccept(accept: string): string {
  * double slash in the URL path and the resource is never reached.
  */
 export function bwEscapeName(name: string): string {
-  return name.replace(/\//g, '$').replace(/:/g, '!');
+  return name.replaceAll('/', '$').replaceAll(':', '!');
 }
 
 /** Reverse of `bwEscapeName`: turns a name read from a URI or entity reference back into its BW form. */
 export function bwUnescapeName(name: string): string {
-  return name.replace(/\$/g, '/').replace(/!/g, ':');
+  return name.replaceAll('$', '/').replaceAll('!', ':');
 }
 
 /**
@@ -229,7 +229,7 @@ export function bwHttpError(label: string, status: number, data: unknown): Error
   const isHtml = /^\s*(?:<!DOCTYPE\s+html|<html\b)/i.test(body) || /<title>\s*Logon Error/i.test(body);
   if (!isHtml) return new Error(`${label} → HTTP ${status}\n${body}`);
 
-  const path = label.match(/\/sap\/\S+/)?.[0]?.split('?')[0];
+  const path = (/\/sap\/\S+/.exec(label))?.[0]?.split('?')[0];
   const isBw4Path = path ? /\/sap\/(?:bc\/http\/sap\/)?bw4\//.test(path) : false;
   if (status === 404 && isBw4Path) {
     return new Error(
@@ -247,7 +247,7 @@ export function bwHttpError(label: string, status: number, data: unknown): Error
   // Anything else: the page title is the only part of it worth keeping. The ICF titles its
   // page "Logon Error Message" whatever went wrong, so it is quoted as the server's wording
   // rather than presented as the cause.
-  const title = body.match(/<title>([^<]*)<\/title>/i)?.[1]?.trim();
+  const title = (/<title>([^<]*)<\/title>/i.exec(body))?.[1]?.trim();
   // A runtime error in the handler: the service was reached and failed, so naming an
   // inactive service would send the caller to the wrong place.
   if (status >= 500 && title && !/Logon Error/i.test(title)) {
@@ -479,7 +479,7 @@ export async function withSessionScope<T>(fn: () => Promise<T>): Promise<T> {
 
 /** Resolves once every logoff started so far has finished. */
 export async function sessionsClosed(): Promise<void> {
-  await Promise.all([...pendingLogoffs]);
+  await Promise.all(pendingLogoffs);
 }
 
 /**
@@ -513,14 +513,14 @@ export function trackSessionsForProcess(): void {
 }
 
 export class BwClient {
-  private http: AxiosInstance;
+  private readonly http: AxiosInstance;
   private csrfToken: string | null = null;
   private csrfTokenFetchedAt: number = 0;
   /** In-flight token fetch, shared by every caller that asks while it runs. */
   private csrfFetch: Promise<void> | null = null;
   // SAP sessions time out after ~5 minutes of inactivity; refresh the token before that.
   private static readonly CSRF_TOKEN_TTL_MS = 4 * 60 * 1000;
-  private cookies: Map<string, string> = new Map();
+  private readonly cookies: Map<string, string> = new Map();
   // Basic Auth is only sent during the initial CSRF fetch to establish the session.
   // All subsequent requests use the session cookie only — sending Basic Auth on PUT
   // causes SAP to create a new stateless session, invalidating the lock handle.
@@ -840,7 +840,7 @@ export class BwClient {
     }
     const token = response.headers['x-csrf-token'] as string | undefined;
     if (!token || token.toLowerCase() === 'fetch') {
-      const detail = String(response.data ?? '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200);
+      const detail = String(response.data ?? '').replaceAll(/<[^>]+>/g, ' ').replaceAll(/\s+/g, ' ').trim().slice(0, 200);
       throw new Error(
         `Failed to fetch CSRF token (HTTP ${response.status})${detail ? `: ${detail}` : ''}. ${this.csrfFailureHint()}`
       );
@@ -977,7 +977,7 @@ export class BwClient {
     if (this.frozenCookies.has('sap-contextid')) return;
     this.cookies.delete('sap-contextid');
     for (const name of [...this.cookies.keys()]) {
-      if (/^SAP_SESSIONID_/.test(name) && !this.frozenCookies.has(name)) this.cookies.delete(name);
+      if (name.startsWith("SAP_SESSIONID_") && !this.frozenCookies.has(name)) this.cookies.delete(name);
     }
     this.clearCsrfToken();
   }
@@ -1036,7 +1036,7 @@ export class BwClient {
     }
     const body = response.data as string;
     // lockHandle is in <LOCK_HANDLE>...</LOCK_HANDLE> in the response body
-    const match = body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/);
+    const match = /<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(body);
     if (!match) {
       throw new Error(`No <LOCK_HANDLE> in lock response body:\n${body}`);
     }
@@ -1161,7 +1161,7 @@ export class BwClient {
       throw bwHttpError(`Delete-lock ${type}/${name}`, response.status, response.data);
     }
     const body = response.data as string;
-    const match = body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/);
+    const match = /<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(body);
     if (!match) {
       throw new Error(`No <LOCK_HANDLE> in delete-lock response:\n${body}`);
     }
@@ -1556,7 +1556,7 @@ export class BwClient {
     // approach captured only the first accept per collection, which silently
     // skipped the +xml variant whenever a +json entry was listed first (e.g. iobj).
     const extractVersion = (mt: string): number => {
-      const m = mt.match(/-v(\d+)_(\d+)_(\d+)\+xml$/);
+      const m = /-v(\d+)_(\d+)_(\d+)\+xml$/.exec(mt);
       return m ? parseInt(m[1]) * 10000 + parseInt(m[2]) * 100 + parseInt(m[3]) : 0;
     };
     const segments = xml.split(/(?=<app:collection\s)/);
@@ -1567,7 +1567,7 @@ export class BwClient {
     // those the highest version wins rather than whichever comes last.
     const discovered = new Set<string>();
     for (const segment of segments) {
-      const hrefMatch = segment.match(/^<app:collection\b[^>]*?\shref="([^"]+)"/);
+      const hrefMatch = /^<app:collection\b[^>]*?\shref="([^"]+)"/.exec(segment);
       if (!hrefMatch) continue;
       // Extract last URL segment as the key (e.g. ".../adso" → "adso"), then map the
       // release-specific spelling of that segment onto the key the server addresses.
@@ -1639,7 +1639,7 @@ export class BwClient {
       throw bwHttpError(`ADT LOCK ${classEncoded}`, response.status, response.data);
     }
     const body = response.data as string;
-    const match = body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/);
+    const match = /<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(body);
     if (!match) {
       throw new Error(`No <LOCK_HANDLE> in ADT lock response:\n${body}`);
     }
@@ -1870,7 +1870,7 @@ export async function resolveMasterSystem(client: BwClient): Promise<string> {
   if (masterSystemCache) return masterSystemCache;
   try {
     const { body } = await client.get('/sap/bw/modeling/repo/is/systeminfo', 'application/xml');
-    const logsys = body.match(/name="system\.logsys"\s+value="([^"]*)"/)?.[1];
+    const logsys = (/name="system\.logsys"\s+value="([^"]*)"/.exec(body))?.[1];
     if (logsys && /^[A-Z0-9]{3}/.test(logsys)) {
       masterSystemCache = logsys.slice(0, 3);
       return masterSystemCache;
@@ -1896,11 +1896,11 @@ export function stripInfoAreaSentinel(infoArea: string): string {
 
 export function decodeXmlEntities(value: string): string {
   return value
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&');
+    .replaceAll('&quot;', '"')
+    .replaceAll('&apos;', "'")
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&amp;', '&');
 }
 
 export async function freshRead(path: string, accept: string): Promise<GetResult> {

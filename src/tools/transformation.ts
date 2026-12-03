@@ -43,10 +43,10 @@ export interface TransformationEnds {
 export async function readTransformationEnds(trfnName: string): Promise<TransformationEnds> {
   const { body } = await freshReadInactive(trfnName.toLowerCase());
   const end = (tag: string) => {
-    const el = body.match(new RegExp(`<${tag}\\b[^>]*\\bid="0"[^>]*>`))?.[0] ?? '';
+    const el = (new RegExp(String.raw`<${tag}\b[^>]*\bid="0"[^>]*>`).exec(body))?.[0] ?? '';
     return {
-      name: el.match(/\sname="([^"]*)"/)?.[1] ?? '',
-      type: el.match(/\stype="([^"]*)"/)?.[1] ?? '',
+      name: (/\sname="([^"]*)"/.exec(el))?.[1] ?? '',
+      type: (/\stype="([^"]*)"/.exec(el))?.[1] ?? '',
     };
   };
   const source = end('source');
@@ -73,15 +73,15 @@ export async function readTransformationEnds(trfnName: string): Promise<Transfor
  * is lost by leaving it out.
  */
 export function normalizeTransformationForPut(xml: string): string {
-  return xml.replace(/<rule\b[^>]*>[\s\S]*?<\/rule>/g, (rule) => {
+  return xml.replaceAll(/<rule\b[^>]*>[\s\S]*?<\/rule>/g, (rule) => {
     const minorSteps = new Set(
       [...rule.matchAll(/<step\b[^>]*>/g)]
         .filter((m) => /\brank="MINOR"/.test(m[0]))
-        .map((m) => m[0].match(/\bid="(\d+)"/)?.[1])
+        .map((m) => (/\bid="(\d+)"/.exec(m[0]))?.[1])
         .filter((id): id is string => id !== undefined),
     );
     if (minorSteps.size === 0) return rule;
-    return rule.replace(
+    return rule.replaceAll(
       /<target\b([^>]*)>(\s*<output>[^<]*\/step(\d+)\/output\d+<\/output>)/g,
       (whole, attrs: string, output: string, stepId: string) =>
         minorSteps.has(stepId) && /\bperformConversionExit="/.test(attrs)
@@ -191,7 +191,7 @@ export async function bwCreateTransformation(
   // For RSDS sources: encode sourceobjectname as datasourceName.padEnd(30) + sourceSystem.padEnd(10)
   // with spaces URL-encoded as '+' for the 8TRANSIENT query parameter.
   const srcNameForUrl = srcType === 'RSDS'
-    ? encodeURIComponent(srcName.padEnd(30) + (args.source_system ?? '').toUpperCase().padEnd(10)).replace(/%20/g, '+')
+    ? encodeURIComponent(srcName.padEnd(30) + (args.source_system ?? '').toUpperCase().padEnd(10)).replaceAll('%20', '+')
     : srcName;
 
   // Step 1: GET 8TRANSIENT → generated Transformation name
@@ -206,7 +206,7 @@ export async function bwCreateTransformation(
 
   const { body: transientXml } = await client.get(transientPath, trfnAccept());
 
-  const nameMatch = transientXml.match(/\bname="([^"]+)"/);
+  const nameMatch = /\bname="([^"]+)"/.exec(transientXml);
   if (!nameMatch) {
     throw new Error(`Could not extract Transformation name from 8TRANSIENT response:\n${transientXml}`);
   }
@@ -225,7 +225,7 @@ export async function bwCreateTransformation(
     'Accept': trfnAccept(),
     'x-csrf-token': csrfToken,
   });
-  const lockHandleMatch = lockResponse.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/);
+  const lockHandleMatch = /<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(lockResponse.body);
   if (!lockHandleMatch) {
     throw new Error(`No <LOCK_HANDLE> in lock response:\n${lockResponse.body}`);
   }
@@ -374,7 +374,7 @@ function summarizeTransformation(
 
   // ── Header attributes ─────────────────────────────────────────────────────
   const attr = (key: string) =>
-    xml.match(new RegExp(`\\b${key}="([^"]*)"`))?.[1] ?? '';
+    (new RegExp(String.raw`\b${key}="([^"]*)"`).exec(xml))?.[1] ?? '';
   lines.push(...summarizeHeader(xml, attr));
 
   // ── Routines ──────────────────────────────────────────────────────────────
@@ -387,8 +387,7 @@ function summarizeTransformation(
   lines.push(...groups.lines);
 
   if (ruleMatches.length > 0) {
-    lines.push('');
-    lines.push('── Field Mappings ──');
+    lines.push('', '── Field Mappings ──');
     for (const rm of ruleMatches) {
       lines.push(...summarizeRule(rm, xml, groups.groupOfRule.get(rm[0]), aggregations));
     }
@@ -416,15 +415,15 @@ function summarizeHeader(xml: string, attr: (key: string) => string): string[] {
     ['enableErrorHandlingInRoutines', 'error handling in routines'],
   ].filter(([name]) => attr(name) === 'true').map(([, text]) => text);
   if (switchesOn.length > 0) lines.push(`Settings: ${switchesOn.join(', ')}`);
-  const sourceSegment = xml.match(/<source\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/)?.[1] ?? '';
+  const sourceSegment = (/<source\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/.exec(xml))?.[1] ?? '';
   const groupedBy = [...sourceSegment.matchAll(/<element\b[^>]*>/g)]
     .filter((m) => /\bgroupedExtraction="true"/.test(m[0]))
-    .map((m) => m[0].match(/\bname="([^"]+)"/)?.[1] ?? '');
+    .map((m) => (/\bname="([^"]+)"/.exec(m[0]))?.[1] ?? '');
   if (groupedBy.length > 0) lines.push(`Extraction grouped by: ${groupedBy.join(', ')}`);
 
   // ── Source / Target ───────────────────────────────────────────────────────
-  const srcMatch = xml.match(/<source\b[^>]*id="0"[^>]*name="([^"]+)"[^>]*(?:description="([^"]*)")?[^>]*type="([^"]+)"/);
-  const tgtMatch = xml.match(/<target\b[^>]*id="0"[^>]*name="([^"]+)"[^>]*(?:description="([^"]*)")?[^>]*type="([^"]+)"/);
+  const srcMatch = /<source\b[^>]*id="0"[^>]*name="([^"]+)"[^>]*(?:description="([^"]*)")?[^>]*type="([^"]+)"/.exec(xml);
+  const tgtMatch = /<target\b[^>]*id="0"[^>]*name="([^"]+)"[^>]*(?:description="([^"]*)")?[^>]*type="([^"]+)"/.exec(xml);
   const endText = (m: RegExpMatchArray) => {
     const described = m[2] ? ` (${m[2]})` : '';
     return `${m[3]} ${m[1]}${described}`;
@@ -437,11 +436,11 @@ function summarizeHeader(xml: string, attr: (key: string) => string): string[] {
 /** "Class.Method" of the global routine rule of the given type, or '' when there is none. */
 function findGroupRoutine(ruleMatches: RegExpMatchArray[], type: string): string {
   for (const rm of ruleMatches) {
-    const rt = rm[1].match(/routinetype="([^"]*)"/)?.[1] ?? '';
+    const rt = (/routinetype="([^"]*)"/.exec(rm[1]))?.[1] ?? '';
     if (rt.toUpperCase() !== type) continue;
-    const sAttrs = rm[2].match(/<step\b([^>]*)/)?.[1] ?? '';
-    const cls    = sAttrs.match(/classNameM="([^"]*)"/)?.[1] ?? '';
-    const mth    = sAttrs.match(/methodNameM="([^"]*)"/)?.[1] ?? '';
+    const sAttrs = (/<step\b([^>]*)/.exec(rm[2]))?.[1] ?? '';
+    const cls    = (/classNameM="([^"]*)"/.exec(sAttrs))?.[1] ?? '';
+    const mth    = (/methodNameM="([^"]*)"/.exec(sAttrs))?.[1] ?? '';
     if (cls) return `${cls}.${mth}`;
   }
   return '';
@@ -453,21 +452,16 @@ function summarizeRoutines(attr: (key: string) => string, ruleMatches: RegExpMat
   const expertRef = attr('expertRoutine') || findGroupRoutine(ruleMatches, 'EXPERT');
 
   const lines: string[] = [];
-  lines.push('');
-  lines.push('── Routines ──');
+  lines.push('', '── Routines ──');
   lines.push(`  startRoutine:  ${startRef  || '(none)'}`);
   lines.push(`  endRoutine:    ${endRef    || '(none)'}`);
   lines.push(`  expertRoutine: ${expertRef || '(none)'}`);
 
   if (startRef || endRef || expertRef) {
-    lines.push(`  NOTE: to read routine code, parse "ClassName.MethodName" from the path above`);
-    lines.push(`        and call GetSource(object_type="CLAS", name=ClassName, method=MethodName).`);
-    lines.push(`        Never read the ABAP Program listed in the header — it contains the full`);
-    lines.push(`        generated class (~5000 lines) and will exceed context limits.`);
+    lines.push(`  NOTE: to read routine code, parse "ClassName.MethodName" from the path above`, `        and call GetSource(object_type="CLAS", name=ClassName, method=MethodName).`, `        Never read the ABAP Program listed in the header — it contains the full`, `        generated class (~5000 lines) and will exceed context limits.`);
     // Buffers and types a routine shares across data packages are declared outside the
     // method; without them a lookup's table kind and key are unknown.
-    lines.push(`        The routines' global declarations are not in the method: they sit in the`);
-    lines.push(`        class definition between "begin of global area" and "end of global area".`);
+    lines.push(`        The routines' global declarations are not in the method: they sit in the`, `        class definition between "begin of global area" and "end of global area".`);
   }
   return lines;
 }
@@ -477,13 +471,12 @@ function summarizeRuleGroups(xml: string): { lines: string[]; groupOfRule: Map<s
   const ownGroups = listRuleGroups(xml).filter((g) => g.type !== 'S' && g.type !== 'T' && g.type !== 'G');
   const groupOfRule = new Map<string, string>();
   for (const g of ownGroups) {
-    const body = xml.match(new RegExp(`<group\\s+id="${g.id}"[^>]*>([\\s\\S]*?)<\\/group>`))?.[1] ?? '';
+    const body = (new RegExp(String.raw`<group\s+id="${g.id}"[^>]*>([\s\S]*?)<\/group>`).exec(xml))?.[1] ?? '';
     for (const r of body.matchAll(/<rule\b[^>]*>[\s\S]*?<\/rule>/g)) groupOfRule.set(r[0], g.description);
   }
   const lines: string[] = [];
   if (ownGroups.length > 0) {
-    lines.push('');
-    lines.push(`── Rule Groups ──`);
+    lines.push('', `── Rule Groups ──`);
     lines.push(`  ${ownGroups.map((g) => `${g.description} (${g.rules} rules)`).join(', ')}, besides the standard group`);
   }
   return { lines, groupOfRule };
@@ -492,13 +485,13 @@ function summarizeRuleGroups(xml: string): { lines: string[]; groupOfRule: Map<s
 /** The attributes of a rule's (first) step the summary shows. */
 function parseSummaryStep(ruleBody: string, routinetype: string) {
   // Step attributes — use [^>]* so slashes in classNameM paths don't break capture
-  const stepMatch   = ruleBody.match(/<step\b([^>]*)/);
+  const stepMatch   = /<step\b([^>]*)/.exec(ruleBody);
   const stepAttrs   = stepMatch?.[1] ?? '';
-  const xsiType     = stepAttrs.match(/xsi:type="trfn:Step([^"]+)"/)?.[1] ?? '';
-  const stepType    = (stepAttrs.match(/\btype="([^"]*)"/)?.[1] ?? routinetype) || xsiType;
-  const classNameM  = stepAttrs.match(/classNameM="([^"]*)"/)?.[1] ?? '';
-  const methodNameM = stepAttrs.match(/methodNameM="([^"]*)"/)?.[1] ?? '';
-  const constant    = stepAttrs.match(/\bconstant="([^"]*)"/)?.[1] ?? '';
+  const xsiType     = (/xsi:type="trfn:Step([^"]+)"/.exec(stepAttrs))?.[1] ?? '';
+  const stepType    = ((/\btype="([^"]*)"/.exec(stepAttrs))?.[1] ?? routinetype) || xsiType;
+  const classNameM  = (/classNameM="([^"]*)"/.exec(stepAttrs))?.[1] ?? '';
+  const methodNameM = (/methodNameM="([^"]*)"/.exec(stepAttrs))?.[1] ?? '';
+  const constant    = (/\bconstant="([^"]*)"/.exec(stepAttrs))?.[1] ?? '';
   return { stepAttrs, xsiType, stepType, classNameM, methodNameM, constant };
 }
 
@@ -511,13 +504,13 @@ function summarizeRule(
 ): string[] {
   const ruleAttrs   = rm[1];
   const ruleBody    = rm[2];
-  const followed    = ruleBody.match(/<refRule>#\/\/\/group(\d+)\/rule(\d+)<\/refRule>/);
+  const followed    = /<refRule>#\/\/\/group(\d+)\/rule(\d+)<\/refRule>/.exec(ruleBody);
   if (followed) {
-    const original = xml.match(new RegExp(`<rule\\b[^>]*\\bid="${followed[2]}"[^>]*>[\\s\\S]*?<\\/rule>`))?.[0] ?? '';
+    const original = (new RegExp(String.raw`<rule\b[^>]*\bid="${followed[2]}"[^>]*>[\s\S]*?<\/rule>`).exec(xml))?.[0] ?? '';
     const fields = [...original.matchAll(/elementRef>#\/\/\/target\/[^/]+\/([^<]+)<\/elementRef>/g)].map((m) => m[1]).join(', ');
     return [`  [${ownGroup ?? 'group'}: follows the standard group]  →  ${fields || '?'}`];
   }
-  const routinetype = ruleAttrs.match(/routinetype="([^"]*)"/)?.[1] ?? '';
+  const routinetype = (/routinetype="([^"]*)"/.exec(ruleAttrs))?.[1] ?? '';
   const step = parseSummaryStep(ruleBody, routinetype);
 
   // Extract source fields from <elementRef>#///source/segment1/FIELD
@@ -541,8 +534,8 @@ function summarizeRule(
 
   // For StepRoutine: show class/method prominently if not already in label
   if (!step.classNameM && (step.xsiType === 'Routine' || routinetype === 'ROUTINE')) {
-    const routineRef = ruleBody.match(/routineName="([^"]+)"/)?.[1]
-      ?? ruleBody.match(/className="([^"]+)"/)?.[1]
+    const routineRef = (/routineName="([^"]+)"/.exec(ruleBody))?.[1]
+      ?? (/className="([^"]+)"/.exec(ruleBody))?.[1]
       ?? '';
     if (routineRef) lines.push(`      → Routine: ${routineRef}`);
   }
@@ -570,13 +563,13 @@ function summaryRuleLabel(
 
 /** The lookup a read step does, or the constant a constant step sets, as a label suffix. */
 function summaryValueSource(stepAttrs: string, constant: string): string {
-  const lookupObject = stepAttrs.match(/\bobjectName="([^"]*)"/)?.[1] ?? '';
+  const lookupObject = (/\bobjectName="([^"]*)"/.exec(stepAttrs))?.[1] ?? '';
   if (!lookupObject) return constant ? ` = "${constant}"` : '';
-  let text = ` | from ${stepAttrs.match(/\bobjectType="([^"]*)"/)?.[1] ?? ''} ${lookupObject}`;
-  const keyDate = stepAttrs.match(/\btimeDependencyType="([^"]*)"/)?.[1];
-  const keyDateValue = stepAttrs.match(/\btimeDependencyValue="([^"]*)"/)?.[1]?.trim();
+  let text = ` | from ${(/\bobjectType="([^"]*)"/.exec(stepAttrs))?.[1] ?? ''} ${lookupObject}`;
+  const keyDate = (/\btimeDependencyType="([^"]*)"/.exec(stepAttrs))?.[1];
+  const keyDateValue = (/\btimeDependencyValue="([^"]*)"/.exec(stepAttrs))?.[1]?.trim();
   if (keyDate) text += `, key date ${keyDate}${keyDateValue ? ` ${keyDateValue}` : ''}`;
-  const onMiss = stepAttrs.match(/\berrorHandling="([^"]*)"/)?.[1];
+  const onMiss = (/\berrorHandling="([^"]*)"/.exec(stepAttrs))?.[1];
   if (onMiss) text += `, nothing found: ${onMiss === 'CONSTANT' ? `constant "${constant}"` : 'error message'}`;
   return text;
 }
@@ -586,10 +579,10 @@ function summaryFilterSuffix(ruleBody: string): string {
   const filterParts: string[] = [];
   for (const fm of ruleBody.matchAll(/<filter\b([^>]*?)(?:\/>|>)/g)) {
     const fa   = fm[1];
-    const sign = fa.match(/\bsign="([^"]+)"/)?.[1] ?? '';
-    const opt  = fa.match(/\boption="([^"]+)"/)?.[1] ?? '';
-    const low  = fa.match(/\blow="([^"]+)"/)?.[1] ?? '';
-    const high = fa.match(/\bhigh="([^"]+)"/)?.[1] ?? '';
+    const sign = (/\bsign="([^"]+)"/.exec(fa))?.[1] ?? '';
+    const opt  = (/\boption="([^"]+)"/.exec(fa))?.[1] ?? '';
+    const low  = (/\blow="([^"]+)"/.exec(fa))?.[1] ?? '';
+    const high = (/\bhigh="([^"]+)"/.exec(fa))?.[1] ?? '';
     const part = high ? `${sign}${opt}[${low},${high}]` : `${sign}${opt}${low}`;
     if (part.trim()) filterParts.push(part);
   }
@@ -601,9 +594,9 @@ function summaryFilterSuffix(ruleBody: string): string {
  * child <formula> element.
  */
 function summaryFormulaLines(stepAttrs: string, ruleBody: string): string[] {
-  const formulaCode = stepAttrs.match(/\bformula="([^"]*)"/)?.[1]?.trim()
-    ?? ruleBody.match(/<formula\b[^>]*>([\s\S]*?)<\/formula>/)?.[1]?.trim()
-    ?? ruleBody.match(/<code\b[^>]*>([\s\S]*?)<\/code>/)?.[1]?.trim()
+  const formulaCode = (/\bformula="([^"]*)"/.exec(stepAttrs))?.[1]?.trim()
+    ?? (/<formula\b[^>]*>([\s\S]*?)<\/formula>/.exec(ruleBody))?.[1]?.trim()
+    ?? (/<code\b[^>]*>([\s\S]*?)<\/code>/.exec(ruleBody))?.[1]?.trim()
     ?? '';
   if (!formulaCode) return [];
   // Shown decoded so the text can be handed straight back to bw_update_transformation.
@@ -616,8 +609,8 @@ function summaryFormulaLines(stepAttrs: string, ruleBody: string): string[] {
  */
 function summarizeSegmentFields(xml: string, side: 'source' | 'target'): string[] {
   const segMatch = side === 'source'
-    ? xml.match(/<source\b[^>]*>[\s\S]*?<segment\b[^>]*>([\s\S]*?)<\/segment>/)
-    : xml.match(/<target\b[^>]*>[\s\S]*?<segment\b[^>]*>([\s\S]*?)<\/segment>/);
+    ? (/<source\b[^>]*>[\s\S]*?<segment\b[^>]*>([\s\S]*?)<\/segment>/.exec(xml))
+    : (/<target\b[^>]*>[\s\S]*?<segment\b[^>]*>([\s\S]*?)<\/segment>/.exec(xml));
   const segContent = segMatch?.[1] ?? '';
   if (!segContent) return [];
   const elems = [...segContent.matchAll(/<element\b([^>]*?)(?:\/>|>([\s\S]*?)<\/element>)/g)];
@@ -627,7 +620,7 @@ function summarizeSegmentFields(xml: string, side: 'source' | 'target'): string[
   for (const m of elems) {
     const attrs  = m[1];
     const body   = m[2] ?? '';
-    const isKey  = attrs.match(/\bkey="([^"]+)"/)?.[1] === 'true';
+    const isKey  = (/\bkey="([^"]+)"/.exec(attrs))?.[1] === 'true';
     const entry  = segmentFieldEntry(attrs, body, side === 'target');
     if (isKey) keys.push(entry); else vals.push(entry);
   }
@@ -638,10 +631,10 @@ function summarizeSegmentFields(xml: string, side: 'source' | 'target'): string[
 }
 
 function segmentFieldEntry(attrs: string, body: string, withConversion: boolean): string {
-  const name   = attrs.match(/\bname="([^"]+)"/)?.[1] ?? '';
-  const dt     = body.match(/<inlineType\b[^>]*name="([^"]+)"/)?.[1] ?? '';
+  const name   = (/\bname="([^"]+)"/.exec(attrs))?.[1] ?? '';
+  const dt     = (/<inlineType\b[^>]*name="([^"]+)"/.exec(body))?.[1] ?? '';
   if (!withConversion) return dt ? `${name}(${dt})` : name;
-  const conv   = attrs.match(/\bconversionRoutine="([^"]+)"/)?.[1] ?? '';
+  const conv   = (/\bconversionRoutine="([^"]+)"/.exec(attrs))?.[1] ?? '';
   return [name, dt ? `(${dt})` : '', conv ? `[${conv}]` : ''].filter(Boolean).join('');
 }
 
@@ -655,19 +648,19 @@ function extractSourceFieldProps(
   xml: string,
   fieldName: string
 ): { dataType: string; length: string; elementXml: string } {
-  const srcSegMatch = xml.match(/<source\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/);
+  const srcSegMatch = /<source\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/.exec(xml);
   if (!srcSegMatch) return { dataType: 'CHAR', length: '20', elementXml: '' };
 
   const segContent = srcSegMatch[1];
   const elemRegex = new RegExp(
-    `<element\\b[^>]*name="${fieldName.toUpperCase()}"[^>]*>([\\s\\S]*?)<\\/element>`
+    String.raw`<element\b[^>]*name="${fieldName.toUpperCase()}"[^>]*>([\s\S]*?)<\/element>`
   );
   const elemMatch = segContent.match(elemRegex);
   if (!elemMatch) return { dataType: 'CHAR', length: '20', elementXml: '' };
 
   const body = elemMatch[1];
   // Try length first, fall back to precision (DEC fields use precision+scale, no length)
-  const inlineMatch = body.match(/<inlineType[^>]*name="([^"]+)"[^>]*(?:length="([^"]+)"|precision="([^"]+)")/);
+  const inlineMatch = /<inlineType[^>]*name="([^"]+)"[^>]*(?:length="([^"]+)"|precision="([^"]+)")/.exec(body);
   return {
     dataType: inlineMatch?.[1] ?? 'CHAR',
     length: inlineMatch?.[2] ?? inlineMatch?.[3] ?? '20',
@@ -682,20 +675,20 @@ function extractTargetElemProps(
   xml: string,
   iObjName: string
 ): { convRoutine: string; dataType: string; length: string } {
-  const tgtSegMatch = xml.match(/<target\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/);
+  const tgtSegMatch = /<target\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/.exec(xml);
   if (!tgtSegMatch) return { convRoutine: '', dataType: 'CHAR', length: '20' };
 
   const segContent = tgtSegMatch[1];
   const elemRegex = new RegExp(
-    `<element\\b([^>]*infoObjectName="${iObjName.toUpperCase()}"[^>]*)>([\\s\\S]*?)<\\/element>`
+    String.raw`<element\b([^>]*infoObjectName="${iObjName.toUpperCase()}"[^>]*)>([\s\S]*?)<\/element>`
   );
   const elemMatch = segContent.match(elemRegex);
   if (!elemMatch) return { convRoutine: '', dataType: 'CHAR', length: '20' };
 
   const attrStr = elemMatch[1];
   const bodyStr = elemMatch[2];
-  const convMatch = attrStr.match(/conversionRoutine="([^"]+)"/);
-  const inlineMatch = bodyStr.match(/<inlineType[^>]*name="([^"]+)"[^>]*length="([^"]+)"/);
+  const convMatch = /conversionRoutine="([^"]+)"/.exec(attrStr);
+  const inlineMatch = /<inlineType[^>]*name="([^"]+)"[^>]*length="([^"]+)"/.exec(bodyStr);
 
   return {
     convRoutine: convMatch?.[1] ?? '',
@@ -715,12 +708,12 @@ function extractTargetFieldProps(
   xml: string,
   fieldName: string
 ): { isFieldBased: boolean; elementXml: string } {
-  const tgtSegMatch = xml.match(/<target\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/);
+  const tgtSegMatch = /<target\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/.exec(xml);
   if (!tgtSegMatch) return { isFieldBased: true, elementXml: '' };
 
   const segContent = tgtSegMatch[1];
   const elemRegex = new RegExp(
-    `<element\\b([^>]*name="${fieldName.toUpperCase()}"[^>]*)>([\\s\\S]*?)<\\/element>`
+    String.raw`<element\b([^>]*name="${fieldName.toUpperCase()}"[^>]*)>([\s\S]*?)<\/element>`
   );
   const elemMatch = segContent.match(elemRegex);
   if (!elemMatch) return { isFieldBased: true, elementXml: '' };
@@ -810,7 +803,7 @@ function findRuleInGroup(
     const stepType = ruleStepType(body);
     if (stepType) {
       return {
-        ruleId: attrStr.match(/id="(\d+)"/)?.[1] ?? '',
+        ruleId: (/id="(\d+)"/.exec(attrStr))?.[1] ?? '',
         groupId,
         oldRuleXml: match[0],
         stepType,
@@ -823,10 +816,10 @@ function findRuleInGroup(
 /** Escape a string for use in an XML attribute value. */
 function escapeXmlAttr(s: string): string {
   return s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
 }
 
 /**
@@ -837,18 +830,18 @@ function escapeXmlAttr(s: string): string {
  */
 export function decodeXmlEntities(s: string): string {
   return s
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, '&');
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&apos;', "'")
+    .replaceAll('&amp;', '&');
 }
 
 /**
  * Field names of the transformation's source segment, in segment order.
  */
 export function listSourceSegmentFields(xml: string): string[] {
-  const segContent = xml.match(/<source\b[^>]*>[\s\S]*?<segment\b[^>]*>([\s\S]*?)<\/segment>/)?.[1];
+  const segContent = (/<source\b[^>]*>[\s\S]*?<segment\b[^>]*>([\s\S]*?)<\/segment>/.exec(xml))?.[1];
   if (!segContent) return [];
   const names: string[] = [];
   for (const m of segContent.matchAll(/<element\b[^>]*\sname="([^"]+)"/g)) {
@@ -867,7 +860,7 @@ export function listSourceSegmentFields(xml: string): string[] {
  */
 export function deriveFormulaSourceFields(formula: string, sourceFieldNames: string[]): string[] {
   const known = new Set(sourceFieldNames.map((n) => n.toUpperCase()));
-  const expr = decodeXmlEntities(formula).replace(/'[^']*'/g, ' ');
+  const expr = decodeXmlEntities(formula).replaceAll(/'[^']*'/g, ' ');
   const tokenRegex = /(?:\/BIC\/)?([A-Za-z_][A-Za-z0-9_]*)/g;
   const found: string[] = [];
 
@@ -1033,13 +1026,13 @@ function buildStepDirectFieldRule(params: {
 function segmentElementToStepElement(segmentElementXml: string): string {
   return segmentElementXml.replace(/^<element\b([^>]*)>/, (_m, attrs: string) => {
     const cleaned = attrs
-      .replace(/\s+xsi:type="[^"]*"/g, '')
-      .replace(/\s+posit="[^"]*"/g, '')
-      .replace(/\s+key="[^"]*"/g, '')
-      .replace(/\s+intType="[^"]*"/g, '')
-      .replace(/\s+dimension="[^"]*"/g, '')
-      .replace(/\s+performMasterDataCheck="[^"]*"/g, '')
-      .replace(/\s+masterDataCheckObject(?:Name|Type)="[^"]*"/g, '');
+      .replaceAll(/\s+xsi:type="[^"]*"/g, '')
+      .replaceAll(/\s+posit="[^"]*"/g, '')
+      .replaceAll(/\s+key="[^"]*"/g, '')
+      .replaceAll(/\s+intType="[^"]*"/g, '')
+      .replaceAll(/\s+dimension="[^"]*"/g, '')
+      .replaceAll(/\s+performMasterDataCheck="[^"]*"/g, '')
+      .replaceAll(/\s+masterDataCheckObject(?:Name|Type)="[^"]*"/g, '');
     return `<element xsi:type="trfn:TransformationElement"${cleaned}>`;
   });
 }
@@ -1068,8 +1061,7 @@ function findStandaloneRuleForTarget(
 }
 
 function extractUnitCurrencyField(elementXml: string): string {
-  return elementXml
-    .match(/<unitCurrencyElement>#\/\/\/[^/]+\/segment1\/([^<]+)<\/unitCurrencyElement>/)?.[1]
+  return (/<unitCurrencyElement>#\/\/\/[^/]+\/segment1\/([^<]+)<\/unitCurrencyElement>/.exec(elementXml))?.[1]
     ?.trim() ?? '';
 }
 
@@ -1124,7 +1116,7 @@ function buildCombinedDirectRule(params: {
 
 /** The fixed currency or unit of a key figure element, or '' when it has none. */
 export function fixedUnitOf(elementXml: string): string {
-  return elementXml.match(/<(?:fixedCurrency|fixedUnit)\b[^>]*>([^<]*)</)?.[1]?.trim() ?? '';
+  return (/<(?:fixedCurrency|fixedUnit)\b[^>]*>([^<]*)</.exec(elementXml))?.[1]?.trim() ?? '';
 }
 
 /**
@@ -1174,9 +1166,9 @@ export interface ConversionTypeInfo {
  * conversion types, each with its fixed source and target currency/unit where it has one.
  */
 export function parseConversionCatalog(xml: string): { currency: ConversionTypeInfo[]; unit: ConversionTypeInfo[] } {
-  const attr = (line: string, name: string) => line.match(new RegExp(`\\b${name}="([^"]*)"`))?.[1] ?? '';
+  const attr = (line: string, name: string) => (new RegExp(String.raw`\b${name}="([^"]*)"`).exec(line))?.[1] ?? '';
   const table = (name: string, key: string): ConversionTypeInfo[] => {
-    const body = xml.match(new RegExp(`<tableParam\\b[^>]*name="${name}"[^>]*>([\\s\\S]*?)</tableParam>`))?.[1] ?? '';
+    const body = (new RegExp(String.raw`<tableParam\b[^>]*name="${name}"[^>]*>([\s\S]*?)</tableParam>`).exec(xml))?.[1] ?? '';
     return [...body.matchAll(/<line\b[^>]*\/?>/g)].map((m) => ({
       name: attr(m[0], key),
       description: decodeXmlEntities(attr(m[0], 'longDesc') || attr(m[0], 'desc')),
@@ -1264,7 +1256,7 @@ export function buildConversionRule(params: {
 
 /** True when a target segment element is an InfoObject-based time characteristic. */
 export function isTimeCharacteristicTarget(targetElementXml: string): boolean {
-  const open = targetElementXml.match(/^<element\b[^>]*>/)?.[0] ?? '';
+  const open = (/^<element\b[^>]*>/.exec(targetElementXml))?.[0] ?? '';
   return /\binfoObjectName="/.test(open) && /<consumptionViewProperties\b[^>]*\bobjectType="TIM"/.test(targetElementXml);
 }
 
@@ -1321,15 +1313,15 @@ export function rebuildRule(params: {
   const targets = [...oldRuleXml.matchAll(/<target\b([^>]*)>([\s\S]*?)<\/target>/g)];
   const targetMatch = targets.find((m) => m[2].includes(`/target/segment1/${tgt}</elementRef>`));
   if (!targetMatch) throw new Error(`Cannot find the target ${tgt} in the existing rule`);
-  const targetId = targetMatch[1].match(/\bid="(\d+)"/)?.[1] ?? '1';
+  const targetId = (/\bid="(\d+)"/.exec(targetMatch[1]))?.[1] ?? '1';
   const targetAttrs = targetMatch[1].replace(/\s+id="[^"]*"/, '');
 
   const steps = [...oldRuleXml.matchAll(/<step\b([^>]*)>([\s\S]*?)<\/step>/g)];
   const mainStep = steps.find((m) => /\brank="MAIN"/.test(m[1])) ?? steps[0];
-  const mainId = mainStep?.[1].match(/\bid="(\d+)"/)?.[1] ?? '1';
+  const mainId = (/\bid="(\d+)"/.exec(mainStep?.[1]))?.[1] ?? '1';
   const minorSteps = steps.filter((m) => m !== mainStep);
   if (minorSteps.some((m) => /\btype="CONVERSION"/.test(m[1]))) {
-    if (!CONVERSION_KEEPING_STEP_TYPES.includes(params.stepType) || !mainStep) throw new ConversionRuleError();
+    if (!CONVERSION_KEEPING_STEP_TYPES.has(params.stepType) || !mainStep) throw new ConversionRuleError();
     return rebuildMainStepOnly({ ...params, mainStepXml: mainStep[0], mainId });
   }
   if (minorSteps.length > 0 && !targetMatch[2].includes(`/step${mainId}/output`)) {
@@ -1339,14 +1331,14 @@ export function rebuildRule(params: {
 
   const outputs = [...oldRuleXml.matchAll(/<output\b[^>]*\bid="[^"]*"[^>]*>([\s\S]*?)<\/output>/g)];
   const output = outputs.find((m) => m[1].includes(`/target${targetId}</input>`)) ?? outputs[0];
-  const outputElement = output?.[1].match(/<element\b(?:[^>]*\/>|[^>]*>[\s\S]*<\/element>)/)?.[0];
+  const outputElement = (/<element\b(?:[^>]*\/>|[^>]*>[\s\S]*<\/element>)/.exec(output?.[1]))?.[0];
   if (!outputElement) throw new Error('Cannot parse the output element of the existing step');
 
   // Sources feeding a MINOR step stay as they are; the ones that fed the main step go.
   const keptSources = [...oldRuleXml.matchAll(/<source\b([^>]*)>([\s\S]*?)<\/source>/g)]
     .filter((m) => !m[2].includes(`/step${mainId}/input`))
     .map((m) => m[0]);
-  const keptSourceIds = keptSources.map((x) => Number(x.match(/\bid="(\d+)"/)?.[1] ?? 0));
+  const keptSourceIds = keptSources.map((x) => Number((/\bid="(\d+)"/.exec(x))?.[1] ?? 0));
   const firstSourceId = (keptSourceIds.length ? Math.max(...keptSourceIds) : 0) + 1;
   const otherTargets = targets.filter((m) => m !== targetMatch).map((m) => m[0]);
 
@@ -1370,7 +1362,7 @@ export function rebuildRule(params: {
 }
 
 /** The main step types behind which the editor puts a conversion step back after a type change. */
-const CONVERSION_KEEPING_STEP_TYPES: ReadonlyArray<string> = ['DIRECT', 'FORMULA', 'ROUTINE'];
+const CONVERSION_KEEPING_STEP_TYPES: ReadonlySet<string> = new Set(['DIRECT', 'FORMULA', 'ROUTINE']);
 
 /**
  * Replace the main step of a rule whose value runs through a conversion step: the conversion
@@ -1393,9 +1385,9 @@ function rebuildMainStepOnly(params: {
   const allSources = [...oldRuleXml.matchAll(/<source\b[^>]*>[\s\S]*?<\/source>/g)].map((m) => m[0]);
   const keptSources = allSources.filter((x) => !x.includes(`/step${mainId}/input`));
   // The unit or currency the conversion reads is a source of the rule, not an operand of the main step.
-  const conversionFields = new Set(keptSources.map((x) => x.match(/\/source\/segment1\/([^<]+)</)?.[1]?.toUpperCase()));
+  const conversionFields = new Set(keptSources.map((x) => (/\/source\/segment1\/([^<]+)</.exec(x))?.[1]?.toUpperCase()));
   const sourceFields = params.sourceFields.filter((sf) => !conversionFields.has(sf.name.toUpperCase()));
-  const keptIds = keptSources.map((x) => Number(x.match(/\bid="(\d+)"/)?.[1] ?? 0));
+  const keptIds = keptSources.map((x) => Number((/\bid="(\d+)"/.exec(x))?.[1] ?? 0));
   const firstSourceId = (keptIds.length ? Math.max(...keptIds) : 0) + 1;
 
   const sources = sourceFields
@@ -1439,7 +1431,7 @@ export class MinorTargetError extends Error {
  */
 export function addTargetToEndRoutine(xml: string, targetField: string): { xml: string; added: boolean } {
   const tgt = targetField.toUpperCase();
-  const m = xml.match(/(<rule\b[^>]*\broutinetype="END"[^>]*>)([\s\S]*?)(<step\b[\s\S]*?\/>\s*<\/rule>)/);
+  const m = /(<rule\b[^>]*\broutinetype="END"[^>]*>)([\s\S]*?)(<step\b[\s\S]*?\/>\s*<\/rule>)/.exec(xml);
   if (!m || m[2].includes(`/target/segment1/${tgt}</elementRef>`)) return { xml, added: false };
   const ids = [...m[2].matchAll(/<target\b[^>]*\bid="(\d+)"/g)].map((x) => Number(x[1]));
   const next = (ids.length ? Math.max(...ids) : 0) + 1;
@@ -1447,7 +1439,7 @@ export function addTargetToEndRoutine(xml: string, targetField: string): { xml: 
   return { xml: xml.replace(m[0], rule), added: true };
 }
 
-const UNMAPPED_STEP_TYPES: ReadonlyArray<StepType> = ['INITIAL', 'NO_UPDATE'];
+const UNMAPPED_STEP_TYPES: ReadonlySet<StepType> = new Set(['INITIAL', 'NO_UPDATE']);
 
 /**
  * The reset rule of a target: StepInitial for a key field, StepNoUpdate for any other, which
@@ -1474,7 +1466,7 @@ function applyRuleChange(
   if (replaced === xml) throw new Error('Rule replacement failed — XML unchanged.');
   let endRoutineExtended = false;
   let out = replaced;
-  if (UNMAPPED_STEP_TYPES.includes(ruleInfo.stepType) && !UNMAPPED_STEP_TYPES.includes(newStepType)) {
+  if (UNMAPPED_STEP_TYPES.has(ruleInfo.stepType) && !UNMAPPED_STEP_TYPES.has(newStepType)) {
     const added = addTargetToEndRoutine(out, targetField);
     out = added.xml;
     endRoutineExtended = added.added;
@@ -1501,8 +1493,8 @@ async function lookupObjectKeyFields(
   if (objectType === 'ADSO') {
     const xml = (await freshRead(`/sap/bw/modeling/adso/${bwSeg(nameLower)}/a`, MEDIA_TYPES['adso'])).body;
     const keyFields = [...xml.matchAll(/<keyElement>[^<]*\/([^<\/]+)<\/keyElement>/g)].map((m) => m[1].toUpperCase());
-    const root = xml.match(/<adso:dataStore\b[^>]*>/)?.[0] ?? '';
-    const flag = (name: string) => new RegExp(`\\b${name}="true"`).test(root);
+    const root = (/<adso:dataStore\b[^>]*>/.exec(xml))?.[0] ?? '';
+    const flag = (name: string) => new RegExp(String.raw`\b${name}="true"`).test(root);
     const readable = flag('directUpdate') || (flag('activateData') && flag('writeChangelog'));
     return {
       keyFields,
@@ -1827,8 +1819,7 @@ async function overwriteRefusal(xml: string, tgtUpper: string): Promise<string |
   const target = transformationTarget(xml);
   if (target?.type.toUpperCase() !== 'ADSO') return undefined;
   const root =
-    (await freshRead(`/sap/bw/modeling/adso/${bwSeg(target.name.toLowerCase())}/m`, MEDIA_TYPES['adso'])).body
-      .match(/<adso:dataStore\b[^>]*>/)?.[0] ?? '';
+    (/<adso:dataStore\b[^>]*>/.exec((await freshRead(`/sap/bw/modeling/adso/${bwSeg(target.name.toLowerCase())}/m`, MEDIA_TYPES['adso'])).body))?.[0] ?? '';
   if (!/\bcubeDeltaOnly="true"/.test(root)) return undefined;
   return JSON.stringify({
     success: false,
@@ -1850,7 +1841,7 @@ function targetSegmentElements(xml: string): { tag: string; index: number; name:
   return [...segment.matchAll(/<element\b[^>]*>/g)].map((m) => ({
     tag: m[0],
     index: start + (m.index ?? 0),
-    name: m[0].match(/\bname="([^"]*)"/)?.[1] ?? '',
+    name: (/\bname="([^"]*)"/.exec(m[0]))?.[1] ?? '',
   }));
 }
 
@@ -1858,7 +1849,7 @@ function targetSegmentElements(xml: string): { tag: string; index: number; name:
 export function targetAggregations(xml: string): Map<string, string> {
   const out = new Map<string, string>();
   for (const e of targetSegmentElements(xml)) {
-    const aggr = e.tag.match(/\baggregationType="([^"]*)"/)?.[1];
+    const aggr = (/\baggregationType="([^"]*)"/.exec(e.tag))?.[1];
     if (aggr) out.set(e.name, aggr);
   }
   return out;
@@ -1871,7 +1862,7 @@ export function targetAggregations(xml: string): Map<string, string> {
  * behavior to derive it from.
  */
 export function allowedRuleAggregations(elementTag: string): string[] | undefined {
-  const behavior = elementTag.match(/\baggregationBehavior="([^"]*)"/)?.[1]?.toUpperCase();
+  const behavior = (/\baggregationBehavior="([^"]*)"/.exec(elementTag))?.[1]?.toUpperCase();
   if (behavior === undefined) return undefined;
   const own = ['SUM', 'MIN', 'MAX'].includes(behavior) ? behavior : ['NONE', 'NOP', ''].includes(behavior) ? 'SUM' : undefined;
   return own ? [own, 'MOV', 'NOP'] : ['MOV', 'NOP'];
@@ -1879,7 +1870,7 @@ export function allowedRuleAggregations(elementTag: string): string[] | undefine
 
 /** The target object of a transformation as its root target element names it. */
 function transformationTarget(xml: string): { name: string; type: string } | undefined {
-  const tag = xml.match(/<target\b[^>]*\bid="0"[^>]*>/)?.[0];
+  const tag = (/<target\b[^>]*\bid="0"[^>]*>/.exec(xml))?.[0];
   const name = tag?.match(/\bname="([^"]*)"/)?.[1];
   const type = tag?.match(/\btype="([^"]*)"/)?.[1];
   return name && type ? { name, type } : undefined;
@@ -1900,7 +1891,7 @@ export function setTargetAggregation(
 ): { xml: string; previous: string } | { error: string } {
   const element = targetSegmentElements(xml).find((e) => e.name === field);
   if (!element) return { error: `${field} is not a field of the transformation's target.` };
-  const previous = element.tag.match(/\baggregationType="([^"]*)"/)?.[1];
+  const previous = (/\baggregationType="([^"]*)"/.exec(element.tag))?.[1];
   if (previous === undefined) {
     return { error: `${field} has no aggregation in this transformation — only a key figure of the target has one.` };
   }
@@ -2252,7 +2243,7 @@ async function applyRoutineRule(ctx: RuleUpdateContext, additionalSourceFields: 
 
   // A routine that stays a routine keeps its class and method, so the code it carries is
   // not lost when source fields are added to it.
-  const oldStepOpen = ruleInfo.oldRuleXml.match(/<step\b[^>]*\brank="MAIN"[^>]*>/)?.[0] ?? '';
+  const oldStepOpen = (/<step\b[^>]*\brank="MAIN"[^>]*>/.exec(ruleInfo.oldRuleXml))?.[0] ?? '';
   const keptAttributes = ruleInfo.stepType === 'ROUTINE'
     ? (oldStepOpen.match(/\s(?:classNameM|methodNameM|hanaRuntime)="[^"]*"/g) ?? []).join('')
     : '';
@@ -2751,7 +2742,7 @@ async function applyDirectRule(
   // otherwise infer from the first <element name="..."> inside the <step> block.
   let srcUpper = ctx.srcUpper;
   if (!srcUpper) {
-    const inferredMatch = ruleInfo.oldRuleXml.match(/<step\b[^>]*>[\s\S]*?<element\s+[^>]*name="([^"]+)"/);
+    const inferredMatch = /<step\b[^>]*>[\s\S]*?<element\s+[^>]*name="([^"]+)"/.exec(ruleInfo.oldRuleXml);
     if (!inferredMatch) {
       return JSON.stringify({
         success: false,
@@ -3085,7 +3076,7 @@ function ioBwNameToHanaSqlColumn(name: string): string {
  * Appends RECORD and SQL__PROCEDURE__SOURCE__RECORD at the end.
  */
 export function buildHanaEndSelect(xml: string): string {
-  const tgtSegMatch = xml.match(/<target\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/);
+  const tgtSegMatch = /<target\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/.exec(xml);
   if (!tgtSegMatch) return 'outTab = SELECT * FROM :inTab;';
 
   // Collect fields with their posit for ordering. Only an InfoObject-backed element carries the
@@ -3139,7 +3130,7 @@ export async function bwSetTransformationRoutine(
   // Step 3: Guard — reject if this specific routine type already exists anywhere in the
   //         document, regardless of group id. The server persists a sole expert routine group
   //         as id="1" (not id="0"), so a group-scoped check would miss it.
-  const routineTypeExists = new RegExp(`<rule\\b[^>]*\\broutinetype="${routineTypeUpper}"`).test(xml1);
+  const routineTypeExists = new RegExp(String.raw`<rule\b[^>]*\broutinetype="${routineTypeUpper}"`).test(xml1);
   if (routineTypeExists) {
     return JSON.stringify({
       success: false,
@@ -3159,7 +3150,7 @@ export async function bwSetTransformationRoutine(
   // expert routine; a remaining field-mapping group makes the server generate a plain ABAP
   // class and force ABAP runtime (see payloads/trfn_routine_expert_hana_delta2.md).
   const isHanaExpert = routineType === 'expert' && hanaRuntime === 'true';
-  const xmlBase = isHanaExpert ? xml1.replace(/<group\b[\s\S]*?<\/group>/g, '') : xml1;
+  const xmlBase = isHanaExpert ? xml1.replaceAll(/<group\b[\s\S]*?<\/group>/g, '') : xml1;
 
   // Step 5: Locate the field-mapping group and determine next free rule ID (max existing + 1).
   //         Both are computed on xmlBase — for HANA expert the groups are already stripped, so
@@ -3227,9 +3218,9 @@ export async function bwSetTransformationRoutine(
 
 /** The generated _M class: from classNameA, from an existing StepRoutine, or from the name. */
 function routineClassNameM(xml: string, trfnUpper: string): string {
-  const classNameAMatch = xml.match(/\bclassNameA="([^"]+)"/);
+  const classNameAMatch = /\bclassNameA="([^"]+)"/.exec(xml);
   if (classNameAMatch) return classNameAMatch[1].replace(/_A$/, '_M');
-  const classNameMMatch = xml.match(/\bclassNameM="([^"]+)"/);
+  const classNameMMatch = /\bclassNameM="([^"]+)"/.exec(xml);
   if (classNameMMatch) return classNameMMatch[1];
   // ABAP runtime, no routines yet — derive from transformation name
   return `/BIC/${trfnUpper.slice(-20)}_M`;
@@ -3248,8 +3239,8 @@ function nextRoutineRuleId(xml: string): number {
 /** The names of the fields of the source or target segment, in document order. */
 function routineSegmentFields(xml: string, side: 'source' | 'target', trfnUpper: string): string[] {
   const segMatch = side === 'source'
-    ? xml.match(/<source\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/)
-    : xml.match(/<target\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/);
+    ? (/<source\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/.exec(xml))
+    : (/<target\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/.exec(xml));
   if (!segMatch) {
     throw new Error(`Could not extract ${side} segment from transformation ${trfnUpper}.`);
   }
@@ -3362,7 +3353,7 @@ async function writeRoutineSkeleton(
  * verbatim (never interpreted as regex back-references).
  */
 function replaceMethodBlock(fullSource: string, methodName: string, newBlock: string): string {
-  const re = new RegExp(`METHOD\\s+${methodName}\\b[\\s\\S]*?ENDMETHOD\\s*\\.`, 'i');
+  const re = new RegExp(String.raw`METHOD\s+${methodName}\b[\s\S]*?ENDMETHOD\s*\.`, 'i');
   if (!re.test(fullSource)) {
     throw new Error(
       `Method ${methodName} not found in the generated class source — cannot splice the routine body.`,
@@ -3373,8 +3364,8 @@ function replaceMethodBlock(fullSource: string, methodName: string, newBlock: st
 
 /** The generated _M class: classNameM, else classNameA (_A → _M), else derived from the name. */
 function existingRoutineClassNameM(xml: string, trfnUpper: string): string {
-  const mMatch = xml.match(/\bclassNameM="([^"]+)"/);
-  const aMatch = xml.match(/\bclassNameA="([^"]+)"/);
+  const mMatch = /\bclassNameM="([^"]+)"/.exec(xml);
+  const aMatch = /\bclassNameA="([^"]+)"/.exec(xml);
   if (mMatch) return mMatch[1];
   if (aMatch) return aMatch[1].replace(/_A$/, '_M');
   return `/BIC/${trfnUpper.slice(-20)}_M`;
@@ -3437,7 +3428,7 @@ export async function bwSetTransformationExpertRoutine(
   // existing routine's code — it does not create the routine rule/stub. Skip the guard
   // when the caller passes an explicit method name (e.g. a field routine).
   if (!methodName) {
-    const routineExists = new RegExp(`\\broutinetype="${routineTypeUpper}"`).test(xml0);
+    const routineExists = new RegExp(String.raw`\broutinetype="${routineTypeUpper}"`).test(xml0);
     if (!routineExists) {
       return JSON.stringify({
         success: false,
@@ -3627,7 +3618,7 @@ export function setStartRoutineSourceFields(
   fields: string[] | undefined,
   excludeFields: string[] | undefined,
 ): { xml: string; selected: string[]; total: number } | { error: string } {
-  const rule = xml.match(/(<rule\b[^>]*\broutinetype="START"[^>]*>)([\s\S]*?)(<step\b[\s\S]*?\/>)(\s*<\/rule>)/);
+  const rule = /(<rule\b[^>]*\broutinetype="START"[^>]*>)([\s\S]*?)(<step\b[\s\S]*?\/>)(\s*<\/rule>)/.exec(xml);
   if (!rule) return { error: 'The transformation has no START routine. Use bw_set_transformation_routine to create one first.' };
   const all = listSourceSegmentFields(xml);
   const byUpper = new Map(all.map((f) => [f.toUpperCase(), f]));
@@ -3663,7 +3654,7 @@ async function setStartRoutineFields(
   }
   // The backend can accept the write and still drop the rule, so the stored list decides.
   const saved = (await freshReadInactive(lower)).body;
-  const storedRule = saved.match(/<rule\b[^>]*\broutinetype="START"[^>]*>([\s\S]*?)<\/rule>/)?.[1];
+  const storedRule = (/<rule\b[^>]*\broutinetype="START"[^>]*>([\s\S]*?)<\/rule>/.exec(saved))?.[1];
   const stored = storedRule === undefined ? [] : [...storedRule.matchAll(/#\/\/\/source\/segment1\/([^<]+)</g)].map((m) => m[1]);
   // The server puts every source field a rule reads back into the list, so more fields than
   // requested is its doing; a requested field that is missing is a failed write.
@@ -3701,7 +3692,7 @@ async function setStartRoutineFields(
 
 /** Read all target fields from the segment in document order. */
 function endRoutineTargetFields(xml: string, trfnUpper: string): string[] {
-  const tgtSegMatch = xml.match(/<target\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/);
+  const tgtSegMatch = /<target\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/.exec(xml);
   if (!tgtSegMatch) {
     throw new Error(`Could not extract target segment from transformation ${trfnUpper}.`);
   }
@@ -3795,7 +3786,7 @@ export async function bwSetTransformationRoutineFields(
 
   // Capture: (1) opening rule tag, (2) old target block, (3) self-closing step, (4) whitespace + </rule>
   const endRuleRegex = /(<rule\b[^>]*\broutinetype="END"[^>]*>)([\s\S]*?)(<step\b[\s\S]*?\/>)(\s*<\/rule>)/;
-  const endRuleMatch = xml.match(endRuleRegex);
+  const endRuleMatch = endRuleRegex.exec(xml);
   if (!endRuleMatch) {
     return JSON.stringify({
       success: false,
@@ -3896,7 +3887,7 @@ export async function bwDeleteTransformationRoutine(
   // The routine group id is not fixed — a sole expert routine group is persisted as id="1",
   // not id="0" — so scan all groups rather than assuming id="0".
   const ruleRegex = new RegExp(
-    `<rule\\b[^>]*\\broutinetype="${routineTypeUpper}"[^>]*>[\\s\\S]*?<\\/rule>`,
+    String.raw`<rule\b[^>]*\broutinetype="${routineTypeUpper}"[^>]*>[\s\S]*?<\/rule>`,
     'i'
   );
   const groupRegex = /<group\b[^>]*>[\s\S]*?<\/group>/g;
@@ -3972,7 +3963,7 @@ async function readActiveHanaRuntime(trfnLower: string): Promise<'true' | 'false
       `/sap/bw/modeling/trfn/${bwSeg(trfnLower)}/a?forceCacheUpdate=true`,
       trfnAccept()
     );
-    const m = body.match(/\bHANARuntime="(true|false)"/);
+    const m = /\bHANARuntime="(true|false)"/.exec(body);
     return (m?.[1] as 'true' | 'false' | undefined) ?? null;
   } catch {
     return null;
@@ -4163,27 +4154,27 @@ function parseRules(xml: string): ParsedRule[] {
       rules.push({
         xml: m[0],
         open: `<rule${m[1]}>`,
-        id: m[1].match(/\bid="(\d+)"/)?.[1] ?? '',
+        id: (/\bid="(\d+)"/.exec(m[1]))?.[1] ?? '',
         groupId: group[1],
         sources: [...body.matchAll(/<source\b[^>]*\bid="(\d+)"[^>]*>([\s\S]*?)<\/source>/g)].map((x) => ({
           xml: x[0],
           id: x[1],
-          field: x[2].match(/\/source\/segment1\/([^<]+)</)?.[1] ?? '',
+          field: (/\/source\/segment1\/([^<]+)</.exec(x[2]))?.[1] ?? '',
           feeds: [...x[2].matchAll(/<input>([^<]+)<\/input>/g)].map((i) => i[1]).join(' '),
         })),
         targets: [...body.matchAll(/<target\b([^>]*)>([\s\S]*?)<\/target>/g)].map((x) => ({
           xml: x[0],
           attrs: x[1].replace(/\s+id="[^"]*"/, ''),
-          id: x[1].match(/\bid="(\d+)"/)?.[1] ?? '',
-          field: x[2].match(/\/target\/segment1\/([^<]+)</)?.[1] ?? '',
-          from: x[2].match(/<output>([^<]+)<\/output>/)?.[1] ?? '',
+          id: (/\bid="(\d+)"/.exec(x[1]))?.[1] ?? '',
+          field: (/\/target\/segment1\/([^<]+)</.exec(x[2]))?.[1] ?? '',
+          from: (/<output>([^<]+)<\/output>/.exec(x[2]))?.[1] ?? '',
         })),
         steps: [...body.matchAll(/<step\b([^>]*)>([\s\S]*?)<\/step>/g)].map((x) => ({
           xml: x[0],
           open: x[1],
-          id: x[1].match(/\bid="(\d+)"/)?.[1] ?? '',
-          rank: x[1].match(/\brank="([^"]*)"/)?.[1] ?? 'MAIN',
-          type: x[1].match(/\btype="([A-Z_]+)"/)?.[1] ?? '',
+          id: (/\bid="(\d+)"/.exec(x[1]))?.[1] ?? '',
+          rank: (/\brank="([^"]*)"/.exec(x[1]))?.[1] ?? 'MAIN',
+          type: (/\btype="([A-Z_]+)"/.exec(x[1]))?.[1] ?? '',
         })),
       });
     }
@@ -4193,10 +4184,10 @@ function parseRules(xml: string): ParsedRule[] {
 
 /** The unit or currency field each key figure of the target structure refers to. */
 function targetUnitFields(xml: string): Map<string, string> {
-  const segment = xml.match(/<target\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/)?.[1] ?? '';
+  const segment = (/<target\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/.exec(xml))?.[1] ?? '';
   const out = new Map<string, string>();
   for (const m of segment.matchAll(/<element\b[^>]*\bname="([^"]+)"[^>]*>([\s\S]*?)<\/element>/g)) {
-    const unit = m[2].match(/<unitCurrencyElement>#\/\/\/target\/segment1\/([^<]+)<\/unitCurrencyElement>/)?.[1];
+    const unit = (/<unitCurrencyElement>#\/\/\/target\/segment1\/([^<]+)<\/unitCurrencyElement>/.exec(m[2]))?.[1];
     if (unit) out.set(m[1].toUpperCase(), unit.toUpperCase());
   }
   return out;
@@ -4275,7 +4266,7 @@ function splitRule(
     .filter((i) => !conversionUnitSource || !i[0].includes(`/source${conversionUnitSource.id}</output>`));
   const keptSources = mainSources
     .filter((src) => src !== conversionUnitSource)
-    .map((src) => src.xml.replace(/<input>[^<]*<\/input>/g, (ref) => (ref.includes(`${feedsStep(main.id)}input`) ? ref : '')));
+    .map((src) => src.xml.replaceAll(/<input>[^<]*<\/input>/g, (ref) => (ref.includes(`${feedsStep(main.id)}input`) ? ref : '')));
   const valueRule =
     `<rule id="${rule.id}" conversiontype="NO_CONVERSION" description="">${keptSources.join('')}` +
     `<target${valueTarget.attrs} id="${valueTarget.id}"><output>#///group${g}/rule${rule.id}/step${main.id}/output1</output>` +
@@ -4434,19 +4425,19 @@ const ROOT_SETTINGS: ReadonlyArray<['initialize_null_values' | 'enable_inverse_r
 ];
 
 function setTagAttribute(tag: string, name: string, value: string): string {
-  const re = new RegExp(`\\s${name}="[^"]*"`);
+  const re = new RegExp(String.raw`\s${name}="[^"]*"`);
   if (re.test(tag)) return tag.replace(re, ` ${name}="${value}"`);
   return tag.replace(/(\/?>)$/, ` ${name}="${value}"$1`);
 }
 
 function tagAttribute(tag: string, name: string): string | undefined {
-  return tag.match(new RegExp(`\\s${name}="([^"]*)"`))?.[1];
+  return (new RegExp(String.raw`\s${name}="([^"]*)"`).exec(tag))?.[1];
 }
 
 /** The open tag of a segment element by field name, within the source or the target structure. */
 function segmentElementTag(xml: string, side: 'source' | 'target', field: string): string | undefined {
-  const segment = xml.match(new RegExp(`<${side}\\b[^>]*>[\\s\\S]*?<segment[^>]*>([\\s\\S]*?)<\\/segment>`))?.[1] ?? '';
-  return segment.match(new RegExp(`<element\\b[^>]*\\bname="${escapeRegExp(field)}"[^>]*>`))?.[0];
+  const segment = (new RegExp(String.raw`<${side}\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>`).exec(xml))?.[1] ?? '';
+  return (new RegExp(String.raw`<element\b[^>]*\bname="${escapeRegExp(field)}"[^>]*>`).exec(segment))?.[0];
 }
 
 function escapeRegExp(text: string): string {
@@ -4500,7 +4491,7 @@ function applyRootSettings(
   note: SettingNote,
   changes: string[],
 ): { xml: string } | { error: string } {
-  const root = xml.match(/<trfn:transformation\b[^>]*>/)?.[0];
+  const root = (/<trfn:transformation\b[^>]*>/.exec(xml))?.[0];
   if (!root) return { error: 'The document has no transformation root element.' };
   let newRoot = root;
   let unitHandling: boolean | undefined;
@@ -4578,7 +4569,7 @@ function applyRuleDescription(
 ): { xml: string } | { error: string } {
   const rule = findRuleForTarget(xml, target);
   if (!rule) return { error: `No rule found for target field ${target}.` };
-  const open = rule.oldRuleXml.match(/^<rule\b[^>]*>/)?.[0] ?? '';
+  const open = (/^<rule\b[^>]*>/.exec(rule.oldRuleXml))?.[0] ?? '';
   const text = description.trim();
   note(decodeXmlEntities(tagAttribute(open, 'description') ?? '') !== text, `${target}: rule_description = "${text}"`);
   return { xml: xml.replace(rule.oldRuleXml, rule.oldRuleXml.replace(open, setTagAttribute(open, 'description', escapeXmlAttr(text)))) };
@@ -4603,7 +4594,7 @@ function applyConversionExit(
   const value = wanted ? 'YES' : 'NO';
   let changed = false;
   let refused = false;
-  const newRule = rule.oldRuleXml.replace(/<target\b[^>]*>/g, (targetTag) => {
+  const newRule = rule.oldRuleXml.replaceAll(/<target\b[^>]*>/g, (targetTag) => {
     const current = tagAttribute(targetTag, 'performConversionExit');
     if (current === 'NOT_SUPPORTED') {
       refused = true;
@@ -4701,13 +4692,13 @@ export async function bwUpdateTransformationSettings(client: BwClient, args: Tra
  * comes back unchanged when the group has a rule of its own for the target.
  */
 export function materializeReferencedRule(xml: string, groupId: string, targetField: string): string {
-  const group = xml.match(new RegExp(`<group\\s+id="${groupId}"[^>]*>[\\s\\S]*?<\\/group>`))?.[0];
+  const group = (new RegExp(String.raw`<group\s+id="${groupId}"[^>]*>[\s\S]*?<\/group>`).exec(xml))?.[0];
   if (!group) return xml;
   for (const ref of group.matchAll(/<rule\b([^>]*)>\s*<refRule>#\/\/\/group(\d+)\/rule(\d+)<\/refRule>\s*<\/rule>/g)) {
-    const original = xml.match(new RegExp(`<group\\s+id="${ref[2]}"[^>]*>[\\s\\S]*?<\\/group>`))?.[0]
-      .match(new RegExp(`<rule\\b[^>]*\\bid="${ref[3]}"[^>]*>[\\s\\S]*?<\\/rule>`))?.[0];
-    if (!original || !original.includes(`<elementRef>#///target/segment1/${targetField.toUpperCase()}</elementRef>`)) continue;
-    const id = ref[1].match(/\bid="(\d+)"/)?.[1] ?? '';
+    const original = (new RegExp(String.raw`<group\s+id="${ref[2]}"[^>]*>[\s\S]*?<\/group>`).exec(xml))?.[0]
+      .match(new RegExp(String.raw`<rule\b[^>]*\bid="${ref[3]}"[^>]*>[\s\S]*?<\/rule>`))?.[0];
+    if (!original?.includes(`<elementRef>#///target/segment1/${targetField.toUpperCase()}</elementRef>`)) continue;
+    const id = (/\bid="(\d+)"/.exec(ref[1]))?.[1] ?? '';
     const copy = original
       .split(`#///group${ref[2]}/rule${ref[3]}/`).join(`#///group${groupId}/rule${id}/`)
       .replace(/^<rule\b[^>]*>/, (open) => open.replace(/\bid="\d+"/, `id="${id}"`));
@@ -4726,7 +4717,7 @@ export function referenceStandardRule(xml: string, groupId: string, targetField:
   if (!standardRule) return { error: `The standard rule group has no rule for ${target}.` };
   const own = findRuleForTarget(xml, target, groupId);
   if (!own) {
-    const group = xml.match(new RegExp(`<group\\s+id="${groupId}"[^>]*>[\\s\\S]*?<\\/group>`))?.[0] ?? '';
+    const group = (new RegExp(String.raw`<group\s+id="${groupId}"[^>]*>[\s\S]*?<\/group>`).exec(xml))?.[0] ?? '';
     if (group.includes(`<refRule>#///group${standard.id}/rule${standardRule.ruleId}</refRule>`)) return { error: `${target} already follows the standard rule group.` };
     return { error: `The rule group has no rule for ${target}.` };
   }
@@ -4745,14 +4736,14 @@ export interface RuleGroupInfo {
   rules: number;
 }
 
-const TECHNICAL_TARGETS: ReadonlyArray<string> = ['0RECORDMODE', '0RECORDTP'];
+const TECHNICAL_TARGETS: ReadonlySet<string> = new Set(['0RECORDMODE', '0RECORDTP']);
 
 /** The rule groups of a transformation, in document order. */
 export function listRuleGroups(xml: string): RuleGroupInfo[] {
   return [...xml.matchAll(/<group\b([^>]*)>([\s\S]*?)<\/group>/g)].map((m) => ({
-    id: m[1].match(/\bid="(\d+)"/)?.[1] ?? '',
-    description: decodeXmlEntities(m[1].match(/\bdescription="([^"]*)"/)?.[1] ?? ''),
-    type: m[1].match(/\btype="([^"]*)"/)?.[1] ?? '',
+    id: (/\bid="(\d+)"/.exec(m[1]))?.[1] ?? '',
+    description: decodeXmlEntities((/\bdescription="([^"]*)"/.exec(m[1]))?.[1] ?? ''),
+    type: (/\btype="([^"]*)"/.exec(m[1]))?.[1] ?? '',
     rules: [...m[2].matchAll(/<rule\b/g)].length,
   }));
 }
@@ -4779,13 +4770,13 @@ export function addRuleGroup(xml: string, description: string): { xml: string; g
   if (listRuleGroups(xml).some((g) => g.description.toUpperCase() === description.trim().toUpperCase())) {
     return { error: `A rule group named "${description.trim()}" already exists.` };
   }
-  const standardId = standard[1].match(/\bid="(\d+)"/)?.[1] ?? '1';
+  const standardId = (/\bid="(\d+)"/.exec(standard[1]))?.[1] ?? '1';
   const segments = (standard[1].match(/\s(?:sourceSegment|targetSegment)="[^"]*"/g) ?? []).join('');
-  const groupId = String(Math.max(...groups.map((m) => Number(m[1].match(/\bid="(\d+)"/)?.[1] ?? 0))) + 1);
+  const groupId = String(Math.max(...groups.map((m) => Number((/\bid="(\d+)"/.exec(m[1]))?.[1] ?? 0))) + 1);
 
   const standardRuleOf = new Map<string, string>();
   for (const r of standard[2].matchAll(/<rule\b([^>]*)>([\s\S]*?)<\/rule>/g)) {
-    const id = r[1].match(/\bid="(\d+)"/)?.[1] ?? '';
+    const id = (/\bid="(\d+)"/.exec(r[1]))?.[1] ?? '';
     for (const t of r[2].matchAll(/<elementRef>#\/\/\/target\/segment1\/([^<]+)<\/elementRef>/g)) standardRuleOf.set(t[1].toUpperCase(), id);
   }
 
@@ -4797,12 +4788,12 @@ export function addRuleGroup(xml: string, description: string): { xml: string; g
     return String(id);
   };
 
-  const targetSegment = xml.match(/<target\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/)?.[1] ?? '';
+  const targetSegment = (/<target\b[^>]*>[\s\S]*?<segment[^>]*>([\s\S]*?)<\/segment>/.exec(xml))?.[1] ?? '';
   let rules = '';
   for (const el of targetSegment.matchAll(/<element\b([^>]*\bposit="[^"]*"[^>]*)>[\s\S]*?<\/element>/g)) {
-    const name = el[1].match(/\bname="([^"]+)"/)?.[1] ?? '';
-    const infoObject = el[1].match(/\binfoObjectName="([^"]+)"/)?.[1] ?? '';
-    if (!name || TECHNICAL_TARGETS.includes(infoObject) || /__TECH_FIELDS__/.test(el[1])) continue;
+    const name = (/\bname="([^"]+)"/.exec(el[1]))?.[1] ?? '';
+    const infoObject = (/\binfoObjectName="([^"]+)"/.exec(el[1]))?.[1] ?? '';
+    if (!name || TECHNICAL_TARGETS.has(infoObject) || /__TECH_FIELDS__/.test(el[1])) continue;
     const id = nextId();
     if (/\bkey="true"/.test(el[1])) {
       const original = standardRuleOf.get(name.toUpperCase());
@@ -4841,7 +4832,7 @@ function ruleGroupEdit(xml: string, args: RuleGroupArgs, nameUpper: string): Rul
   if (!args.group?.trim()) return { error: `action "${args.action}" needs group, the id or the description of the rule group.` };
   const found = findRuleGroup(xml, args.group);
   if (!found) return { error: `No rule group "${args.group}" found, or the name is not unique.` };
-  const tag = xml.match(new RegExp(`<group\\s+id="${found.id}"[^>]*>`))?.[0];
+  const tag = (new RegExp(String.raw`<group\s+id="${found.id}"[^>]*>`).exec(xml))?.[0];
   if (!tag) return { error: `Rule group ${found.id} could not be located in the document.` };
   if (args.action === 'rename') return renameRuleGroupEdit(xml, args, found, tag, nameUpper);
   if (args.action === 'use_standard_rule') return useStandardRuleEdit(xml, args, found, nameUpper);
@@ -4894,7 +4885,7 @@ function removeRuleGroupEdit(xml: string, found: RuleGroupInfo, nameUpper: strin
   if (found.type === 'T' || found.type === 'G' || found.id === standardId) {
     return { error: `Rule group "${found.description}" belongs to the transformation and cannot be removed.` };
   }
-  const whole = xml.match(new RegExp(`<group\\s+id="${found.id}"[^>]*>[\\s\\S]*?<\\/group>`))?.[0];
+  const whole = (new RegExp(String.raw`<group\s+id="${found.id}"[^>]*>[\s\S]*?<\/group>`).exec(xml))?.[0];
   if (!whole) return { error: `Rule group ${found.id} could not be located in the document.` };
   return {
     xml: xml.replace(whole, ''),

@@ -34,7 +34,7 @@ async function bwDeleteQuery(
       'x-csrf-token': csrf,
       ...lockSessionHeader(),
     });
-  const lockMatch = lockResponse.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/);
+  const lockMatch = /<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(lockResponse.body);
   if (!lockMatch) {
     throw new Error(`No <LOCK_HANDLE> in query delete lock response:\n${lockResponse.body}`);
   }
@@ -67,8 +67,8 @@ async function bwDeleteQuery(
     let em: RegExpExecArray | null;
     while ((em = entryRegex.exec(deleteResponse.body)) !== null) {
       const entry = em[1];
-      const messageType = entry.match(/messageType="([^"]*)"/)?.[1] ?? '';
-      const title = entry.match(/<atom:title[^>]*>([\s\S]*?)<\/atom:title>/)?.[1]?.trim() ?? '';
+      const messageType = (/messageType="([^"]*)"/.exec(entry))?.[1] ?? '';
+      const title = (/<atom:title[^>]*>([\s\S]*?)<\/atom:title>/.exec(entry))?.[1]?.trim() ?? '';
       if (messageType === 'Error') errorTitles.push(title || '(no title)');
       else if (title) messages.push(title);
     }
@@ -119,7 +119,7 @@ async function deleteOnActivePath(client: BwClient, type: 'plsq' | 'filter', obj
     'x-csrf-token': await client.getCsrfToken(),
     ...lockSessionHeader(),
   });
-  const handle = lock.body.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/)?.[1];
+  const handle = (/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/.exec(lock.body))?.[1];
   if (!handle) throw new Error(`No <LOCK_HANDLE> in delete lock response:\n${lock.body}`);
   let body: string;
   try {

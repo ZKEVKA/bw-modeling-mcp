@@ -108,10 +108,10 @@ export function findExceptions(doc: string): ExceptionElement[] {
   let m: RegExpExecArray | null;
   while ((m = EXCEPTION_RE.exec(sub)) !== null) {
     const full = m[0];
-    const openTag = full.match(/^<Qry:exceptions\b[^>]*?\/?>/)?.[0] ?? full;
+    const openTag = (/^<Qry:exceptions\b[^>]*?\/?>/.exec(full))?.[0] ?? full;
     out.push({
-      id: openTag.match(/\bid="([^"]+)"/)?.[1] ?? '',
-      description: unescapeXml(full.match(/<Qry:description\b[^>]*\bvalue="([^"]*)"/)?.[1] ?? ''),
+      id: (/\bid="([^"]+)"/.exec(openTag))?.[1] ?? '',
+      description: unescapeXml((/<Qry:description\b[^>]*\bvalue="([^"]*)"/.exec(full))?.[1] ?? ''),
       start: region.start + m.index,
       end: region.start + m.index + full.length,
       full,
@@ -137,8 +137,8 @@ function resolveException(doc: string, ref: string, context: string): ExceptionE
 function nextExceptionNumber(doc: string): number {
   let max = 0;
   for (const e of findExceptions(doc)) {
-    const dh = e.full.match(/<Qry:defaultHint>[\s\S]*?<\/Qry:defaultHint>/)?.[0] ?? '';
-    const n = dh.match(/<Qry:value>(\d+)<\/Qry:value>/)?.[1];
+    const dh = (/<Qry:defaultHint>[\s\S]*?<\/Qry:defaultHint>/.exec(e.full))?.[0] ?? '';
+    const n = (/<Qry:value>(\d+)<\/Qry:value>/.exec(dh))?.[1];
     if (n && parseInt(n, 10) > max) max = parseInt(n, 10);
   }
   return max + 1;
@@ -212,10 +212,10 @@ function cellModeEl(tag: string, cell: CellMode): string {
 }
 
 function readCellMode(xml: string, tag: string): CellMode | undefined {
-  const el = xml.match(new RegExp(`<Qry:${tag}>[\\s\\S]*?<\\/Qry:${tag}>`))?.[0];
+  const el = (new RegExp(String.raw`<Qry:${tag}>[\s\S]*?<\/Qry:${tag}>`).exec(xml))?.[0];
   if (!el) return undefined;
-  const mode = el.match(/<Qry:dataCellMode>([^<]*)<\/Qry:dataCellMode>/)?.[1] as CellMode['mode'] | undefined;
-  const member = el.match(/<Qry:member>([^<]*)<\/Qry:member>/)?.[1];
+  const mode = (/<Qry:dataCellMode>([^<]*)<\/Qry:dataCellMode>/.exec(el))?.[1] as CellMode['mode'] | undefined;
+  const member = (/<Qry:member>([^<]*)<\/Qry:member>/.exec(el))?.[1];
   return mode ? { mode, ...(member ? { member } : {}) } : undefined;
 }
 
@@ -274,7 +274,7 @@ function flagAttrs(active: boolean, before: boolean, dataCells: boolean): string
 }
 
 function readFlag(openTag: string, attr: string): boolean {
-  return openTag.match(new RegExp(`\\b${attr}="([^"]*)"`))?.[1] !== 'false';
+  return (new RegExp(String.raw`\b${attr}="([^"]*)"`).exec(openTag))?.[1] !== 'false';
 }
 
 function buildException(
@@ -349,8 +349,8 @@ function dropUnusedVariables(doc: string, removedXml: string): string {
   let out = doc;
   for (const m of removedXml.matchAll(/<Qry:variable>([^<]+)<\/Qry:variable>/g)) {
     const id = m[1];
-    const stillUsed = new RegExp(`<Qry:variable>${escapeRegex(id)}</Qry:variable>|\\bvariable="${escapeRegex(id)}"`).test(
-      out.replace(/<Qry:subComponents\b[^>]*?(\/>|>[\s\S]*?<\/Qry:subComponents>)/g, '')
+    const stillUsed = new RegExp(String.raw`<Qry:variable>${escapeRegex(id)}</Qry:variable>|\bvariable="${escapeRegex(id)}"`).test(
+      out.replaceAll(/<Qry:subComponents\b[^>]*?(\/>|>[\s\S]*?<\/Qry:subComponents>)/g, '')
     );
     if (!stillUsed) out = removeSubComponentById(out, id);
   }
@@ -485,7 +485,7 @@ function applyUpdateException(
   if (!op.exception) throw new Error('exception is required.');
   if (op.for_each_member) throw new Error('for_each_member only goes with add_exception.');
   const target = resolveException(state.doc, op.exception, 'update_exception');
-  const openTag = target.full.match(/^<Qry:exceptions\b[^>]*?>/)?.[0] ?? '';
+  const openTag = (/^<Qry:exceptions\b[^>]*?>/.exec(target.full))?.[0] ?? '';
   const changes: string[] = [];
   const scope = scopeFor(structures, op, currentScope(target.full), 'update_exception');
   if (op.defined_on !== undefined || op.display_on !== undefined || op.display_all_elements !== undefined) {
@@ -501,9 +501,9 @@ function applyUpdateException(
   if (op.description !== undefined) changes.push(`description '${op.description}'`);
   const flags = updatedFlags(op, openTag, changes);
   if (changes.length === 0) throw new Error('Nothing to change: pass description, thresholds, defined_on, display_on or a flag.');
-  const hint = target.full.match(/<Qry:defaultHint>[\s\S]*?<\/Qry:defaultHint>/)?.[0];
+  const hint = (/<Qry:defaultHint>[\s\S]*?<\/Qry:defaultHint>/.exec(target.full))?.[0];
   const n = parseInt(hint?.match(/<Qry:value>(\d+)<\/Qry:value>/)?.[1] ?? '', 10) || nextExceptionNumber(state.doc);
-  const chaCell = target.full.match(/<Qry:chaCell\b[^>]*?(\/>|>[\s\S]*?<\/Qry:chaCell>)/)?.[0] ?? '<Qry:chaCell>Rows</Qry:chaCell>';
+  const chaCell = (/<Qry:chaCell\b[^>]*?(\/>|>[\s\S]*?<\/Qry:chaCell>)/.exec(target.full))?.[0] ?? '<Qry:chaCell>Rows</Qry:chaCell>';
   const xml = buildException(target.id, n, description, tokens, scope, flags, chaCell);
   let doc = state.doc.slice(0, target.start) + xml + state.doc.slice(target.end);
   if (op.thresholds) doc = dropUnusedVariables(embedVariables(doc, thresholdVariables(op.thresholds), variables), target.full);

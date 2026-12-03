@@ -74,18 +74,18 @@ export interface VariableInput {
 // ── XML helpers ────────────────────────────────────────────────────────────────
 
 function attr(s: string, name: string): string | null {
-  const m = s.match(new RegExp(`\\b${name}="([^"]*)"`));
+  const m = new RegExp(String.raw`\b${name}="([^"]*)"`).exec(s);
   return m
-    ? m[1].replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&')
+    ? m[1].replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&quot;', '"').replaceAll('&apos;', "'").replaceAll('&amp;', '&')
     : null;
 }
 
 function xmlEscape(s: string): string {
   return s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
 }
 
 // ── Parsing ────────────────────────────────────────────────────────────────────
@@ -112,7 +112,7 @@ interface TupleSection {
 }
 
 function parseQueryViewAttrs(xml: string): Record<string, string | null> {
-  const m = xml.match(/<queryView\b([\s\S]*?)>/);
+  const m = /<queryView\b([\s\S]*?)>/.exec(xml);
   const a = m?.[1] ?? '';
   return {
     name: attr(a, 'name'),
@@ -129,13 +129,13 @@ interface MetaData {
 }
 
 function parseMetaData(xml: string): MetaData | null {
-  const mdMatch = xml.match(/<metaData\b([\s\S]*?)>([\s\S]*?)<\/metaData>/);
+  const mdMatch = /<metaData\b([\s\S]*?)>([\s\S]*?)<\/metaData>/.exec(xml);
   if (!mdMatch) return null;
   const mdAttrs = mdMatch[1];
   const mdBody = mdMatch[2];
 
   const keyFigures: MetaData['keyFigures'] = [];
-  const kfBlock = mdBody.match(/<keyFigures>([\s\S]*?)<\/keyFigures>/)?.[1] ?? '';
+  const kfBlock = (/<keyFigures>([\s\S]*?)<\/keyFigures>/.exec(mdBody))?.[1] ?? '';
   const entryRe = /<entry\b([\s\S]*?)(?:\/>|>)/g;
   let em: RegExpExecArray | null;
   while ((em = entryRe.exec(kfBlock)) !== null) {
@@ -149,7 +149,7 @@ function parseMetaData(xml: string): MetaData | null {
   }
 
   const characteristics: MetaData['characteristics'] = [];
-  const chaBlock = mdBody.match(/<characteristics>([\s\S]*?)<\/characteristics>/)?.[1] ?? '';
+  const chaBlock = (/<characteristics>([\s\S]*?)<\/characteristics>/.exec(mdBody))?.[1] ?? '';
   entryRe.lastIndex = 0;
   while ((em = entryRe.exec(chaBlock)) !== null) {
     const a = em[1];
@@ -196,7 +196,7 @@ interface VariablesContainer {
 }
 
 function parseVariablesContainer(xml: string): VariablesContainer | null {
-  const vcMatch = xml.match(/<variablesContainer\b([\s\S]*?)>([\s\S]*?)<\/variablesContainer>/);
+  const vcMatch = /<variablesContainer\b([\s\S]*?)>([\s\S]*?)<\/variablesContainer>/.exec(xml);
   if (!vcMatch) return null;
   const vcAttrs = vcMatch[1];
   const vcBody = vcMatch[2];
@@ -248,7 +248,7 @@ interface SpaceFilter {
 }
 
 function parseSpace(xml: string): SpaceFilter[] {
-  const spaceMatch = xml.match(/<space>([\s\S]*?)<\/space>/);
+  const spaceMatch = /<space>([\s\S]*?)<\/space>/.exec(xml);
   if (!spaceMatch) return [];
   const result: SpaceFilter[] = [];
   const ioRe = /<infoObject\b([\s\S]*?)>([\s\S]*?)<\/infoObject>/g;
@@ -287,7 +287,7 @@ interface ResultSet {
 }
 
 function parseTupleSection(sectionXml: string): TupleSection {
-  const headersBlock = sectionXml.match(/<headers>([\s\S]*?)<\/headers>/)?.[1] ?? '';
+  const headersBlock = (/<headers>([\s\S]*?)<\/headers>/.exec(sectionXml))?.[1] ?? '';
   const headers: TupleSection['headers'] = [];
   const hRe = /<entry\b([\s\S]*?)(?:\/>|>)/g;
   let hm: RegExpExecArray | null;
@@ -296,7 +296,7 @@ function parseTupleSection(sectionXml: string): TupleSection {
     headers.push({ name: attr(ha, 'name') ?? '', txt: attr(ha, 'txt') ?? '', id: attr(ha, 'id') ?? '' });
   }
 
-  const tuplesBlock = sectionXml.match(/<tuples\b[^>]*>([\s\S]*?)<\/tuples>/)?.[1] ?? '';
+  const tuplesBlock = (/<tuples\b[^>]*>([\s\S]*?)<\/tuples>/.exec(sectionXml))?.[1] ?? '';
   const tuples: Tuple[] = [];
   const tRe = /<tuple\b([\s\S]*?)>([\s\S]*?)<\/tuple>/g;
   let tm: RegExpExecArray | null;
@@ -341,17 +341,17 @@ function parseResultSet(xml: string): ResultSet {
     };
   }
 
-  const rsMatch = xml.match(/<resultSet\b([\s\S]*?)>([\s\S]*?)<\/resultSet>/);
+  const rsMatch = /<resultSet\b([\s\S]*?)>([\s\S]*?)<\/resultSet>/.exec(xml);
   const rsAttrs = rsMatch?.[1] ?? '';
   const rsBody = rsMatch?.[2] ?? '';
 
-  const columnsMatch = rsBody.match(/<columns\b[^>]*>([\s\S]*?)<\/columns>/);
-  const rowsMatch = rsBody.match(/<rows\b[^>]*>([\s\S]*?)<\/rows>/);
+  const columnsMatch = /<columns\b[^>]*>([\s\S]*?)<\/columns>/.exec(rsBody);
+  const rowsMatch = /<rows\b[^>]*>([\s\S]*?)<\/rows>/.exec(rsBody);
   const colParsed = columnsMatch ? parseTupleSection(columnsMatch[1]) : { headers: [], tuples: [] };
   const rowParsed = rowsMatch ? parseTupleSection(rowsMatch[1]) : { headers: [], tuples: [] };
 
   const cells: ResultSet['cells'] = [];
-  const dataBlock = rsBody.match(/<data\b[^>]*>([\s\S]*?)<\/data>/)?.[1] ?? '';
+  const dataBlock = (/<data\b[^>]*>([\s\S]*?)<\/data>/.exec(rsBody))?.[1] ?? '';
   const cellRe = /<cell\b([\s\S]*?)(?:\/>|>)/g;
   let cm: RegExpExecArray | null;
   while ((cm = cellRe.exec(dataBlock)) !== null) {
@@ -377,7 +377,7 @@ function parseResultSet(xml: string): ResultSet {
 }
 
 function parseMessages(xml: string): Array<{ type: string; txt: string }> {
-  const msgMatch = xml.match(/<messages>([\s\S]*?)<\/messages>/);
+  const msgMatch = /<messages>([\s\S]*?)<\/messages>/.exec(xml);
   if (!msgMatch) return [];
   const msgs: Array<{ type: string; txt: string }> = [];
   const eRe = /<entry\b([\s\S]*?)(?:\/>|>)/g;
@@ -416,7 +416,7 @@ function tupleLabel(values: TupleValue[]): string {
       return `${indent}${prefix}${label}`;
     }
     return label;
-  }).filter(s => s).join(' / ');
+  }).filter(Boolean).join(' / ');
 }
 
 export interface Paging {
@@ -446,8 +446,7 @@ function renderQueryDataText(xml: string, isGet: boolean, findings: string[] = [
   pushResultTable(lines, rs);
 
   if (findings.length > 0) {
-    lines.push('');
-    lines.push('── Not applied ──');
+    lines.push('', '── Not applied ──');
     for (const f of findings) lines.push(`  ${f}`);
   }
 
@@ -498,8 +497,7 @@ function pushVariables(lines: string[], vc: VariablesContainer | null): void {
   lines.push(`── Variables (inputRequired=${vc.inputRequired}) ──`);
   const allEmpty = vc.variables.every(v => v.selectValues.length === 0);
   if (vc.inputRequired === 'true' && allEmpty) {
-    lines.push('  NOTE: Input required — fill variables via POST before data is available.');
-    lines.push('        Use bw_get_filter_values to look up valid characteristic values.');
+    lines.push('  NOTE: Input required — fill variables via POST before data is available.', '        Use bw_get_filter_values to look up valid characteristic values.');
   }
   for (const v of vc.variables) {
     const req = v.mandatory === 'true' ? ' [REQUIRED]' : '';
@@ -509,8 +507,7 @@ function pushVariables(lines: string[], vc: VariablesContainer | null): void {
 
 function pushSpaceFilters(lines: string[], spaceFilters: SpaceFilter[]): void {
   if (spaceFilters.length === 0) return;
-  lines.push('');
-  lines.push('── Background Filters (query-defined, read-only) ──');
+  lines.push('', '── Background Filters (query-defined, read-only) ──');
   for (const f of spaceFilters) {
     const vals = f.selectValues.map(sv => `${sv.sign}${sv.op} ${sv.lowInt}`).join(', ');
     lines.push(`  ${f.name}: ${vals}`);
@@ -556,8 +553,7 @@ function cellText(cell: { txt: string; mcu?: boolean } | undefined): string {
 
 function pushMessages(lines: string[], msgs: Array<{ type: string; txt: string }>): void {
   if (msgs.length === 0) return;
-  lines.push('');
-  lines.push('── Messages ──');
+  lines.push('', '── Messages ──');
   for (const m of msgs) {
     lines.push(`  [${m.type}] ${m.txt}`);
   }
@@ -565,15 +561,13 @@ function pushMessages(lines: string[], msgs: Array<{ type: string; txt: string }
 
 function pushMetaData(lines: string[], metaData: MetaData): void {
   if (metaData.keyFigures.length > 0) {
-    lines.push('');
-    lines.push('── Available Key Figures ──');
+    lines.push('', '── Available Key Figures ──');
     for (const kf of metaData.keyFigures) {
       lines.push(`  ${kf.name} (${kf.txt}) [${kf.dataType}] id=${kf.id}`);
     }
   }
   if (metaData.characteristics.length > 0) {
-    lines.push('');
-    lines.push('── Available Characteristics ──');
+    lines.push('', '── Available Characteristics ──');
     for (const cha of metaData.characteristics) {
       const struct = cha.isStructure === 'true' ? ' [structure]' : '';
       lines.push(`  ${cha.name} (${cha.txt}) axis=${cha.axis}${struct} id=${cha.id}`);
@@ -615,9 +609,9 @@ function describeValue(v: { low?: string; lowInt?: string; high?: string; op?: s
 export function notApplied(state: { infoObjects: InfoObjectState[] }, xml: string): string[] {
   const findings: string[] = [];
   const responseState = new Map(
-    infoObjectBlocks(xml.match(/<state>([\s\S]*?)<\/state>/)?.[1] ?? '').map((b) => [b.name, b]),
+    infoObjectBlocks((/<state>([\s\S]*?)<\/state>/.exec(xml))?.[1] ?? '').map((b) => [b.name, b]),
   );
-  const effective = effectiveSelection(xml.match(/<effective>([\s\S]*?)<\/effective>/)?.[1] ?? '');
+  const effective = effectiveSelection((/<effective>([\s\S]*?)<\/effective>/.exec(xml))?.[1] ?? '');
 
   for (const io of state.infoObjects) {
     findings.push(...stateFindings(io, responseState.get(io.name)));
@@ -663,7 +657,7 @@ function stateFindings(io: InfoObjectState, answered: { attrs: string; body: str
     if (axis && axis !== io.axis) findings.push(`${io.name}: axis ${io.axis} was requested, BW placed it on ${axis}.`);
   }
   if (io.hierarchy) {
-    const shown = answered ? attr(answered.body.match(/<hierarchy\b([^>]*)/)?.[1] ?? '', 'name') : null;
+    const shown = answered ? attr((/<hierarchy\b([^>]*)/.exec(answered.body))?.[1] ?? '', 'name') : null;
     if (shown !== io.hierarchy.name) {
       findings.push(
         `${io.name}: hierarchy ${io.hierarchy.name} was requested, BW ${shown ? `uses ${shown}` : 'shows none'}. ` +
@@ -735,8 +729,7 @@ export function buildPostBody(
     parts.push(`    </drillOps>`);
   }
 
-  parts.push(`  </selection>`);
-  parts.push(`</querySelector>`);
+  parts.push(`  </selection>`, `</querySelector>`);
   return parts.join('\n');
 }
 
@@ -906,7 +899,7 @@ export async function bwQueryData(
     user,
   );
   return format === 'raw'
-    ? `${rendered}\n<!--\n${stats.join('\n').replace(/--/g, '- -')}\n-->`
+    ? `${rendered}\n<!--\n${stats.join('\n').replaceAll('--', '- -')}\n-->`
     : `${rendered}\n\n${stats.join('\n')}`;
 }
 
@@ -930,7 +923,7 @@ export async function bwGetFilterValues(
   const { body } = await client.rawGet(url, { Accept: VALUE_HELP_ACCEPT, 'X-sap-adt-sessiontype': 'stateless' });
 
   // Parse metadata
-  const metaAttrs = body.match(/<valueHelpMetaInformation\b([^>]*?)(?:\/>|>)/)?.[1] ?? '';
+  const metaAttrs = (/<valueHelpMetaInformation\b([^>]*?)(?:\/>|>)/.exec(body))?.[1] ?? '';
   const totalCount = attr(metaAttrs, 'valueHelpLines') ?? '';
   const refChar = attr(metaAttrs, 'referenceCharacteristic') ?? characteristicName;
 
@@ -960,9 +953,7 @@ export async function bwGetFilterValues(
   lines.push(`Characteristic: ${refChar}`);
   lines.push(`Search: "${searchString}"${infoProvider ? ` | Provider: ${infoProvider}` : ''}`);
   lines.push(`Results: ${rows.length}${totalCount ? ` of ${totalCount}` : ''}`);
-  lines.push('');
-  lines.push('NOTE: Use CHAVL_EXT for state filters (presentationMode="EXT"). Use CHAVL_INT for variable inputs. When CHAVL_EXT and CHAVL_INT are identical, either works.');
-  lines.push('');
+  lines.push('', 'NOTE: Use CHAVL_EXT for state filters (presentationMode="EXT"). Use CHAVL_INT for variable inputs. When CHAVL_EXT and CHAVL_INT are identical, either works.', '');
 
   if (rows.length === 0) {
     lines.push('(no values returned)');

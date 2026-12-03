@@ -26,7 +26,7 @@ export async function bwCreateTransportTask(
   // Content-Type is text/plain even though the body is XML; Accept differs from Content-Type.
   const response = await client.postRaw(path, body, 'text/plain', { Accept: TM_MEDIA_TYPE });
 
-  const taskMatch = response.match(/tm:number="([^"]+)"/);
+  const taskMatch = /tm:number="([^"]+)"/.exec(response);
   const taskNumber = taskMatch ? taskMatch[1] : '';
 
   return JSON.stringify({

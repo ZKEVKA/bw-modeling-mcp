@@ -31,7 +31,7 @@ export interface LongText {
 const ENTITY_RE = /&(lt|gt|quot|apos|amp|nbsp|#\d+|#x[0-9a-f]+);/gi;
 
 function decodeEntities(value: string): string {
-  return value.replace(ENTITY_RE, (_, e: string) => {
+  return value.replaceAll(ENTITY_RE, (_, e: string) => {
     const k = e.toLowerCase();
     if (k === 'lt') return '<';
     if (k === 'gt') return '>';
@@ -39,13 +39,13 @@ function decodeEntities(value: string): string {
     if (k === 'apos') return "'";
     if (k === 'amp') return '&';
     if (k === 'nbsp') return ' ';
-    if (k.startsWith('#x')) return String.fromCharCode(parseInt(k.slice(2), 16));
+    if (k.startsWith('#x')) return String.fromCharCode(Number.parseInt(k.slice(2), 16));
     return String.fromCharCode(Number(k.slice(1)));
   });
 }
 
 function stripTags(html: string): string {
-  return decodeEntities(html.replace(/<[^>]*>/g, '')).replace(/\s+/g, ' ').trim();
+  return decodeEntities(html.replaceAll(/<[^>]*>/g, '')).replaceAll(/\s+/g, ' ').trim();
 }
 
 /**
@@ -84,7 +84,7 @@ export function parseLongText(raw: string | undefined): LongText | undefined {
 
   const [first, ...rest] = blocks;
   const numberLine = paragraphs(first.body)[0];
-  const number = numberLine?.match(/([A-Z0-9_/]+)\s*$/)?.[1];
+  const number = (/([A-Z0-9_/]+)\s*$/.exec(numberLine))?.[1];
 
   return {
     title: first.heading,
@@ -147,7 +147,7 @@ export function findProgramLocations(text: string): ProgramLocation[] {
 export async function resolveProgramLocations(client: BwClient, locs: ProgramLocation[]): Promise<void> {
   const keys = new Map<string, ProgramLocation[]>();
   for (const l of locs) {
-    const k = `${l.className}|${parseInt(l.include.slice(2), 16)}`;
+    const k = `${l.className}|${Number.parseInt(l.include.slice(2), 16)}`;
     keys.set(k, [...(keys.get(k) ?? []), l]);
   }
   for (const [k, group] of keys) {
