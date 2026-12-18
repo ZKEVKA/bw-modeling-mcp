@@ -1,4 +1,3 @@
-import { compareOrdinal } from '../compare.js';
 import {
   BwClient,
   MEDIA_TYPES,
@@ -883,7 +882,7 @@ export function resolveFieldGroup(adsoXml: string, requested: string, adsoUpper:
   const groups = adsoFieldGroups(adsoXml);
   const value = groups.get(name);
   if (value) return value;
-  const known = [...groups.keys()].sort(compareOrdinal);
+  const known = [...groups.keys()].sort((a, b) => a.localeCompare(b));
   throw new Error(
     `aDSO ${adsoUpper} has no field group "${name}". ` +
     (known.length

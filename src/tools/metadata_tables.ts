@@ -1,4 +1,3 @@
-import { compareOrdinal } from '../compare.js';
 import { BwClient, MEDIA_TYPES, bwSeg } from '../bw-client.js';
 import { fetchDtpFilter, HELPER_PATH, type DtpFilter } from '../helper.js';
 import {
@@ -952,7 +951,7 @@ async function readCube(client: BwClient, cubeName: string): Promise<string> {
   const fromColumn = (n: string) => {
     if (!isMulti) return '';
     const from = sourcesOf.get(n);
-    return from?.length ? `   ← ${[...from].sort(compareOrdinal).join(', ')}` : '   ← (identified in no part)';
+    return from?.length ? `   ← ${[...from].sort((a, b) => a.localeCompare(b)).join(', ')}` : '   ← (identified in no part)';
   };
 
   const header = `  ${'INFOOBJECT'.padEnd(12)} ${'KIND'.padEnd(20)} ${'TYPE'.padEnd(9)} TEXT` +

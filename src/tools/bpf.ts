@@ -15,8 +15,6 @@
  * that change a template are in bpf_write.ts.
  */
 
-import { compareOrdinal } from '../compare.js';
-
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type Json = Record<string, any>;
 
@@ -114,6 +112,12 @@ function withLogon(client: BpfClient, path: string): string {
  * web client serialises them, which is sorted; anything else is refused as a malformed object,
  * even when only `Data` follows `What`.
  */
+// Code-unit order, exactly what Array#sort() without a comparator gives: the payload key order stays as before.
+function compareOrdinal(a: string, b: string): number {
+  if (a < b) return -1;
+  return a > b ? 1 : 0;
+}
+
 export function sortKeys<T>(value: T): T {
   if (Array.isArray(value)) return value.map((v) => sortKeys(v)) as unknown as T;
   if (value && typeof value === 'object') {

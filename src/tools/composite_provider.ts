@@ -1,4 +1,3 @@
-import { compareOrdinal } from '../compare.js';
 import {
   BwClient,
   MEDIA_TYPES,
@@ -163,7 +162,7 @@ export function resolveGroup(
   if (declared.has(name) || name === DEFAULT_CHARACTERISTIC_GROUP || name === DEFAULT_KEY_FIGURE_GROUP) {
     return name;
   }
-  const known = [...declared.keys()].sort(compareOrdinal);
+  const known = [...declared.keys()].sort((a, b) => a.localeCompare(b));
   throw new Error(
     `CompositeProvider ${cpUpper} has no field group "${name}". ` +
     (known.length ? `Declared groups: ${known.join(', ')}. ` : 'It declares no field groups yet. ') +
