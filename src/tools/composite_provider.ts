@@ -1,3 +1,4 @@
+import { compareOrdinal } from '../compare.js';
 import {
   BwClient,
   MEDIA_TYPES,
@@ -162,7 +163,7 @@ export function resolveGroup(
   if (declared.has(name) || name === DEFAULT_CHARACTERISTIC_GROUP || name === DEFAULT_KEY_FIGURE_GROUP) {
     return name;
   }
-  const known = [...declared.keys()].sort();
+  const known = [...declared.keys()].sort(compareOrdinal);
   throw new Error(
     `CompositeProvider ${cpUpper} has no field group "${name}". ` +
     (known.length ? `Declared groups: ${known.join(', ')}. ` : 'It declares no field groups yet. ') +
@@ -2378,9 +2379,13 @@ export function localNavigationAttributeName(navigationAttribute: string, used: 
   if (base.length < 2) base = `F_${base}`;
   base = base.slice(0, 12).replace(/_+$/, '');
   let name = base;
-  for (let i = 0; used.has(name); i++) {
-    const keep = i >= 100 ? 8 : i >= 10 ? 9 : 10;
+  let i = 0;
+  while (used.has(name)) {
+    let keep = 10;
+    if (i >= 100) keep = 8;
+    else if (i >= 10) keep = 9;
     name = `${base.slice(0, keep).replace(/_+$/, '')}${i}`;
+    i++;
   }
   return name;
 }

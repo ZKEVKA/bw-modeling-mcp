@@ -150,3 +150,7 @@ CLAUDE.md
 # Local test plans and temporary files
 TESTING_BTP_PLAN.md
 json
+
+# DLP (Data Loss Prevention) temporary and configuration files
+.sec.endpointdlp
+*ZoneIdentifier*

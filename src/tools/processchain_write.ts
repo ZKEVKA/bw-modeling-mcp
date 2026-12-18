@@ -1,3 +1,4 @@
+import { compareOrdinal } from '../compare.js';
 import { BwClient, bw4ChainSeg, bw4Seg, maskSetCookie } from '../bw-client.js';
 
 const BASE = '/sap/bc/http/sap/bw4/v1/modeling/processchains';
@@ -2463,7 +2464,7 @@ export async function bwAddProcessChainPlanningSwitch(
   }
 
   const rows = await lookupPlanningDatastores(client, datastores);
-  const wanted = [...datastores].sort().join(',');
+  const wanted = [...datastores].sort(compareOrdinal).join(',');
   const listText = datastores.join(', ');
   const descriptionFor = (type: string) =>
     (params.description ?? `${type === 'PLSWITCHL' ? 'Load mode' : 'Planning mode'}: ${listText}`).slice(0, 60);
@@ -2479,7 +2480,7 @@ export async function bwAddProcessChainPlanningSwitch(
         nodes.findIndex((n) => {
           if (String(n.sProcessType ?? '').toUpperCase() !== type) return false;
           const iv = model.aInlineVariant.find((v: any) => v.sProcessVariant === n.sProcessVariant);
-          return [...planningSwitchDatastores(iv?.oDetail)].sort().join(',') === wanted;
+          return [...planningSwitchDatastores(iv?.oDetail)].sort(compareOrdinal).join(',') === wanted;
         });
 
       const link = (from: number, to: number) => {
